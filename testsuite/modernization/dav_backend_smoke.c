@@ -1114,13 +1114,14 @@ static int test_list_contexts_books(void)
     int seen = 0;
 
     CHECK(!backend_up());
+    CHECK(dav_backend_settings()->cal_template == NULL); /* dav_calendar_url unset: nothing of the calendar side */
     h = client("p");
     CHECK(dav_mkcol_book(h, "/dav/u/Contacts/work/", "Trabalho") == MAPISTORE_SUCCESS);
     CHECK(dav_mkcol_book(h, "/dav/u/Contacts/fam/", "Fam\xc3\xadlia") == MAPISTORE_SUCCESS);
     /* only personal: the other books are its subfolders (test_books_are_subfolders) */
     CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_SUCCESS);
     for (e = l; e; e = e->next) {
-        CHECK(e->role == MAPISTORE_CONTACTS_ROLE);
+        CHECK(e->role == MAPISTORE_CONTACTS_ROLE && strncmp(e->url, DAV_CALENDAR_URI, strlen(DAV_CALENDAR_URI)) != 0);
         if (!strcmp(e->url, "dav://contacts/personal/")) { CHECK(e->main_folder && !strcmp(e->name, "Personal")); seen |= 1; }
     }
     CHECK(seen == 1 && !l->next);
