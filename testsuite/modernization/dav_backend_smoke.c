@@ -2368,7 +2368,7 @@ static int test_ical_set_only_touched(void)
     dav_icomp_set(ev, "LOCATION", 0, "Sala 3", (const char *const[]){ "X-A=b", NULL });
     out = dav_ical_render(root, c);
     CHECK(strstr(out, "LOCATION;X-A=b:Sala 3\r\n") && strstr(out, "X-NEW:v\r\n"));
-    CHECK(strstr(out, "END:VALARM\r\nX-NEW:v\r\nEND:VEVENT"));
+    CHECK(strstr(out, "SEQUENCE:0\r\nX-NEW:v\r\nBEGIN:VALARM") && !strstr(out, "END:VALARM\r\nX-NEW"));
     dav_icomp_remove(ev, "X-NEW", 0);
     CHECK(!dav_icomp_find(ev, "X-NEW", 0));
     CHECK(dav_icomp_remove_child(ev, dav_ical_child(ev, "VALARM", 0)) && !strstr(out = dav_ical_render(root, c), "VALARM"));

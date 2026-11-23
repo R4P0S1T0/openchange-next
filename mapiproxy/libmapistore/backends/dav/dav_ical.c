@@ -191,6 +191,8 @@ void dav_icomp_set(struct dav_icomp *c, const char *name, unsigned index, const 
 		a = talloc_realloc(c, c->lines, struct dav_line, c->nlines + 1);
 		if (!a) return;
 		c->lines = a;
+		for (i = 0; i < c->nchildren; i++) /* sub-components stay after the properties */
+			if (c->children[i]->at >= c->nlines && c->children[i]->at != SIZE_MAX) c->children[i]->at = c->nlines + 1;
 		l = &a[c->nlines++];
 		memset(l, 0, sizeof(*l));
 		l->name = talloc_strdup(c, name);
