@@ -25,6 +25,7 @@
 #include "dav_backend.h"
 #include "dav_vcard.h"
 #include "dav_ical.h"
+#include "dav_tz.h"
 #include "dav_map.h"
 #include "dav_http.h"
 #include "dav_fpstore.h"
@@ -2416,6 +2417,180 @@ static int test_ical_malformed(void)
     return 0;
 }
 
+/* Time zones: the instants below are the ones real zone data gives (checked against tzdata). */
+static int64_t ft_utc(int y, int mo, int d, int h, int mi)
+{
+    struct tm tm = { .tm_year = y - 1900, .tm_mon = mo - 1, .tm_mday = d, .tm_hour = h, .tm_min = mi };
+    return ((int64_t)timegm(&tm) + 11644473600LL) * 10000000LL;
+}
+
+static struct dav_ical *ical_file(const char *name)
+{
+    size_t len;
+    char *in = slurp(name, &len);
+    return in ? dav_ical_parse(root, in, len) : NULL;
+}
+
+/* FILETIME of a one-line DTSTART text read against ic */
+static int64_t utc_of(const struct dav_ical *ic, const char *text)
+{
+    struct dav_line l;
+    dav_line_parse(root, &l, text, strlen(text), text, strlen(text));
+    return dav_tz_utc(ic, &l);
+}
+
+static void set_tz(const char *tz)
+{
+    if (tz) setenv("TZ", tz, 1); else unsetenv("TZ");
+    tzset();
+}
+
+static int test_tz_sao_paulo_now(void)
+{
+    struct dav_ical *ic = ical_file("cal/tz_sao_paulo.ics");
+    char *old = getenv("TZ") ? talloc_strdup(root, getenv("TZ")) : NULL, *v;
+    CHECK(ic);
+    CHECK(utc_of(ic, "DTSTART;TZID=America/Sao_Paulo:20261123T090000") == ft_utc(2026, 11, 23, 12, 0));
+    CHECK(utc_of(ic, "DTSTART;TZID=\"America/Sao_Paulo\":20261123T090000") == ft_utc(2026, 11, 23, 12, 0));
+    CHECK(utc_of(ic, "DTSTART:20261123T090000Z") == ft_utc(2026, 11, 23, 9, 0));
+    CHECK(utc_of(ic, "DTSTART;TZID=America/Sao_Paulo:20261123T090000Z") == ft_utc(2026, 11, 23, 9, 0));
+    set_tz("<-04>4");	/* floating: the server's zone */
+    CHECK(utc_of(ic, "DTSTART:20261123T090000") == ft_utc(2026, 11, 23, 13, 0));
+    set_tz(old);
+    CHECK(utc_of(ic, "DTSTART:garbage") == 0);
+    CHECK((v = dav_tz_local(root, ic, "America/Sao_Paulo", ft_utc(2026, 11, 23, 12, 0), false)) && strcmp(v, "20261123T090000") == 0);
+    CHECK((v = dav_tz_local(root, ic, NULL, ft_utc(2026, 11, 23, 12, 0), false)) && strcmp(v, "20261123T120000Z") == 0);
+    return 0;
+}
+
+static int test_tz_sao_paulo_2018_dst(void)
+{
+    struct dav_ical *ic = ical_file("cal/tz_sao_paulo.ics");
+    char *v;
+    CHECK(ic);
+    CHECK(utc_of(ic, "DTSTART;TZID=America/Sao_Paulo:20181201T090000") == ft_utc(2018, 12, 1, 11, 0));
+    /* the 2018-19 summer ended 2019-02-17; carnival moved the 2012 end a week */
+    CHECK(utc_of(ic, "DTSTART;TZID=America/Sao_Paulo:20190110T090000") == ft_utc(2019, 1, 10, 11, 0));
+    CHECK(utc_of(ic, "DTSTART;TZID=America/Sao_Paulo:20190220T090000") == ft_utc(2019, 2, 20, 12, 0));
+    CHECK(utc_of(ic, "DTSTART;TZID=America/Sao_Paulo:20120225T120000") == ft_utc(2012, 2, 25, 14, 0));
+    CHECK((v = dav_tz_local(root, ic, "America/Sao_Paulo", ft_utc(2018, 12, 1, 11, 0), false)) && strcmp(v, "20181201T090000") == 0);
+    return 0;
+}
+
+static int test_tz_lisbon_both_sides(void)
+{
+    struct dav_ical *ic = ical_file("cal/tz_lisbon.ics");
+    char *v;
+    CHECK(ic);
+    CHECK(utc_of(ic, "DTSTART;TZID=Europe/Lisbon:20260327T090000") == ft_utc(2026, 3, 27, 9, 0));
+    CHECK(utc_of(ic, "DTSTART;TZID=Europe/Lisbon:20260330T090000") == ft_utc(2026, 3, 30, 8, 0));
+    CHECK((v = dav_tz_local(root, ic, "Europe/Lisbon", ft_utc(2026, 3, 30, 8, 0), false)) && strcmp(v, "20260330T090000") == 0);
+    CHECK((v = dav_tz_local(root, ic, "Europe/Lisbon", ft_utc(2026, 3, 27, 9, 0), false)) && strcmp(v, "20260327T090000") == 0);
+    return 0;
+}
+
+static int test_tz_windows_map(void)
+{
+    CHECK(strcmp(dav_tz_iana("E. South America Standard Time"), "America/Sao_Paulo") == 0);
+    CHECK(strcmp(dav_tz_windows("America/Sao_Paulo"), "E. South America Standard Time") == 0);
+    CHECK(strcmp(dav_tz_iana("GMT Standard Time"), "Europe/London") == 0);
+    CHECK(strcmp(dav_tz_windows("Europe/London"), "GMT Standard Time") == 0);
+    CHECK(strcmp(dav_tz_windows("Europe/Lisbon"), "GMT Standard Time") == 0);	/* non-001 territory */
+    CHECK(dav_tz_iana("Nowhere Standard Time") == NULL && dav_tz_windows("Mars/Base") == NULL);
+    return 0;
+}
+
+/* def through its NDR blob, as Outlook would see it */
+static struct TimeZoneDefinition *def_via_blob(const struct TimeZoneDefinition *def)
+{
+    struct Binary_r *b = set_TimeZoneDefinition(root, def);
+    struct TimeZoneDefinition *out = talloc_zero(root, struct TimeZoneDefinition);
+    DATA_BLOB blob;
+    struct ndr_pull *ndr;
+    if (!b) return NULL;
+    blob.data = b->lpb;
+    blob.length = b->cb;
+    ndr = ndr_pull_init_blob(&blob, root);
+    if (ndr_pull_TimeZoneDefinition(ndr, NDR_SCALARS, out) != NDR_ERR_SUCCESS || ndr->offset != b->cb) return NULL;
+    /* cbHeader covers reserved + cchKeyName + KeyName + cRules ([MS-OXOCAL] 2.2.1.41) */
+    if (out->cbHeader != 6 + 2 * strlen(out->keyName)) return NULL;
+    return out;
+}
+
+static int roundtrip_zone(const char *file, const char *tzid, const char *key, uint32_t bias, uint16_t nrules)
+{
+    struct dav_ical *ic = ical_file(file), *back;
+    struct TimeZoneDefinition *def;
+    struct TimeZoneStruct *ts;
+    const char *tzid2;
+    char *vtz, *cal;
+    int i, eff = 0;
+    CHECK(ic);
+    CHECK(dav_tz_from_vtimezone(root, dav_ical_child(ic->root, "VTIMEZONE", 0), &def, &ts) == MAPISTORE_SUCCESS);
+    CHECK((def = def_via_blob(def)) != NULL);
+    CHECK(strcmp(def->keyName, key) == 0 && def->major == 2 && def->minor == 1 && def->reserved == 2 && def->cRules == nrules);
+    for (i = 0; i < def->cRules; i++) {
+        CHECK(def->TZRules[i].major == 2 && def->TZRules[i].minor == 1 && def->TZRules[i].reserved == 0x3E);
+        if (def->TZRules[i].flags & TZRULE_FLAG_EFFECTIVE_TZREG) { eff++; CHECK(def->TZRules[i].lBias == ts->lBias); }
+    }
+    CHECK(eff == 1 && ts->lBias == bias && ts->lStandardBias == 0);
+    CHECK((vtz = dav_tz_to_vtimezone(root, def, &tzid2)) != NULL && strcmp(tzid2, dav_tz_iana(key)) == 0);
+    cal = talloc_asprintf(root, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n%sEND:VCALENDAR\r\n", vtz);
+    CHECK((back = dav_ical_parse(root, cal, strlen(cal))) != NULL);
+    for (i = 0; i < 30; i++) {
+        /* every month of 2015..2030 at 09:00, plus the Brazilian 2019 tail */
+        int y = 2015 + i / 2, mo = (i * 5) % 12 + 1, d = (i * 7) % 28 + 1;
+        char *a, *b;
+        if (i == 29) { y = 2019; mo = 1; d = 10; }
+        a = talloc_asprintf(root, "DTSTART;TZID=%s:%04d%02d%02dT090000", tzid, y, mo, d);
+        b = talloc_asprintf(root, "DTSTART;TZID=%s:%04d%02d%02dT090000", tzid2, y, mo, d);
+        if (utc_of(ic, a) != utc_of(back, b) || utc_of(ic, a) == 0) {
+            fprintf(stderr, "tz roundtrip %s %s\n%s", a, b, vtz);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int test_tz_definition_roundtrip(void)
+{
+    struct dav_ical *ic = ical_file("cal/tz_lisbon.ics");
+    struct TimeZoneDefinition *def;
+    struct TimeZoneStruct *ts;
+    if (roundtrip_zone("cal/tz_sao_paulo.ics", "America/Sao_Paulo", "E. South America Standard Time", 180, 9)
+        || roundtrip_zone("cal/tz_lisbon.ics", "Europe/Lisbon", "GMT Standard Time", 0, 1)) return 1;
+    CHECK(dav_tz_from_vtimezone(root, dav_ical_child(ic->root, "VTIMEZONE", 0), &def, &ts) == MAPISTORE_SUCCESS);
+    CHECK(ts->lDaylightBias == (uint32_t)-60 && def->TZRules[0].wYear == 1970);
+    CHECK(ts->stDaylightDate.wMonth == 3 && ts->stDaylightDate.wDay == 5 && ts->stDaylightDate.wDayOfWeek == 0 && ts->stDaylightDate.wHour == 1);
+    CHECK(ts->stStandardDate.wMonth == 10 && ts->stStandardDate.wDay == 5 && ts->stStandardDate.wHour == 2);
+    /* Sao Paulo today: no DST, all-zero transitions */
+    ic = ical_file("cal/tz_sao_paulo.ics");
+    CHECK(dav_tz_from_vtimezone(root, dav_ical_child(ic->root, "VTIMEZONE", 0), &def, &ts) == MAPISTORE_SUCCESS);
+    CHECK(ts->stDaylightDate.wMonth == 0 && ts->stStandardDate.wMonth == 0 && ts->lDaylightBias == 0);
+    CHECK(def->TZRules[def->cRules - 1].flags == TZRULE_FLAG_EFFECTIVE_TZREG && def->TZRules[def->cRules - 1].wYear == 2020);
+    CHECK(def->TZRules[def->cRules - 2].wYear == 2019 && def->TZRules[def->cRules - 2].stStandardDate.wMonth == 2);
+    CHECK(def->TZRules[def->cRules - 3].wYear == 2018 && def->TZRules[def->cRules - 3].stDaylightDate.wMonth == 11
+          && def->TZRules[def->cRules - 3].stDaylightDate.wDay == 1 && def->TZRules[def->cRules - 3].lDaylightBias == (uint32_t)-60);
+    return 0;
+}
+
+static int test_tz_all_day_no_shift(void)
+{
+    struct dav_ical *ic = ical_file("cal/allday.ics"), *sp = ical_file("cal/tz_sao_paulo.ics");
+    char *old = getenv("TZ") ? talloc_strdup(root, getenv("TZ")) : NULL, *v;
+    int64_t ft;
+    CHECK(ic && sp);
+    set_tz("<-03>3");	/* no VTIMEZONE: the server's zone */
+    ft = dav_tz_utc(ic, dav_icomp_find(dav_ical_master(ic), "DTSTART", 0));
+    CHECK(ft == ft_utc(2026, 12, 25, 3, 0));
+    CHECK((v = dav_tz_local(root, ic, NULL, ft, true)) && strcmp(v, "20261225") == 0);
+    set_tz("<+05>-5");	/* the object's VTIMEZONE wins over the server's zone */
+    CHECK((ft = utc_of(sp, "DTSTART;VALUE=DATE:20261225")) == ft_utc(2026, 12, 25, 3, 0));
+    CHECK((v = dav_tz_local(root, sp, NULL, ft, true)) && strcmp(v, "20261225") == 0);
+    set_tz(old);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -2449,6 +2624,8 @@ int main(int argc, char **argv)
         || test_books_are_subfolders() || test_second_save_same_handle() || test_offline_save_reopened_without_pcl()
         || test_ical_roundtrip_identical() || test_ical_set_only_touched() || test_ical_long_value_folded_utf8()
         || test_ical_master_and_overrides() || test_ical_malformed()
+        || test_tz_sao_paulo_now() || test_tz_sao_paulo_2018_dst() || test_tz_lisbon_both_sides() || test_tz_windows_map()
+        || test_tz_definition_roundtrip() || test_tz_all_day_no_shift()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()) { fake_stop(); return 1; }
     printf("dav backend smoke: ok\n");
     talloc_free(root);
