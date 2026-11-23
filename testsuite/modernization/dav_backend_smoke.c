@@ -85,6 +85,12 @@ static int test_settings_key_file(void)
     CHECK((s = dav_settings_load(root, lp)) != NULL);
     CHECK(strcmp(s->url_template, "https://sogo.invalid/dav/%u/Contacts/") == 0);
     CHECK(s->fp_key_len == 40 && memcmp(s->fp_key, "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMN", 40) == 0);
+    CHECK(s->cal_template == NULL); /* dav_calendar_url unset: the calendar side is inert */
+    CHECK(lpcfg_set_cmdline(lp, "mapistore:dav_calendar_url", "https://sogo.invalid/dav/%u/Calendar/"));
+    CHECK((s = dav_settings_load(root, lp)) != NULL);
+    CHECK(s->cal_template && strcmp(s->cal_template, "https://sogo.invalid/dav/%u/Calendar/") == 0);
+    CHECK(strcmp(s->url_template, "https://sogo.invalid/dav/%u/Contacts/") == 0);
+    CHECK(DAV_KIND_CONTACTS != DAV_KIND_CALENDAR && strcmp(DAV_CALENDAR_URI, "dav://calendar/") == 0);
     CHECK(lpcfg_set_cmdline(lp, "mapistore:dav_url", ""));
     CHECK(dav_settings_load(root, lp) == NULL); /* empty = unset: inert */
     return 0;

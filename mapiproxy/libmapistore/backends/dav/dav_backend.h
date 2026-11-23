@@ -21,12 +21,19 @@
 #define DAV_NAMESPACE "dav://"
 /* Context URIs: dav://contacts/<book segment>/; an item is <context URI><card segment>. */
 #define DAV_CONTACTS_URI DAV_NAMESPACE "contacts/"
+/* Calendar contexts: dav://calendar/ (CalDAV, dav_calendar_url). */
+#define DAV_CALENDAR_URI DAV_NAMESPACE "calendar/"
+
+struct dav_ical;
+
+enum dav_kind { DAV_KIND_CONTACTS, DAV_KIND_CALENDAR };
 
 /* Process-wide settings from the smb.conf section [mapistore]. */
 struct dav_settings {
 	char		*url_template;	/* dav_url, "%u" is the mailbox user */
 	uint8_t		*fp_key;	/* dav_fingerprint_key_file: 32+ random bytes, never logged */
 	size_t		fp_key_len;
+	char		*cal_template;	/* dav_calendar_url, "%u" as above; NULL: the calendar side is inert */
 };
 
 /* NULL when the backend is unconfigured or its configuration is unusable. */
@@ -56,11 +63,13 @@ struct dav_item {
 	char		*etag;
 	uint64_t	mid;		/* from the indexing, on <context URI><last segment of norm> */
 	struct dav_card	*card;		/* NULL until fetched; owned by the context, referenced by open messages */
+	struct dav_ical	*ical;		/* the same for a calendar context: exactly one of card/ical is set, by kind */
 	bool		listed;		/* in the current full listing */
 };
 
 /* One address book of the session's user. Everything here lives in session memory only. */
 struct dav_context {
+	enum dav_kind		kind;		/* zero (contacts) for every context made so far */
 	char			*username;
 	struct indexing_context	*ictx;
 	struct GUID		replica_guid, mailbox_guid;

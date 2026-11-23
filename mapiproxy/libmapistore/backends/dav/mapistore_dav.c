@@ -62,12 +62,13 @@ static bool read_key(TALLOC_CTX *mem_ctx, const char *path, struct dav_settings 
 struct dav_settings *dav_settings_load(TALLOC_CTX *mem_ctx, struct loadparm_context *lp)
 {
 	struct dav_settings	*s;
-	const char		*url, *key_file;
+	const char		*url, *key_file, *cal;
 
 	url = lp ? lpcfg_parm_string(lp, NULL, "mapistore", "dav_url") : NULL;
 	if (!url || !*url) {
 		return NULL;
 	}
+	cal = lpcfg_parm_string(lp, NULL, "mapistore", "dav_calendar_url");
 	key_file = lpcfg_parm_string(lp, NULL, "mapistore", "dav_fingerprint_key_file");
 	if (!key_file) {
 		OC_DEBUG(0, "DAV backend: set mapistore:dav_fingerprint_key_file\n");
@@ -78,7 +79,10 @@ struct dav_settings *dav_settings_load(TALLOC_CTX *mem_ctx, struct loadparm_cont
 		return NULL;
 	}
 	s->url_template = talloc_strdup(s, url);
-	if (!s->url_template || !read_key(mem_ctx, key_file, s)) {
+	if (cal && *cal) {
+		s->cal_template = talloc_strdup(s, cal);
+	}
+	if (!s->url_template || (cal && *cal && !s->cal_template) || !read_key(mem_ctx, key_file, s)) {
 		talloc_free(s);
 		return NULL;
 	}
