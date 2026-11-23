@@ -24,6 +24,7 @@
 #include "libmapi/libmapi_private.h"
 #include "dav_backend.h"
 #include "dav_vcard.h"
+#include "dav_ical.h"
 #include "dav_map.h"
 #include "dav_http.h"
 #include "dav_fpstore.h"
@@ -2333,6 +2334,88 @@ static int test_sync_throttled_until_poll(void)
     return 0;
 }
 
+static int test_ical_roundtrip_identical(void)
+{
+    const char *f[] = { "cal/sogo_event.ics", "cal/phone_event.ics", "cal/invite_12_attendees.ics", "cal/long_description.ics", "cal/overrides.ics" };
+    size_t i, len;
+    for (i = 0; i < sizeof f / sizeof *f; i++) {
+        char *in = slurp(f[i], &len), *out;
+        struct dav_ical *c;
+        CHECK(in);
+        c = dav_ical_parse(root, in, len);
+        CHECK(c && (out = dav_ical_render(root, c)) && strcmp(out, in) == 0);
+        talloc_free(c);
+    }
+    return 0;
+}
+
+static int test_ical_set_only_touched(void)
+{
+    size_t len;
+    char *in = slurp("cal/sogo_event.ics", &len), *out, *want, *at;
+    struct dav_ical *c = dav_ical_parse(root, in, len);
+    struct dav_icomp *ev;
+    CHECK(c && (ev = dav_ical_child(c->root, "VEVENT", 0)));
+    CHECK(dav_icomp_find(ev, "SUMMARY", 0) && !dav_icomp_find(ev, "SUMMARY", 1));
+    dav_icomp_set(ev, "SUMMARY", 0, "Novo t\xc3\xadtulo", NULL);
+    out = dav_ical_render(root, c);
+    at = strstr(in, "SUMMARY:Reuniao de planejamento\r\n");
+    CHECK(out && at);
+    want = talloc_asprintf(root, "%.*sSUMMARY:Novo t\xc3\xadtulo\r\n%s", (int)(at - in), in, at + strlen("SUMMARY:Reuniao de planejamento\r\n"));
+    CHECK(strcmp(out, want) == 0);
+    /* absent line is appended after the last line of the component, params kept/replaced */
+    dav_icomp_set(ev, "X-NEW", 0, "v", NULL);
+    dav_icomp_set(ev, "LOCATION", 0, "Sala 3", (const char *const[]){ "X-A=b", NULL });
+    out = dav_ical_render(root, c);
+    CHECK(strstr(out, "LOCATION;X-A=b:Sala 3\r\n") && strstr(out, "X-NEW:v\r\n"));
+    CHECK(strstr(out, "END:VALARM\r\nX-NEW:v\r\nEND:VEVENT"));
+    dav_icomp_remove(ev, "X-NEW", 0);
+    CHECK(!dav_icomp_find(ev, "X-NEW", 0));
+    CHECK(dav_icomp_remove_child(ev, dav_ical_child(ev, "VALARM", 0)) && !strstr(out = dav_ical_render(root, c), "VALARM"));
+    CHECK(strstr(out, "SEQUENCE:0\r\nEND:VEVENT"));
+    return 0;
+}
+
+static int test_ical_long_value_folded_utf8(void)
+{
+    size_t len, i;
+    char *in = slurp("cal/sogo_event.ics", &len), *out, v[301] = "";
+    struct dav_ical *c = dav_ical_parse(root, in, len);
+    for (i = 0; i < 100; i++) strcat(v, "\xc3\xa7");
+    dav_icomp_set(dav_ical_child(c->root, "VEVENT", 0), "SUMMARY", 0, v, NULL);
+    out = dav_ical_render(root, c);
+    CHECK(out && strstr(out, "SUMMARY:"));
+    for (i = 0; out[i]; i++) if (out[i] == '\n' && out[i + 1] == ' ') CHECK(((unsigned char)out[i + 2] & 0xC0) != 0x80);
+    return 0;
+}
+
+static int test_ical_master_and_overrides(void)
+{
+    size_t len, n = 0;
+    char *in = slurp("cal/overrides.ics", &len);
+    struct dav_ical *c = dav_ical_parse(root, in, len);
+    struct dav_icomp **ov;
+    CHECK(c && dav_ical_master(c) && dav_icomp_find(dav_ical_master(c), "RRULE", 0));
+    ov = dav_ical_overrides(root, c, &n);
+    CHECK(n == 2 && ov && dav_icomp_find(ov[0], "RECURRENCE-ID", 0) && dav_icomp_find(ov[1], "RECURRENCE-ID", 0));
+    CHECK(ov[0] != ov[1] && ov[0] != dav_ical_master(c));
+    return 0;
+}
+
+static int test_ical_malformed(void)
+{
+    const char *bad[] = {
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:x\r\nEND:VCALENDAR\r\n",
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:x\r\nEND:VEVENT\r\n",
+        "BEGIN:VCALENDAR\r\nEND:VEVENT\r\n",
+        "hello",
+        "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+    };
+    size_t i;
+    for (i = 0; i < sizeof bad / sizeof *bad; i++) CHECK(dav_ical_parse(root, bad[i], strlen(bad[i])) == NULL);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -2364,6 +2447,8 @@ int main(int argc, char **argv)
         || test_move_out_after_offline_delete()
         || test_folder_create_rename_delete() || test_delete_personal_denied() || test_stale_client_never_reverts()
         || test_books_are_subfolders() || test_second_save_same_handle() || test_offline_save_reopened_without_pcl()
+        || test_ical_roundtrip_identical() || test_ical_set_only_touched() || test_ical_long_value_folded_utf8()
+        || test_ical_master_and_overrides() || test_ical_malformed()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()) { fake_stop(); return 1; }
     printf("dav backend smoke: ok\n");
     talloc_free(root);
