@@ -1,6 +1,6 @@
 # M6 slice 2 — Outlook appointments stored in SOGo over CalDAV (design)
 
-Date: 2026-11-23. Status: draft, awaiting the maintainer's approval.
+Date: 2026-11-23. Status: approved by the maintainer (2026-11-23).
 
 ## Intent
 
