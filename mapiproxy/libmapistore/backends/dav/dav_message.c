@@ -290,7 +290,22 @@ static enum mapistore_error open_message(void *folder, TALLOC_CTX *mem_ctx, uint
 
 		if (dav_fp_get(ctx->fp, m, ctx->username, it->norm, m->given_fp, &given_etag) == MAPISTORE_SUCCESS &&
 		    given_etag && strcmp(given_etag, it->etag) != 0) {
+			struct dav_icomp **ovr;
+			size_t n = 0, i;
+			uint64_t fp[DAV_F_COUNT];
+
 			m->has_given = true;
+			/* the base of each occurrence Outlook uploads, as for the master: a row of an override the server
+			   still has (one it dropped has no base either way) */
+			ovr = it->ical ? dav_ical_overrides(m, it->ical, &n) : NULL;
+			m->given_ovr = n ? talloc_zero_array(m, struct dav_given_ovr, n) : NULL;
+			for (i = 0; m->given_ovr && i < n; i++) {
+				char *key = override_key(m, it->ical, ovr[i], it->norm);
+				if (key && dav_fp_get(ctx->fp, m, ctx->username, key, fp, &given_etag) == MAPISTORE_SUCCESS) {
+					m->given_ovr[m->ngiven_ovr].key = key;
+					m->given_ovr[m->ngiven_ovr++].fp = fp[0];
+				}
+			}
 		}
 	}
 	record_fingerprints(ctx, it->norm, it->etag, it->card, it->ical);
@@ -1160,8 +1175,15 @@ static struct dav_cal_override *exception_entries(TALLOC_CTX *mem_ctx, struct da
 		struct tm	tm;
 		char		buf[20];
 
-		if (gmtime_r(&ts.tv_sec, &tm) && strftime(buf, sizeof buf, "%Y%m%dT%H%M%SZ", &tm) &&
-		    dav_fp_get(ctx->fp, mem_ctx, ctx->username, talloc_asprintf(mem_ctx, "%s#%s", norm, buf), fp, &etag) == MAPISTORE_SUCCESS) {
+		char		*key;
+		size_t		k;
+
+		if (!gmtime_r(&ts.tv_sec, &tm) || !strftime(buf, sizeof buf, "%Y%m%dT%H%M%SZ", &tm) ||
+		    !(key = talloc_asprintf(mem_ctx, "%s#%s", norm, buf))) continue;
+		if (m->has_given) {	/* the open before this upload recorded the server's rows */
+			for (k = 0; k < m->ngiven_ovr && strcmp(m->given_ovr[k].key, key) != 0; k++);
+			if (k < m->ngiven_ovr) base[i] = m->given_ovr[k].fp;
+		} else if (dav_fp_get(ctx->fp, mem_ctx, ctx->username, key, fp, &etag) == MAPISTORE_SUCCESS) {
 			base[i] = fp[0];
 		}
 	}

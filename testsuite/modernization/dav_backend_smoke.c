@@ -4723,6 +4723,48 @@ static int test_cal_save_exception_from_outlook(void)
     return 0;
 }
 
+/* I2: webmail retitles the 12-03 exception after Outlook's last sync; Outlook (newer) retitles it too. Outlook's
+   reopen before its upload must not make the server's version its base: a conflict line, nothing lost. */
+static int test_cal_exception_concurrent_edit_line(void)
+{
+    struct dav_folder *f;
+    const struct dav_cal_tags *t;
+    struct mapistore_message *mm;
+    struct SRow *row;
+    struct Binary_r *with = pattern_of(XSER XOVR);
+    uint64_t mid;
+    uint32_t aid, five = 5;
+    void *msg, *att, *emb;
+    char *body, *web = cal_text(XSER XOVR);
+
+    CHECK(!cal_up() && with);
+    if (cal_put(WCAL "xc.ics", cal_text(XSER XOVR))) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Serie x")));
+    t = &f->ctx->cal_tags;
+    CHECK((row = outlook_has(f, mid)) != NULL);	/* Outlook's last sync */
+    row_put(row, t->recur, with);
+    /* webmail, older than Outlook's edit */
+    memcpy(strstr(web, "SUMMARY:Excecao"), "SUMMARY:Webmail", 15);
+    web = talloc_asprintf(root, "%.*sLAST-MODIFIED:20261101T000000Z\r\n%s", (int)(strstr(web, "RRULE:") - web), web, strstr(web, "RRULE:"));
+    if (cal_put(WCAL "xc.ics", web)) return 1;
+    CHECK(cal_mid(f, "Serie x") == mid);	/* the server learns of it (a listing or another session's poll) */
+    /* Outlook's upload: ImportMessageChange reopens the message first */
+    CHECK(B.folder.open_message(f, root, mid, true, &msg) == MAPISTORE_SUCCESS && B.message.purge(msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, row) == MAPISTORE_SUCCESS);
+    CHECK(B.message.create_attachment(msg, root, &att, &aid) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(att, props(2, PidTagAttachMethod, &five, PidTagExceptionReplaceTime,
+                                                 ft_at(ft_utc(2026, 12, 3, 12, 0)))) == MAPISTORE_SUCCESS);
+    CHECK(B.message.create_embedded_message(att, root, &emb, &mm) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(emb, props(4, PidTagMessageClass, EXC_CLASS, PidTagSubject, "Outlook",
+                                                 t->start_whole, ft_at(ft_utc(2026, 12, 3, 13, 0)),
+                                                 t->end_whole, ft_at(ft_utc(2026, 12, 3, 14, 0)))) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(emb, root) == MAPISTORE_SUCCESS && B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    body = cal_stored("xc.ics");
+    CHECK(strstr(body, "SUMMARY:Outlook\r\n") && strstr(body, "ocorr\xc3\xaancia 2026-12-03: t\xc3\xadtulo Webmail"));
+    backend_down();
+    return 0;
+}
+
 #define USER "BEGIN:VEVENT\r\nUID:us\r\nSUMMARY:Diaria\r\nDESCRIPTION:texto\r\nDTSTART:20261125T120000Z\r\n" \
     "DTEND:20261125T130000Z\r\nRRULE:FREQ=DAILY;BYHOUR=9,10\r\nEND:VEVENT\r\n"
 
@@ -5272,7 +5314,7 @@ int main(int argc, char **argv)
         || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_cal_embedded_message_props()
         || test_cal_save_new_put() || test_cal_save_patch_only_touched() || test_cal_merge_move_vs_rename()
         || test_cal_merge_both_move_newer_wins_line() || test_cal_merge_rule_vs_override_rule_newer()
-        || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_save_exception_from_outlook()
+        || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_save_exception_from_outlook() || test_cal_exception_concurrent_edit_line()
         || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
         || test_cal_dismiss_not_written() || test_cal_reminder_off_before_fire_written()
         || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()

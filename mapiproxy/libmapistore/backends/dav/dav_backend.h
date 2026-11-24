@@ -122,6 +122,9 @@ struct dav_message {
 	   of a save without PCL (Outlook reopens a contact to upload an offline edit) */
 	uint64_t		given_fp[DAV_F_COUNT];
 	bool			has_given;
+	/* with has_given: the override rows ("<href>#<rid>") of that version, before the open recorded the current one */
+	struct dav_given_ovr { char *key; uint64_t fp; } *given_ovr;
+	size_t			ngiven_ovr;
 	uint64_t		held_cn;	/* after a merged save without keys: the change Outlook holds */
 	bool			full;		/* purged: the upload carries the whole message, absent = removed */
 	struct dav_attachment	*photo;		/* the contact picture Outlook attached */
