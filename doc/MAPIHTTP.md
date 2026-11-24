@@ -281,6 +281,24 @@ the indexing MariaDB (`mapistore:indexing_backend`), tables
 The backend sends a User-Agent: SOGo leaves lists and extra books out of
 listings for a client without one.
 
+### CalDAV calendar (M6 slice 2)
+
+The same `mapistore_dav.so` also shows the user's SOGo calendars as Outlook
+appointment folders: `personal` is Outlook's default Calendar and every other
+calendar an `IPF.Appointment` subfolder of it. It needs **libical**
+(`libical-dev`) at build time, with `--enable-mapistore-dav`. smb.conf
+`[global]`, in addition to the options above (the fingerprint key is shared):
+
+| Option | Default / purpose |
+| --- | --- |
+| `mapistore:dav_calendar_url` | The user's calendar home, `%u` is the MAPI user name, e.g. `https://mail.example.invalid/SOGo/dav/%u/Calendar/`. Unset: the calendar side is inert and Outlook's Calendar folder stays as it was, so contacts can be deployed without calendar |
+
+Rollback: unsetting `dav_calendar_url` after an Outlook profile already took
+over the Calendar folder makes that folder's context NOT_AVAILABLE. Expect
+Outlook's Calendar to error (sync issues) until the option is set again; the
+appointments are not lost, they stay in SOGo. Mail and contacts are not
+affected.
+
 The struct of mapistore backends changed in M6: reinstall `libmapistore` and
 every backend together (`make install` does), and copy `liboc_emsmdb.so` and
 `bin/openchange-mapihttpd`, which `make install` does not install.

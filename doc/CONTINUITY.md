@@ -12,6 +12,19 @@
   and accepted on 2026-11-18; the open case (offline delete of a contact edited elsewhere) was
   fixed on 2026-11-23 on branch `m6-offline`, with four more bugs it uncovered; see [MODERNIZATION.md](MODERNIZATION.md#m6-slice-1-outlook-contacts-in-sogo-over-carddav-2026-11-18).
   Next: the calendar slice over CalDAV, free/busy and meeting requests.
+- M6 slice 2 (Outlook appointments over CalDAV) is on branch `m6-calendar` (worktree
+  `.build/worktrees/m6`, HEAD 20b1ac37 plus the docs commit), code tasks 0-8 and the final review
+  done, deployed on the lab, **Outlook acceptance (spec items 1-7) pending**; not pushed.
+  Spec: `docs/superpowers/specs/2026-11-23-m6-calendar-caldav-design.md`; plan:
+  `docs/superpowers/plans/2026-11-23-m6-calendar-caldav.md`; ledger:
+  `.superpowers/sdd/2026-11-23-m6-calendar-caldav/progress.md`; results table in
+  [MODERNIZATION.md](MODERNIZATION.md#m6-slice-2-outlook-appointments-in-sogo-over-caldav-2026-11-24).
+  Lab deploy: back up `/root/*.m6cal-pre` (the `.so` files) and the smb.conf, `make install`, copy
+  `liboc_emsmdb.so` and `bin/openchange-mapihttpd` by hand, set `mapistore:dav_calendar_url` in
+  `/etc/openchange/smb.conf`, restart mapihttpd, run `.build/labcheck.sh` (only `check-mysql-live`
+  may fail: no DB). ASan note: an ASan build rebuilds the libmapi/libmapiproxy/libmapistore objects
+  with ASan and `mapistore_dav-clean` does not remove them, so clean and `make all` before the
+  other gates. After acceptance: ask the maintainer before push/PR/merge.
 - Open findings: ghost OpenFolder requests for fids 0xa517…/0xa917… seen on
   2026-11-16 (not stored anywhere on the server, not reproduced since); StageB
   is indexed twice (0x0717a1 and 0x0717a2); a folder deleted with `doveadm

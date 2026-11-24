@@ -659,6 +659,62 @@ Open:
 - the member FN Outlook writes is `Name (address)`; the indexing still allocates a second fid for
   some folders (also seen for IMAP folders before M6).
 
+
+## M6 slice 2: Outlook appointments in SOGo over CalDAV (2026-11-24)
+
+Branch `m6-calendar` (spec `docs/superpowers/specs/2026-11-23-m6-calendar-caldav-design.md`, plan
+`docs/superpowers/plans/2026-11-23-m6-calendar-caldav.md`). Configuration is `mapistore:dav_calendar_url`
+([MAPIHTTP.md](MAPIHTTP.md#caldav-calendar-m6-slice-2)); it needs libical with `--enable-mapistore-dav`.
+
+What it does:
+
+- every SOGo calendar is an Outlook calendar folder (`personal` is the default Calendar);
+- appointments in both directions: subject, location, start/end with time zone, all-day, body,
+  reminder, busy status, private flag, categories;
+- recurring series (daily, weekly, monthly by day and n-th weekday, yearly; end by count, date
+  or never) with exceptions and deleted occurrences, each exception an embedded message;
+- invites (an event with attendees) are read-only except reminder, categories, busy status,
+  class and description; Outlook's other edits to them are refused;
+- field-by-field merge as in slice 1; a true conflict keeps the later edit and writes the other
+  value as a conflict line in the description, also for series rule vs. exceptions;
+- a series SOGo can hold but this slice cannot map (RDATE, several RRULEs, a rule that cannot be
+  expanded) is shown with an "unsupported series" line and is not written back.
+
+Known shortcuts (`shortcut:` comments under `mapiproxy/libmapistore/backends/dav/`):
+
+- an exception's embedded message has no recipients, and its MID is the series' MID;
+- an exception that names no original start is dropped; exceptions beyond 55 years of a daily
+  series are treated as stale;
+- a dismissed reminder is told apart from "reminder off" by the signal time; absolute and
+  `RELATED=END` triggers read as no reminder;
+- an override's merge base is its row for the version Outlook was last shown, not the version its
+  PCL names;
+- a floating series reads values of other zones as UTC, and a floating DTSTART gets a UTC
+  RECURRENCE-ID;
+- monthly day 29-31 means "or the last day" in Outlook while iCal skips such months;
+- the ANSI copy of an exception's text is Latin-1 only (Outlook reads the Unicode copy);
+- time zones: the server's zone is described as the fixed offset it has at the event's date;
+  RDATE as DATE, UTC or PERIOD is not read; one standard and one daylight change per year; only
+  the relative (n-th weekday) rule form is accepted from Outlook; a multi-year rule assumes its
+  own previous rule;
+- an edit landing between the GET and the DELETE is lost (a server that honours If-Match closes it);
+- the server's listing order is taken as stable; another session open on the same calendar keeps
+  the old ID until it ends; tdb indexing keeps fingerprints in memory only.
+
+The lab build (`m6-calendar`, 20b1ac37) passed `.build/labcheck.sh` (26 checks, all but
+`check-mysql-live`, which needs a database) and was deployed on the lab. Acceptance with Outlook
+(terminal server, cached mode, `teste@`) is not done yet:
+
+| Test | Result |
+| --- | --- |
+| 1 Existing events and every calendar appear in Outlook at the right hour; a calendar created on either side appears on the other | pendente (lab) |
+| 2 Outlook create/edit/delete (single, all-day, series) reaches webmail and phone | pendente (lab) |
+| 3 Webmail/phone create/edit/delete reaches Outlook in about a minute | pendente (lab) |
+| 4 Weekly series from the phone; one occurrence moved and another deleted in webmail match in Outlook, and the reverse | pendente (lab) |
+| 5 A phone-only alarm and an `X-` property survive an Outlook edit; an invite keeps its attendees after an Outlook reminder change | pendente (lab) |
+| 6 Offline conflicts: move vs. rename keeps both; both move, the later wins and the other time goes to the description; delete offline + webmail edit keeps the event | pendente (lab) |
+| 7 SOGo stopped: mail and contacts keep working, Calendar errors cleanly | pendente (lab) |
+
 ## Status on 2026-10-28
 
 The complete default native build and selected Python components now build/run with modern
