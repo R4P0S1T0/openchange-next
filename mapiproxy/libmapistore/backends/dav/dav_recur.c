@@ -29,7 +29,10 @@
 
 #define FT_EPOCH	11644473600LL	/* seconds from 1601-01-01 to 1970-01-01 */
 #define NEVER_END_DATE	0x5AE980DF	/* what Outlook writes for "no end" */
-#define MAX_WALK	100000		/* occurrences walked at most */
+#define MAX_WALK	100000		/* occurrences walked at most for the end date */
+/* shortcut: exceptions further than this many occurrences are stale (55 years of a daily series);
+   raise it if a real series ever needs one later — each 10000 costs ~20 ms */
+#define MAX_MATCH	20000
 #define NONE		ICAL_RECURRENCE_ARRAY_MAX
 
 static const char *const DAYS[] = { "SU", "MO", "TU", "WE", "TH", "FR", "SA" };
@@ -255,8 +258,8 @@ static int cmp_target(const void *a, const void *b)
 }
 
 /* Walks the rule up to stop (0: its end); marks targets that are occurrences.
-   false: more than MAX_WALK occurrences. */
-static bool walk(const struct icalrecurrencetype *r, const struct icaltimetype *start, uint32_t stop,
+   0: done; 1: stopped after cap occurrences; -1: libical refused the rule. */
+static int walk(const struct icalrecurrencetype *r, const struct icaltimetype *start, uint32_t stop, uint32_t cap,
 		 struct target *t, size_t nt, uint32_t *count, uint32_t *last)
 {
 	icalrecur_iterator *it = icalrecur_iterator_new(*r, *start);
@@ -264,13 +267,13 @@ static bool walk(const struct icalrecurrencetype *r, const struct icaltimetype *
 	uint32_t c = 0, m;
 	size_t i = 0;
 
-	if (!it) return false;
+	if (!it) return -1;
 	for (occ = icalrecur_iterator_next(it); !icaltime_is_null_time(occ); occ = icalrecur_iterator_next(it)) {
 		m = to_min(&occ);
 		if (stop && m > stop) break;
-		if (++c > MAX_WALK) {
+		if (++c > cap) {
 			icalrecur_iterator_free(it);
-			return false;
+			return 1;
 		}
 		while (i < nt && t[i].min < m) i++;
 		for (; i < nt && t[i].min == m; i++) t[i].hit = true;
@@ -278,7 +281,7 @@ static bool walk(const struct icalrecurrencetype *r, const struct icaltimetype *
 	}
 	icalrecur_iterator_free(it);
 	if (count) *count = c;
-	return true;
+	return 0;
 }
 
 /* The UNTIL in the series' wall clock (iCal writes it in UTC for zoned series). */
@@ -466,6 +469,7 @@ enum mapistore_error dav_recur_to_mapi(TALLOC_CTX *mem, const struct dav_ical *i
 	struct dav_line *de;
 	TALLOC_CTX *tmp;
 	uint32_t last = 0, count = 0, dur = 0;
+	int w;
 	size_t nt, i, nd = 0;
 
 	if (!m || !dav_icomp_find(m, "RRULE", 0)) return MAPISTORE_ERR_NOT_FOUND;
@@ -479,7 +483,12 @@ enum mapistore_error dav_recur_to_mapi(TALLOC_CTX *mem, const struct dav_ical *i
 	p = &a->RecurrencePattern;
 	fill_pattern(p, &r, &s.start);
 	if (r.count || !icaltime_is_null_time(r.until)) {
-		if (!walk(&r, &s.start, 0, NULL, 0, &count, &last) || !count) goto bad_walk;
+		if ((w = walk(&r, &s.start, 0, MAX_WALK, NULL, 0, &count, &last)) || !count) {
+			if (w < 0) OC_DEBUG(3, "DAV backend: libical cannot iterate the rule; not shown as a series\n");
+			else if (w) OC_DEBUG(3, "DAV backend: series with more than %d occurrences not shown as a series\n", MAX_WALK);
+			else OC_DEBUG(3, "DAV backend: series without occurrences not shown as a series\n");
+			goto invalid;
+		}
 		p->EndType = r.count ? END_AFTER_N_OCCURRENCES : END_AFTER_DATE;
 		p->OccurrenceCount = count;
 		p->EndDate = day_of(last);
@@ -504,15 +513,19 @@ enum mapistore_error dav_recur_to_mapi(TALLOC_CTX *mem, const struct dav_ical *i
 	a->EndTimeOffset = a->StartTimeOffset + dur;
 
 	if (!(t = targets_of(tmp, &s, m, &nt))) goto nomem;
-	if (nt && !walk(&r, &s.start, t[nt - 1].min, t, nt, NULL, &last)) goto bad_walk;
+	/* targets past the bound are stale: never hit, logged below (Review Focus 4) */
+	if (nt && walk(&r, &s.start, t[nt - 1].min, MAX_MATCH, t, nt, NULL, &last) < 0) {
+		OC_DEBUG(3, "DAV backend: libical cannot iterate the rule; not shown as a series\n");
+		goto invalid;
+	}
 	p->DeletedInstanceDates = talloc_array(a, uint32_t, nt + 1);
 	p->ModifiedInstanceDates = talloc_array(a, uint32_t, nt + 1);
 	ex = talloc_zero_array(tmp, struct exc, nt + 1);
 	if (!p->DeletedInstanceDates || !p->ModifiedInstanceDates || !ex) goto nomem;
 	for (i = 0; i < nt; i++) {
 		if (!t[i].hit) {
-			OC_DEBUG(3, "DAV backend: %s at minute %u is not an occurrence of the series; left out of Outlook\n",
-				 t[i].ovr ? "override" : "EXDATE", t[i].min);
+			OC_DEBUG(3, "DAV backend: %s at minute %u is not an occurrence of the series (within %d); left out of Outlook\n",
+				 t[i].ovr ? "override" : "EXDATE", t[i].min, MAX_MATCH);
 			continue;
 		}
 		if (t[i].ovr && !exception_of(a, &s, m, &t[i], &ex[a->ExceptionCount].e, &ex[a->ExceptionCount].x)) {
@@ -537,8 +550,6 @@ enum mapistore_error dav_recur_to_mapi(TALLOC_CTX *mem, const struct dav_ical *i
 	talloc_free(tmp);
 	*out = a;
 	return MAPISTORE_SUCCESS;
-bad_walk:
-	OC_DEBUG(3, "DAV backend: series with more than %d occurrences (or none) not shown as a series\n", MAX_WALK);
 invalid:
 	talloc_free(tmp);
 	talloc_free(a);
@@ -700,6 +711,63 @@ static bool same_rule(const struct AppointmentRecurrencePattern *x, const struct
 	return true;
 }
 
+/* Is v (of line l) the occurrence on one of days[]? */
+static bool on_days(TALLOC_CTX *mem, const struct series *s, const struct dav_line *l, const char *v,
+		    const uint32_t *days, size_t n, uint32_t offset, uint32_t *day)
+{
+	struct icaltimetype tt;
+	uint32_t at;
+
+	if (!local_of(mem, s, l, v, &tt)) return false;
+	at = to_min(&tt);
+	*day = day_of(at);
+	return n && (s->date || at - *day == offset) && bsearch(day, days, n, sizeof *days, cmp_u32);
+}
+
+/* EXDATE lines → want: removes the occurrences Outlook no longer deletes (have \ want),
+   adds want's missing dates; values Outlook cannot see (not occurrences) and untouched
+   lines stay as written. */
+static enum mapistore_error patch_exdates(TALLOC_CTX *tmp, const struct dav_ical *ic, struct dav_icomp *m,
+					  const uint32_t *have, size_t nhave, const uint32_t *want, size_t nwant,
+					  uint32_t offset, bool date, const char *tzid, bool utc)
+{
+	bool *seen = talloc_zero_array(tmp, bool, nwant + 1);
+	struct dav_line *l;
+	struct series s;
+	unsigned k = 0;
+	size_t i;
+
+	if (!seen) return MAPISTORE_ERR_NO_MEMORY;
+	if (!series_of(tmp, ic, m, &s)) return MAPISTORE_ERR_INVALID_DATA;
+	while ((l = dav_icomp_find(m, "EXDATE", k))) {
+		char *list = talloc_strdup(tmp, l->value), *keep = talloc_strdup(tmp, ""), *save = NULL, *v;
+		bool changed = false;
+
+		for (v = list ? strtok_r(list, ",", &save) : NULL; keep && v; v = strtok_r(NULL, ",", &save)) {
+			uint32_t day;
+			if (on_days(tmp, &s, l, v, want, nwant, offset, &day)) {
+				seen[(const uint32_t *)bsearch(&day, want, nwant, sizeof *want, cmp_u32) - want] = true;
+			} else if (on_days(tmp, &s, l, v, have, nhave, offset, &day)) {
+				changed = true;	/* Outlook restored this occurrence */
+				continue;
+			}
+			keep = talloc_asprintf_append_buffer(keep, "%s%s", *keep ? "," : "", v);
+		}
+		if (!list || !keep) return MAPISTORE_ERR_NO_MEMORY;
+		if (!changed) k++;
+		else if (*keep) dav_icomp_set(m, "EXDATE", k++, keep, NULL);
+		else dav_icomp_remove(m, "EXDATE", k);
+	}
+	for (i = 0; i < nwant; i++) {
+		const char *params[2];
+		char *v;
+		if (seen[i] || (i && want[i] == want[i - 1])) continue;
+		if (!(v = value_of(tmp, want[i] + (date ? 0 : offset), date, tzid, utc, params))) return MAPISTORE_ERR_NO_MEMORY;
+		dav_icomp_set(m, "EXDATE", k++, v, params);
+	}
+	return MAPISTORE_SUCCESS;
+}
+
 enum mapistore_error dav_recur_from_mapi(TALLOC_CTX *mem, struct dav_ical *ic, const struct AppointmentRecurrencePattern *a,
 					 const char *tzid, int64_t **starts, size_t *n)
 {
@@ -740,14 +808,10 @@ enum mapistore_error dav_recur_from_mapi(TALLOC_CTX *mem, struct dav_ical *ic, c
 		}
 		dav_icomp_set(m, "RRULE", 0, rule, NULL);
 	}
-	if (!have || nhave != nwant || memcmp(have, want, nwant * sizeof *want)) {
-		while (dav_icomp_find(m, "EXDATE", 0)) dav_icomp_remove(m, "EXDATE", 0);
-		for (i = 0; i < nwant; i++) {
-			const char *params[2];
-			char *v = value_of(tmp, want[i] + (date ? 0 : a->StartTimeOffset), date, tzid, utc, params);
-			if (!v) goto nomem;
-			dav_icomp_set(m, "EXDATE", i, v, params);
-		}
+	if ((!have || nhave != nwant || memcmp(have, want, nwant * sizeof *want))
+	    && (rc = patch_exdates(tmp, ic, m, have, nhave, want, nwant, a->StartTimeOffset, date, tzid, utc)) != MAPISTORE_SUCCESS) {
+		talloc_free(tmp);
+		return rc;
 	}
 	*n = a->ExceptionCount;
 	*starts = talloc_array(mem, int64_t, a->ExceptionCount + 1);

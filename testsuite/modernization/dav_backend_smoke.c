@@ -2985,6 +2985,56 @@ static int test_recur_daily_since_2010_fast(void)
     return 0;
 }
 
+/* a RECURRENCE-ID/EXDATE past the matching bound (2400) is stale: skipped, never a failed read */
+static int test_recur_far_orphan_override(void)
+{
+    const char *ovr = "BEGIN:VEVENT\r\nUID:r1\r\nRECURRENCE-ID" SPT "24000103T090000\r\nSUMMARY:Longe\r\n"
+                      "DTSTART" SPT "24000103T090000\r\nDTEND" SPT "24000103T100000\r\nEND:VEVENT\r\n"
+                      "BEGIN:VEVENT\r\nUID:r1\r\nRECURRENCE-ID" SPT "20261104T090000\r\nSUMMARY:Perto\r\n"
+                      "DTSTART" SPT "20261104T110000\r\nDTEND" SPT "20261104T120000\r\nEND:VEVENT\r\n";
+    char *t = series_text("DTSTART" SPT "20100104T090000\r\nDTEND" SPT "20100104T100000\r\nRRULE:FREQ=DAILY\r\n"
+                          "EXDATE" SPT "24000104T090000\r\n", ovr);
+    struct dav_ical *ic = dav_ical_parse(root, t, strlen(t));
+    struct AppointmentRecurrencePattern *a;
+    struct timespec t0, t1;
+    long ms;
+    CHECK(ic);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    CHECK(dav_recur_to_mapi(root, ic, &a) == MAPISTORE_SUCCESS);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    CHECK(ms < 100);
+    CHECK(a->ExceptionCount == 1 && a->ExceptionInfo[0].OriginalStartDate == mins(2026, 11, 4, 9, 0)
+          && a->RecurrencePattern.DeletedInstanceCount == 1 && a->RecurrencePattern.DeletedInstanceDates[0] == mins(2026, 11, 4, 0, 0));
+    return 0;
+}
+
+/* Outlook removes the EXDATE it sees; a stale one it never saw stays as written */
+static int test_recur_stale_exdate_kept(void)
+{
+    const char *rule = "DTSTART" SPT "20261102T090000\r\nDTEND" SPT "20261102T100000\r\nRRULE:FREQ=DAILY;COUNT=5\r\n";
+    char *outlook = series_text(rule, NULL);
+    char *both = series_text(talloc_asprintf(root, "%sEXDATE" SPT "20261103T090000\r\nEXDATE" SPT "20261210T090000\r\n", rule), NULL);
+    char *stale = series_text(talloc_asprintf(root, "%sEXDATE" SPT "20261210T090000\r\n", rule), NULL);
+    char *list = series_text(talloc_asprintf(root, "%sEXDATE" SPT "20261103T090000,20261210T090000\r\n", rule), NULL);
+    char *list_after = series_text(talloc_asprintf(root, "%sEXDATE;TZID=" SP ":20261210T090000\r\n", rule), NULL);
+    struct dav_ical *o = dav_ical_parse(root, outlook, strlen(outlook)), *ic;
+    struct AppointmentRecurrencePattern *a, *b;
+    int64_t *starts;
+    size_t n;
+    CHECK(o && dav_recur_to_mapi(root, o, &a) == MAPISTORE_SUCCESS && a->RecurrencePattern.DeletedInstanceCount == 0);
+    CHECK((ic = dav_ical_parse(root, both, strlen(both))) && dav_recur_from_mapi(root, ic, a, SP, &starts, &n) == MAPISTORE_SUCCESS);
+    CHECK(strcmp(dav_ical_render(root, ic), stale) == 0);
+    CHECK((ic = dav_ical_parse(root, list, strlen(list))) && dav_recur_from_mapi(root, ic, a, SP, &starts, &n) == MAPISTORE_SUCCESS);
+    CHECK(strcmp(dav_ical_render(root, ic), list_after) == 0);
+    /* and Outlook adding one keeps the stale line too */
+    CHECK((ic = dav_ical_parse(root, both, strlen(both))) && dav_recur_to_mapi(root, ic, &b) == MAPISTORE_SUCCESS);
+    CHECK((ic = dav_ical_parse(root, stale, strlen(stale))) && dav_recur_from_mapi(root, ic, b, SP, &starts, &n) == MAPISTORE_SUCCESS);
+    CHECK(strcmp(dav_ical_render(root, ic), series_text(talloc_asprintf(root, "%sEXDATE" SPT "20261210T090000\r\n"
+                                                                          "EXDATE;TZID=" SP ":20261103T090000\r\n", rule), NULL)) == 0);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -3024,7 +3074,7 @@ int main(int argc, char **argv)
         || test_recur_monthly_second_tuesday() || test_recur_monthly_last_friday() || test_recur_yearly()
         || test_recur_no_end() || test_recur_exdate_and_override() || test_recur_override_fields()
         || test_recur_lisbon_dst_series() || test_recur_unsupported() || test_recur_orphan_override()
-        || test_recur_daily_since_2010_fast()
+        || test_recur_daily_since_2010_fast() || test_recur_far_orphan_override() || test_recur_stale_exdate_kept()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()) { fake_stop(); return 1; }
     printf("dav backend smoke: ok\n");
     talloc_free(root);
