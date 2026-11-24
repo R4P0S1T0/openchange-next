@@ -484,6 +484,27 @@ static bool occurrence_notes(TALLOC_CTX *mem, char **notes, const char *today, c
 	return true;
 }
 
+/* RECURRENCE-IDs of the overrides of text that are no occurrence of its rule (all of them when the rule cannot be
+   read): stale since a change made elsewhere, never Outlook's to drop (Review Focus 4) */
+static int64_t *stale_rids(TALLOC_CTX *mem, const char *text, size_t *n)
+{
+	struct dav_ical *ic = dav_ical_parse(mem, text, strlen(text));
+	struct AppointmentRecurrencePattern *arp;
+	struct dav_icomp **all, **match = NULL;
+	struct dav_line *rl;
+	size_t nall = 0, nmatch = 0, i, j;
+	int64_t *out;
+
+	*n = 0;
+	if (!ic || !(all = dav_ical_overrides(mem, ic, &nall)) || !(out = talloc_array(mem, int64_t, nall + 1))) return NULL;
+	if (dav_recur_exceptions(mem, ic, &arp, &match) == MAPISTORE_SUCCESS) nmatch = arp->ExceptionCount;
+	for (i = 0; i < nall; i++) {
+		for (j = 0; j < nmatch && match[j] != all[i]; j++);
+		if (j == nmatch) out[(*n)++] = (rl = dav_icomp_find(all[i], "RECURRENCE-ID", 0)) ? dav_tz_utc(ic, rl) : 0;
+	}
+	return out;
+}
+
 enum mapistore_error dav_cal_merge(TALLOC_CTX *mem_ctx, struct dav_ical *server, const char *outlook[DAV_C_COUNT],
 				   const bool present[DAV_C_COUNT], const uint64_t base[DAV_C_COUNT],
 				   struct dav_cal_override *ovr, size_t n_ovr, const uint64_t *base_ovr_fp,
@@ -609,6 +630,8 @@ enum mapistore_error dav_cal_merge(TALLOC_CTX *mem_ctx, struct dav_ical *server,
 	    (base && present[DAV_C_RULE] && dav_fp(key, key_len, DAV_C_FP_ID(DAV_C_RULE), new_rule) != base[DAV_C_RULE])) {
 		enum mapistore_error rc = dav_recur_exceptions(tmp, server, &arp, &match);
 		bool rule_by_outlook = d[DAV_C_RULE] > 0;	/* whose rule this is */
+		size_t nstale, k;
+		int64_t *stale = stale_rids(tmp, before, &nstale);
 
 		if (rc == MAPISTORE_SUCCESS) nmatch = arp->ExceptionCount;
 		/* no series any more: none matches; a rule Outlook cannot read: left alone */
@@ -620,6 +643,8 @@ enum mapistore_error dav_cal_merge(TALLOC_CTX *mem_ctx, struct dav_ical *server,
 
 			for (j = 0; j < nmatch && match[j] != all[i]; j++);
 			if (j < nmatch) continue;
+			for (k = 0; k < nstale && stale[k] != rid; k++);
+			if (k < nstale) continue;	/* not an occurrence before either: left alone */
 			/* the other side's changes to it (the rule's side dropped its own) as conflict lines; a value already in a
 			   line from the occurrence's own decision (server's on 2, Outlook's on -2) is not repeated, and a value
 			   Outlook was not allowed to write (-1 after a lock) is none of Outlook's */

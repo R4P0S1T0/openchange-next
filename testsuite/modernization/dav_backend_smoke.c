@@ -5168,8 +5168,34 @@ static int test_cal_merge_dropped_occurrence_line(void)
     return 0;
 }
 
+/* I3 (Review Focus 4): Outlook cuts the series; the 12-10 override (an occurrence of the old rule) goes, the 12-11
+   one (a Friday, already stale before) stays byte for byte and gets no line. */
+#define RORF "BEGIN:VEVENT\r\nUID:rs\r\nRECURRENCE-ID;TZID=" SP ":20261211T090000\r\nSUMMARY:Orfa\r\n" \
+    "DTSTART;TZID=" SP ":20261211T090000\r\nDTEND;TZID=" SP ":20261211T100000\r\nEND:VEVENT\r\n"
+static int test_cal_merge_rule_change_keeps_orphan(void)
+{
+    struct dav_ical *b = cal_ical(RSER("FREQ=WEEKLY;COUNT=5", "X") RORF), *server = cal_ical(RSER("FREQ=WEEKLY;COUNT=5", "X") RORF);
+    struct dav_cal_override o;
+    uint64_t base[DAV_F_COUNT], bo = ovr_fp_of(b);
+    char *v[DAV_C_COUNT], *out;
+    bool p[DAV_C_COUNT];
+
+    cal_fps(b, base);
+    no_cal(v, p);
+    p[DAV_C_RULE] = true;
+    v[DAV_C_RULE] = "RRULE:FREQ=WEEKLY;COUNT=2";
+    memset(&o, 0, sizeof o);
+    o.rid = ft_utc(2026, 12, 10, 12, 0);
+    o.removed = true;
+    CHECK(cal_merge(server, v, p, base, &o, 1, &bo, 200, 100) == MAPISTORE_SUCCESS);
+    out = dav_ical_render(root, server);
+    CHECK(strstr(out, "RRULE:FREQ=WEEKLY;COUNT=2\r\n") && !strstr(out, "RECURRENCE-ID;TZID=" SP ":20261210") && strstr(out, RORF));
+    CHECK(!strcmp(desc_of(server), ""));
+    return 0;
+}
+
 /* Someone else's meeting: the organizer cut the series and retitled 12-10; Outlook's (older) title of it, a field it
-   may not write, is dropped with the occurrence without a line. */
+   may not write, is not written and gets no line; the override, stale since the organizer's cut, stays (Focus 4). */
 static int test_cal_merge_locked_dropped_no_line(void)
 {
     struct dav_ical *b = cal_ical(RSER("FREQ=WEEKLY;COUNT=5", "X")), *server = cal_ical(RSER("FREQ=WEEKLY;COUNT=2", "Y"));
@@ -5190,7 +5216,7 @@ static int test_cal_merge_locked_dropped_no_line(void)
     CHECK(dav_cal_merge(root, server, (const char **)v, p, base, &o, 1, &bo, 100, 200, test_key, sizeof test_key, TODAY, locked)
           == MAPISTORE_SUCCESS);
     out = dav_ical_render(root, server);
-    CHECK(strstr(out, "RRULE:FREQ=WEEKLY;COUNT=2\r\n") && !strstr(out, "RECURRENCE-ID") && !strstr(out, "SUMMARY:Z"));
+    CHECK(strstr(out, "RRULE:FREQ=WEEKLY;COUNT=2\r\n") && strstr(out, "RECURRENCE-ID") && strstr(out, "SUMMARY:Y\r\n") && !strstr(out, "SUMMARY:Z"));
     CHECK(!strcmp(desc_of(server), ""));
     return 0;
 }
@@ -5252,7 +5278,7 @@ int main(int argc, char **argv)
         || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()
         || test_cal_merge_server_rule_newer() || test_cal_merge_outlook_override_newer() || test_cal_merge_locked_server_wins_silent()
         || test_cal_exception_dismiss_not_written() || test_cal_lisbon_series_write() || test_cal_all_day_write()
-        || test_cal_merge_dropped_occurrence_line() || test_cal_merge_locked_dropped_no_line()) {
+        || test_cal_merge_dropped_occurrence_line() || test_cal_merge_rule_change_keeps_orphan() || test_cal_merge_locked_dropped_no_line()) {
         fake_stop();
         return 1;
     }
