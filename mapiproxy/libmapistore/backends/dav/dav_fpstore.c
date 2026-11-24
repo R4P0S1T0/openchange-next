@@ -260,18 +260,20 @@ enum mapistore_error dav_fp_delete(struct dav_fpstore *s, const char *user, cons
 	return ret;
 }
 
-enum { NOT_MEMBER, LIVE, GONE };
+enum { NOT_MEMBER, LIVE, GONE, PART_GONE };
 
-/* Where href (normalized) stands for book (normalized, no trailing '/') and its live hrefs. */
+/* Where href (normalized) stands for book (normalized, no trailing '/') and its live hrefs. An event's override
+   row ("<href>#<RECURRENCE-ID>") is PART_GONE with its event, else left alone. */
 static int classify(const char *book, const char *href, char **live, size_t n)
 {
-	size_t bl = strlen(book), i;
+	const char	*hash = strchr(href, '#');
+	size_t		bl = strlen(book), hl = hash ? (size_t) (hash - href) : strlen(href), i;
 
 	if (strncmp(href, book, bl) != 0 || href[bl] != '/') return NOT_MEMBER;
 	for (i = 0; i < n; i++) {
-		if (strcmp(live[i], href) == 0) return LIVE;
+		if (strncmp(live[i], href, hl) == 0 && live[i][hl] == '\0') return hash ? NOT_MEMBER : LIVE;
 	}
-	return GONE;
+	return hash ? PART_GONE : GONE;
 }
 
 static bool href_add(TALLOC_CTX *mem_ctx, char ***list, size_t *k, const char *href)
@@ -460,7 +462,7 @@ enum mapistore_error dav_fp_prune(struct dav_fpstore *s, const char *user, const
 			if (where == GONE) {
 				TALLOC_FREE(r->etag);
 				if (!href_add(mem_ctx, &gone, &k, r->href)) ret = MAPISTORE_ERR_NO_MEMORY;
-			} else if (where == LIVE && !r->etag && !href_add(tmp, &drop, &ndrop, r->href)) {
+			} else if (((where == LIVE && !r->etag) || where == PART_GONE) && !href_add(tmp, &drop, &ndrop, r->href)) {
 				ret = MAPISTORE_ERR_NO_MEMORY;
 			}
 		}
@@ -475,7 +477,7 @@ enum mapistore_error dav_fp_prune(struct dav_fpstore *s, const char *user, const
 				if (!row[0]) continue;
 				where = classify(book_href, row[0], live, n);
 				if ((where == GONE && (!href_add(mem_ctx, &gone, &k, row[0]) || (!dead && !href_add(tmp, &mark, &nmark, row[0])))) ||
-				    (where == LIVE && dead && !href_add(tmp, &drop, &ndrop, row[0]))) {
+				    (((where == LIVE && dead) || where == PART_GONE) && !href_add(tmp, &drop, &ndrop, row[0]))) {
 					ret = MAPISTORE_ERR_NO_MEMORY;
 				}
 			}

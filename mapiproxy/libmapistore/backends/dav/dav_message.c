@@ -1,5 +1,5 @@
 /*
-   CardDAV mapistore backend: contacts and distribution lists as Outlook messages (read side)
+   CardDAV mapistore backend: contacts and distribution lists as Outlook messages, and (CalDAV) appointments
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -19,6 +19,7 @@
 #include "dav_backend.h"
 #include "dav_http.h"
 #include "dav_fpstore.h"
+#include "dav_tz.h"
 
 /* Outlook shows a contact's picture from this attachment (MS-OXOCNTC 2.2.1.8). */
 #define CONTACT_PICTURE "ContactPicture.jpg"
@@ -109,7 +110,7 @@ static bool has_photo(TALLOC_CTX *mem_ctx, struct dav_folder *f, const struct da
 }
 
 void *dav_item_value(TALLOC_CTX *mem_ctx, struct dav_folder *f, uint64_t mid, const char *norm, const char *etag,
-		     const struct dav_card *card, enum MAPITAGS tag)
+		     const struct dav_card *card, const struct dav_ical *ical, enum MAPITAGS tag)
 {
 	struct dav_member_resolver	r;
 	void				*v;
@@ -137,13 +138,84 @@ void *dav_item_value(TALLOC_CTX *mem_ctx, struct dav_folder *f, uint64_t mid, co
 	case PidTagAttachDataBinary:
 		return NULL;	/* the picture's bytes belong to its attachment */
 	default:
+		if (ical) {
+			return dav_cal_get_prop(mem_ctx, ical, &f->ctx->cal_tags, dav_context_user_addrs(f->ctx), tag, &v)
+			       == MAPISTORE_SUCCESS ? v : NULL;
+		}
 		return card && dav_card_get_prop(mem_ctx, card, &f->ctx->tags, &r, tag, &v) == MAPISTORE_SUCCESS ? v : NULL;
 	}
 }
 
+/* Every merge field's fingerprint of an event: fp[DAV_C_*] (the rest 0). */
+static void fp_event(const uint8_t *key, size_t key_len, const struct dav_ical *ic, const struct dav_icomp *vevent,
+		     uint64_t fp[DAV_F_COUNT])
+{
+	TALLOC_CTX	*tmp = talloc_new(NULL);
+	int		f;
+
+	memset(fp, 0, DAV_F_COUNT * sizeof *fp);
+	for (f = 0; f < DAV_C_COUNT; f++) {
+		fp[f] = dav_fp(key, key_len, DAV_C_FP_ID(f), tmp && vevent ? dav_cfield_get(tmp, ic, vevent, f) : NULL);
+	}
+	talloc_free(tmp);
+}
+
+/* An override is one merge field: fp[0] over its mapped fields, as "<field>=<value>\n" lines (the rest 0). */
+static void fp_override(const uint8_t *key, size_t key_len, const struct dav_ical *ic, const struct dav_icomp *ovr,
+			uint64_t fp[DAV_F_COUNT])
+{
+	TALLOC_CTX	*tmp = talloc_new(NULL);
+	char		*s = tmp ? talloc_strdup(tmp, "") : NULL, *v;
+	int		f;
+
+	for (f = 0; s && f < DAV_C_COUNT; f++) {
+		if ((v = dav_cfield_get(tmp, ic, ovr, f))) s = talloc_asprintf_append_buffer(s, "%d=%s\n", f, v);
+	}
+	memset(fp, 0, DAV_F_COUNT * sizeof *fp);
+	fp[0] = dav_fp(key, key_len, DAV_C_FP_ID(DAV_C_COUNT), s);
+	talloc_free(tmp);
+}
+
+/* The fingerprint row of an override: href "#" its RECURRENCE-ID as UTC YYYYMMDDTHHMMSSZ; NULL when unreadable.
+   shortcut: a server path with a literal '#' (encoded %23) would read as an override's row; SOGo names items by
+   UID, so none is expected. */
+static char *override_key(TALLOC_CTX *mem_ctx, const struct dav_ical *ic, const struct dav_icomp *ovr, const char *norm)
+{
+	struct dav_line	*l = dav_icomp_find(ovr, "RECURRENCE-ID", 0);
+	int64_t		ft = l ? dav_tz_utc(ic, l) : 0;
+	time_t		t = (time_t) (ft / 10000000LL - 11644473600LL);
+	struct tm	tm;
+	char		buf[20];
+
+	if (!ft || !gmtime_r(&t, &tm) || !strftime(buf, sizeof buf, "%Y%m%dT%H%M%SZ", &tm)) return NULL;
+	return talloc_asprintf(mem_ctx, "%s#%s", norm, buf);
+}
+
+/* The overrides of the version Outlook is now shown: one row each (Outlook's exceptions merge one by one). */
+static enum mapistore_error record_overrides(struct dav_context *ctx, const struct dav_settings *st, const char *norm,
+					     const char *etag, const struct dav_ical *ic)
+{
+	TALLOC_CTX		*tmp = talloc_new(NULL);
+	struct dav_icomp	**ovr;
+	uint64_t		fp[DAV_F_COUNT];
+	enum mapistore_error	ret = tmp ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+	size_t			n = 0, i;
+	char			*key;
+
+	ovr = tmp ? dav_ical_overrides(tmp, ic, &n) : NULL;
+	for (i = 0; ret == MAPISTORE_SUCCESS && i < n; i++) {
+		if (!(key = override_key(tmp, ic, ovr[i], norm))) continue;
+		fp_override(st->fp_key, st->fp_key_len, ic, ovr[i], fp);
+		ret = dav_fp_put(ctx->fp, ctx->username, key, fp, etag);
+	}
+	talloc_free(tmp);
+	return ret;
+}
+
 /* Fingerprints of the version Outlook is now shown: the last one shown (what a delete names) and one of the
    versions an upload's PredecessorChangeList can name as its base. */
-static void record_fingerprints(struct dav_context *ctx, const char *norm, const char *etag, const struct dav_card *card)
+static void record_fingerprints(struct dav_context *ctx, const char *norm, const char *etag, const struct dav_card *card,
+				const struct dav_ical *ical)
 {
 	const struct dav_settings	*settings = dav_backend_settings();
 	TALLOC_CTX			*tmp = talloc_new(NULL);
@@ -151,8 +223,10 @@ static void record_fingerprints(struct dav_context *ctx, const char *norm, const
 	struct Binary_r			*ck;
 	enum mapistore_error		ret;
 
-	dav_fp_card(settings->fp_key, settings->fp_key_len, card, fp);
+	if (ical) fp_event(settings->fp_key, settings->fp_key_len, ical, dav_ical_master(ical), fp);
+	else dav_fp_card(settings->fp_key, settings->fp_key_len, card, fp);
 	ret = dav_fp_put(ctx->fp, ctx->username, norm, fp, etag);
+	if (ret == MAPISTORE_SUCCESS && ical) ret = record_overrides(ctx, settings, norm, etag, ical);
 	ck = tmp ? dav_change_value(tmp, ctx, dav_item_uri(tmp, ctx, norm), etag, PidTagChangeKey) : NULL;
 	if (ret == MAPISTORE_SUCCESS) {
 		ret = ck ? dav_fp_version_put(ctx->fp, ctx->username, norm, ck, fp, etag) : MAPISTORE_ERR_NO_MEMORY;
@@ -183,11 +257,12 @@ static enum mapistore_error open_message(void *folder, TALLOC_CTX *mem_ctx, uint
 		if (ret != MAPISTORE_SUCCESS) return ret;
 		if (!(it = dav_item_by_mid(ctx, mid))) return MAPISTORE_ERR_NOT_FOUND;
 	}
-	if (!it->card) {
+	if (!it->card && !it->ical) {
 		h = dav_context_http(ctx, ctx);
 		ret = h ? dav_get(h, ctx, it->href, &body, &etag) : MAPISTORE_ERR_CONN_REFUSED;
 		talloc_free(h);
-		if (ret == MAPISTORE_SUCCESS && !(it->card = dav_card_parse(ctx, body, strlen(body)))) {
+		if (ret == MAPISTORE_SUCCESS && !(ctx->kind == DAV_KIND_CALENDAR ? (void *) (it->ical = dav_ical_parse(ctx, body, strlen(body)))
+										 : (void *) (it->card = dav_card_parse(ctx, body, strlen(body))))) {
 			ret = MAPISTORE_ERR_INVALID_DATA;
 		}
 		talloc_free(body);
@@ -201,7 +276,7 @@ static enum mapistore_error open_message(void *folder, TALLOC_CTX *mem_ctx, uint
 	}
 	m = talloc_zero(mem_ctx, struct dav_message);
 	if (!m || !(m->href = talloc_strdup(m, it->norm)) || !(m->etag = talloc_strdup(m, it->etag)) ||
-	    !(m->path = talloc_strdup(m, it->href)) || !talloc_reference(m, it->card)) {
+	    !(m->path = talloc_strdup(m, it->href)) || !talloc_reference(m, it->card ? (void *) it->card : (void *) it->ical)) {
 		talloc_free(m);
 		return MAPISTORE_ERR_NO_MEMORY;
 	}
@@ -209,6 +284,7 @@ static enum mapistore_error open_message(void *folder, TALLOC_CTX *mem_ctx, uint
 	m->folder = f;
 	m->mid = mid;
 	m->card = it->card;
+	m->ical = it->ical;
 	{
 		char *given_etag = NULL;
 
@@ -217,7 +293,7 @@ static enum mapistore_error open_message(void *folder, TALLOC_CTX *mem_ctx, uint
 			m->has_given = true;
 		}
 	}
-	record_fingerprints(ctx, it->norm, it->etag, it->card);
+	record_fingerprints(ctx, it->norm, it->etag, it->card, it->ical);
 	*messagep = m;
 	return MAPISTORE_SUCCESS;
 }
@@ -243,7 +319,7 @@ enum mapistore_error dav_message_properties(struct dav_message *m, TALLOC_CTX *m
 							      dav_item_uri(mem_ctx, m->folder->ctx, m->href),
 							      &m->folder->ctx->replica_guid, m->held_cn, 0, tags[i]);
 		} else if (m->href) {
-			data[i].data = dav_item_value(mem_ctx, m->folder, m->mid, m->href, m->etag, m->card, tags[i]);
+			data[i].data = dav_item_value(mem_ctx, m->folder, m->mid, m->href, m->etag, m->card, m->ical, tags[i]);
 		}
 		data[i].error = data[i].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
 	}
@@ -281,7 +357,9 @@ enum mapistore_error dav_attachment_properties(struct dav_message *m, TALLOC_CTX
 	return MAPISTORE_SUCCESS;
 }
 
-/* Contacts carry no recipients. */
+/* Contacts carry no recipients.
+   shortcut: an appointment's attendees are not given as recipients yet (dav_cal_attendees has them); add them when
+   Outlook must show who is invited. */
 static enum mapistore_error get_message_data(void *object, TALLOC_CTX *mem_ctx, struct mapistore_message **msgp)
 {
 	struct dav_message		*m = object;
@@ -292,7 +370,8 @@ static enum mapistore_error get_message_data(void *object, TALLOC_CTX *mem_ctx, 
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
 	msg = talloc_zero(mem_ctx, struct mapistore_message);
-	name = msg ? dav_item_value(msg, m->folder, m->mid, m->href, m->etag, m->card, PidTagDisplayName) : NULL;
+	name = msg ? dav_item_value(msg, m->folder, m->mid, m->href, m->etag, m->card, m->ical,
+				    m->folder->ctx->kind == DAV_KIND_CALENDAR ? PidTagNormalizedSubject : PidTagDisplayName) : NULL;
 	if (!msg || !(msg->subject_prefix = talloc_strdup(msg, "")) ||
 	    !(msg->normalized_subject = name ? name : talloc_strdup(msg, "")) || !(msg->columns = talloc_zero(msg, struct SPropTagArray))) {
 		talloc_free(msg);
@@ -727,6 +806,10 @@ static enum mapistore_error save(void *message, TALLOC_CTX *mem_ctx)
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
 	ctx = m->folder->ctx;
+	/* shortcut: appointments are read-only until the calendar write path (M6 slice 2 Task 8) */
+	if (ctx->kind != DAV_KIND_CONTACTS) {
+		return MAPISTORE_ERR_DENIED;
+	}
 	tmp = talloc_new(NULL);
 	row = tmp ? outlook_row(tmp, m) : NULL;
 	h = row ? dav_context_http(ctx, tmp) : NULL;
@@ -769,7 +852,7 @@ static enum mapistore_error save(void *message, TALLOC_CTX *mem_ctx)
 	if (ret != MAPISTORE_SUCCESS) {
 		OC_DEBUG(1, "DAV backend: index of mid 0x%"PRIx64" not updated (%s)\n", m->mid, mapistore_errstr(ret));
 	}
-	record_fingerprints(ctx, norm, etag, c);
+	record_fingerprints(ctx, norm, etag, c, NULL);
 	/* the message is now the stored version: a later save merges from it */
 	path = talloc_strdup(m, path);	/* may be m->path */
 	talloc_free(m->href);

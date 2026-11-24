@@ -119,13 +119,27 @@ static char *escape_segment(TALLOC_CTX *mem_ctx, const char *s, bool keep_pct)
 	return o;
 }
 
-/* dav_url with every %u replaced by the user's name. */
-static char *home_url(TALLOC_CTX *mem_ctx, const char *username)
+static const char *kind_uri(enum dav_kind kind)
+{
+	return kind == DAV_KIND_CALENDAR ? DAV_CALENDAR_URI : DAV_CONTACTS_URI;
+}
+
+/* The user's default book or calendar: Outlook's Contacts or Calendar folder. */
+static const char *personal_uri(enum dav_kind kind)
+{
+	return kind == DAV_KIND_CALENDAR ? DAV_CALENDAR_URI "personal/" : DAV_CONTACTS_URI "personal/";
+}
+
+/* dav_url (dav_calendar_url for a calendar) with every %u replaced by the user's name; NULL when not set. */
+static char *home_url(TALLOC_CTX *mem_ctx, const char *username, enum dav_kind kind)
 {
 	const struct dav_settings	*settings = dav_backend_settings();
-	const char			*t = settings->url_template, *u;
-	char				*user = escape_segment(mem_ctx, username, false), *o = talloc_strdup(mem_ctx, "");
+	const char			*t = kind == DAV_KIND_CALENDAR ? settings->cal_template : settings->url_template, *u;
+	char				*user, *o;
 
+	if (!t) return NULL;
+	user = escape_segment(mem_ctx, username, false);
+	o = talloc_strdup(mem_ctx, "");
 	while (o && user && (u = strstr(t, "%u"))) {
 		o = talloc_asprintf_append_buffer(o, "%.*s%s", (int) (u - t), t, user);
 		t = u + 2;
@@ -146,7 +160,17 @@ struct dav_http *dav_context_http(struct dav_context *ctx, TALLOC_CTX *mem_ctx)
 	return user_http(mem_ctx, ctx->username, ctx->home);
 }
 
-/* personal as the main Contacts folder; the other books are its subfolders (open_table, open_folder).
+/* The kinds this configuration offers (the calendar only with dav_calendar_url), in *n. */
+static const enum dav_kind *offered_kinds(size_t *n)
+{
+	static const enum dav_kind kinds[] = { DAV_KIND_CONTACTS, DAV_KIND_CALENDAR };
+
+	*n = dav_backend_settings()->cal_template ? 2 : 1;
+	return kinds;
+}
+
+/* personal as the main Contacts folder, and the personal calendar as the main Calendar folder; the other books
+   and calendars are their subfolders (open_table, open_folder).
    No password or SOGo unreachable: an error, so provisioning keeps the folders it knows. */
 static enum mapistore_error dav_list_contexts(const char *username, struct indexing_context *ictx,
 					      TALLOC_CTX *mem_ctx, struct mapistore_contexts_list **listp)
@@ -155,9 +179,9 @@ static enum mapistore_error dav_list_contexts(const char *username, struct index
 	struct dav_book			*books;
 	struct dav_http			*h;
 	TALLOC_CTX			*tmp;
-	enum mapistore_error		ret;
-	size_t				n, i;
-	bool				have_main = false;
+	enum mapistore_error		ret = MAPISTORE_SUCCESS;
+	const enum dav_kind		*kinds;
+	size_t				nkinds, k, n, i;
 
 	*listp = NULL;
 	if (!dav_backend_settings()) {
@@ -168,25 +192,28 @@ static enum mapistore_error dav_list_contexts(const char *username, struct index
 		talloc_free(tmp);
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
-	h = user_http(tmp, username, home_url(tmp, username));
-	ret = h ? dav_list_books(h, tmp, DAV_KIND_CONTACTS, &books, &n) : MAPISTORE_ERR_CONN_REFUSED;
-	if (ret != MAPISTORE_SUCCESS) {
-		OC_DEBUG(1, "DAV backend: address books of %s unavailable (%s); contacts folders kept\n", username,
-			 h ? mapistore_errstr(ret) : "no password");
-		talloc_free(tmp);
-		return MAPISTORE_ERR_CONN_REFUSED;
-	}
-	for (i = 0; i < n && !have_main; i++) {
-		if (strcmp(books[i].segment, "personal") != 0) continue;
+	kinds = offered_kinds(&nkinds);
+	for (k = 0; ret == MAPISTORE_SUCCESS && k < nkinds; k++) {
+		h = user_http(tmp, username, home_url(tmp, username, kinds[k]));
+		ret = h ? dav_list_books(h, tmp, kinds[k], &books, &n) : MAPISTORE_ERR_CONN_REFUSED;
+		if (ret != MAPISTORE_SUCCESS) {
+			OC_DEBUG(1, "DAV backend: %s of %s unavailable (%s); their folders kept\n",
+				 kinds[k] == DAV_KIND_CALENDAR ? "calendars" : "address books", username,
+				 h ? mapistore_errstr(ret) : "no password");
+			ret = MAPISTORE_ERR_CONN_REFUSED;
+			break;
+		}
+		for (i = 0; i < n && strcmp(books[i].segment, "personal") != 0; i++);
+		if (i == n) continue;
 		e = talloc_zero(mem_ctx, struct mapistore_contexts_list);
-		if (!e || !(e->url = talloc_asprintf(e, DAV_CONTACTS_URI "%s/", books[i].segment)) ||
+		if (!e || !(e->url = talloc_asprintf(e, "%s%s/", kind_uri(kinds[k]), books[i].segment)) ||
 		    !(e->name = talloc_strdup(e, books[i].displayname ? books[i].displayname : books[i].segment))) {
 			talloc_free(e);
 			ret = MAPISTORE_ERR_NO_MEMORY;
 			break;
 		}
-		e->role = MAPISTORE_CONTACTS_ROLE;
-		e->main_folder = have_main = true;
+		e->role = kinds[k] == DAV_KIND_CALENDAR ? MAPISTORE_CALENDAR_ROLE : MAPISTORE_CONTACTS_ROLE;
+		e->main_folder = true;
 		DLIST_ADD_END(list, e, struct mapistore_contexts_list *);
 	}
 	talloc_free(tmp);
@@ -250,7 +277,7 @@ static enum mapistore_error context_book(struct dav_context *ctx, const char *se
 {
 	const char *path = strchr(strstr(ctx->home, "://") ? strstr(ctx->home, "://") + 3 : ctx->home, '/');
 
-	ctx->uri = talloc_asprintf(ctx, DAV_CONTACTS_URI "%s/", segment);
+	ctx->uri = talloc_asprintf(ctx, "%s%s/", kind_uri(ctx->kind), segment);
 	ctx->book_href = talloc_asprintf(ctx, "%s%s%s/", path ? path : "/", path && path[strlen(path) - 1] == '/' ? "" : "/",
 					 escape_segment(ctx, segment, true));
 	ctx->book_norm = ctx->book_href ? dav_href_norm(ctx, ctx->book_href) : NULL;
@@ -270,7 +297,7 @@ static bool is_personal(const struct dav_context *ctx);
 static struct dav_folder *book_folder(TALLOC_CTX *mem_ctx, struct dav_context *like, const char *segment, bool kept)
 {
 	struct dav_context	*ctx, **grown;
-	char			*uri = talloc_asprintf(mem_ctx, DAV_CONTACTS_URI "%s/", segment);
+	char			*uri = talloc_asprintf(mem_ctx, "%s%s/", kind_uri(like->kind), segment);
 	size_t			i;
 
 	kept = kept && is_personal(like);
@@ -281,11 +308,13 @@ static struct dav_folder *book_folder(TALLOC_CTX *mem_ctx, struct dav_context *l
 	}
 	ctx = talloc_zero(kept ? (TALLOC_CTX *) like : mem_ctx, struct dav_context);
 	if (!ctx) return NULL;
+	ctx->kind = like->kind;
 	ctx->username = talloc_strdup(ctx, like->username);
 	ctx->ictx = like->ictx;
 	ctx->replica_guid = like->replica_guid;
 	ctx->mailbox_guid = like->mailbox_guid;
 	ctx->tags = like->tags;
+	ctx->cal_tags = like->cal_tags;
 	ctx->fp = like->fp;
 	ctx->home = talloc_strdup(ctx, like->home);
 	if (!ctx->username || !ctx->home || context_book(ctx, segment) != MAPISTORE_SUCCESS) {
@@ -305,7 +334,7 @@ static struct dav_folder *book_folder(TALLOC_CTX *mem_ctx, struct dav_context *l
 	return ctx->root;
 }
 
-/* The context's user is the session's own: a URI only chooses one of that user's books. */
+/* The context's user is the session's own: a URI only chooses one of that user's books or calendars. */
 static enum mapistore_error dav_create_context(TALLOC_CTX *mem_ctx, struct mapistore_connection_info *conn_info,
 					       struct indexing_context *ictx, const char *uri, void **backend_object)
 {
@@ -313,6 +342,7 @@ static enum mapistore_error dav_create_context(TALLOC_CTX *mem_ctx, struct mapis
 	const char		*seg;
 	char			*name;
 	size_t			len;
+	enum dav_kind		kind;
 	enum mapistore_error	ret;
 
 	*backend_object = NULL;
@@ -333,8 +363,13 @@ static enum mapistore_error dav_create_context(TALLOC_CTX *mem_ctx, struct mapis
 	if (strncmp(uri, DAV_NAMESPACE, strlen(DAV_NAMESPACE)) != 0) {
 		uri = talloc_asprintf(ctx, DAV_NAMESPACE "%s", uri);
 	}
-	len = strlen(DAV_CONTACTS_URI);
-	if (!uri || strncmp(uri, DAV_CONTACTS_URI, len) != 0 || strlen(uri + len) < 2 || uri[strlen(uri) - 1] != '/' ||
+	kind = uri && strncmp(uri, DAV_CALENDAR_URI, strlen(DAV_CALENDAR_URI)) == 0 ? DAV_KIND_CALENDAR : DAV_KIND_CONTACTS;
+	if (kind == DAV_KIND_CALENDAR && !dav_backend_settings()->cal_template) {
+		talloc_free(ctx);
+		return MAPISTORE_ERR_NOT_AVAILABLE;
+	}
+	len = strlen(kind_uri(kind));
+	if (!uri || strncmp(uri, kind_uri(kind), len) != 0 || strlen(uri + len) < 2 || uri[strlen(uri) - 1] != '/' ||
 	    strchr(uri + len, '/') != uri + strlen(uri) - 1) {
 		talloc_free(ctx);
 		return MAPISTORE_ERR_INVALID_URI;
@@ -345,6 +380,7 @@ static enum mapistore_error dav_create_context(TALLOC_CTX *mem_ctx, struct mapis
 		talloc_free(ctx);
 		return MAPISTORE_ERR_INVALID_URI;
 	}
+	ctx->kind = kind;
 	ctx->username = talloc_strdup(ctx, conn_info->username);
 	ctx->ictx = ictx;
 	ctx->replica_guid = conn_info->replica_guid;
@@ -354,7 +390,8 @@ static enum mapistore_error dav_create_context(TALLOC_CTX *mem_ctx, struct mapis
 		openchangedb_get_MailboxReplica(conn_info->oc_ctx, ctx->username, &repl_id, &ctx->replica_guid);
 		openchangedb_get_MailboxGuid(conn_info->oc_ctx, ctx->username, &ctx->mailbox_guid);
 	}
-	if (dav_named_tags_resolve(conn_info->mstore_ctx->nprops_ctx, &ctx->tags) != MAPISTORE_SUCCESS) {
+	if (dav_named_tags_resolve(conn_info->mstore_ctx->nprops_ctx, &ctx->tags) != MAPISTORE_SUCCESS ||
+	    (kind == DAV_KIND_CALENDAR && dav_cal_tags_resolve(conn_info->mstore_ctx->nprops_ctx, &ctx->cal_tags) != MAPISTORE_SUCCESS)) {
 		talloc_free(ctx);
 		return MAPISTORE_ERR_NOT_INITIALIZED;
 	}
@@ -365,7 +402,7 @@ static enum mapistore_error dav_create_context(TALLOC_CTX *mem_ctx, struct mapis
 		fpstore = dav_fpstore_open(NULL, lp ? lpcfg_parm_string(lp, NULL, "mapistore", "indexing_backend") : NULL);
 	}
 	ctx->fp = fpstore;
-	ctx->home = home_url(ctx, ctx->username);
+	ctx->home = home_url(ctx, ctx->username, kind);
 	if (!ctx->username || !ctx->home) {
 		talloc_free(ctx);
 		return MAPISTORE_ERR_NO_MEMORY;
@@ -375,9 +412,9 @@ static enum mapistore_error dav_create_context(TALLOC_CTX *mem_ctx, struct mapis
 		talloc_free(ctx);
 		return ret;
 	}
-	/* Opened on its own (by ID from the store), another book still sits under personal: flat on the
-	   server, so its URI does not say so. */
-	if (!is_personal(ctx) && fmid_for_uri(ctx, DAV_CONTACTS_URI "personal/", &ctx->root->parent_fid) != MAPISTORE_SUCCESS) {
+	/* Opened on its own (by ID from the store), another book or calendar still sits under personal: flat on
+	   the server, so its URI does not say so. */
+	if (!is_personal(ctx) && fmid_for_uri(ctx, personal_uri(kind), &ctx->root->parent_fid) != MAPISTORE_SUCCESS) {
 		ctx->root->parent_fid = 0;
 	}
 	*backend_object = ctx->root;
@@ -454,12 +491,16 @@ static void deleted_remove(struct dav_context *ctx, uint64_t mid)
 	}
 }
 
-/* Open messages keep their reference to the card. */
+/* Open messages keep their reference to the card or event. */
 static void item_drop_card(struct dav_context *ctx, struct dav_item *it)
 {
 	if (it->card) {
 		talloc_unlink(ctx, it->card);
 		it->card = NULL;
+	}
+	if (it->ical) {
+		talloc_unlink(ctx, it->ical);
+		it->ical = NULL;
 	}
 }
 
@@ -620,7 +661,7 @@ static enum mapistore_error context_books(struct dav_context *ctx, struct dav_bo
 
 	if (!fresh(ctx->books_at, ctx->books_gen)) {
 		h = dav_context_http(ctx, NULL);
-		ret = h ? dav_list_books(h, ctx, DAV_KIND_CONTACTS, &list, &nb) : MAPISTORE_ERR_CONN_REFUSED;
+		ret = h ? dav_list_books(h, ctx, ctx->kind, &list, &nb) : MAPISTORE_ERR_CONN_REFUSED;
 		talloc_free(h);
 		if (ret != MAPISTORE_SUCCESS) return ret;
 		talloc_free(ctx->books);
@@ -651,16 +692,18 @@ enum mapistore_error dav_context_fetch(struct dav_context *ctx)
 	}
 	for (i = 0; ret == MAPISTORE_SUCCESS && i < ctx->nitems;) {
 		for (k = 0; i < ctx->nitems && k < DAV_MULTIGET_BATCH; i++) {
-			if (ctx->items[i].card) continue;
+			if (ctx->items[i].card || ctx->items[i].ical) continue;
 			idx[k] = i;
 			hrefs[k++] = ctx->items[i].href;
 		}
 		if (!k) break;
-		ret = dav_multiget(h, tmp, DAV_KIND_CONTACTS, ctx->book_href, hrefs, k, &bodies, &etags);
+		ret = dav_multiget(h, tmp, ctx->kind, ctx->book_href, hrefs, k, &bodies, &etags);
 		for (; ret == MAPISTORE_SUCCESS && k > 0; k--) {
 			struct dav_item *it = &ctx->items[idx[k - 1]];
+			const char	*b = bodies[k - 1];
 
-			if (!bodies[k - 1] || !(it->card = dav_card_parse(ctx, bodies[k - 1], strlen(bodies[k - 1])))) continue;
+			if (!b || !(ctx->kind == DAV_KIND_CALENDAR ? (void *) (it->ical = dav_ical_parse(ctx, b, strlen(b)))
+								   : (void *) (it->card = dav_card_parse(ctx, b, strlen(b))))) continue;
 			/* the body shown is the version its ETag names */
 			if (etags[k - 1] && strcmp(etags[k - 1], it->etag) != 0) {
 				talloc_free(it->etag);
@@ -793,7 +836,7 @@ static char *book_displayname(struct dav_context *);
 
 static bool is_personal(const struct dav_context *ctx)
 {
-	return strcmp(ctx->uri, DAV_CONTACTS_URI "personal/") == 0;
+	return strcmp(ctx->uri, personal_uri(ctx->kind)) == 0;
 }
 
 static const char *row_string(struct SRow *row, enum MAPITAGS unicode_tag, enum MAPITAGS string8_tag)
@@ -807,7 +850,7 @@ static const char *row_string(struct SRow *row, enum MAPITAGS unicode_tag, enum 
 	return NULL;
 }
 
-/* The user's other books, as subfolders of personal (books are flat: none below another book). Their IDs
+/* The user's other books (calendars), as subfolders of personal (books are flat: none below another book). Their IDs
    come from the indexing of their URIs, so they stay the same across sessions. */
 static enum mapistore_error child_books(TALLOC_CTX *mem_ctx, struct dav_folder *p, struct dav_folder ***out, uint32_t *n)
 {
@@ -854,15 +897,18 @@ static enum mapistore_error child_books(TALLOC_CTX *mem_ctx, struct dav_folder *
 static enum mapistore_error open_folder(void *parent, TALLOC_CTX *mem_ctx, uint64_t fid, void **child)
 {
 	struct dav_folder	*p = parent, *f;
-	size_t			len = strlen(DAV_CONTACTS_URI);
+	const char		*prefix;
+	size_t			len;
 	char			*uri, *seg;
 	bool			soft;
 
 	if (!p || p->type != DAV_OBJ_FOLDER || !child) {
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
+	prefix = kind_uri(p->ctx->kind);
+	len = strlen(prefix);
 	if (!is_personal(p->ctx) || p->ctx->ictx->get_uri(p->ctx->ictx, p->ctx->username, mem_ctx, fid, &uri, &soft) != MAPISTORE_SUCCESS ||
-	    strncmp(uri, DAV_CONTACTS_URI, len) != 0 || strlen(uri + len) < 2 || strchr(uri + len, '/') != uri + strlen(uri) - 1 ||
+	    strncmp(uri, prefix, len) != 0 || strlen(uri + len) < 2 || strchr(uri + len, '/') != uri + strlen(uri) - 1 ||
 	    strcmp(uri, p->ctx->uri) == 0) {
 		return MAPISTORE_ERR_NOT_FOUND;
 	}
@@ -891,7 +937,8 @@ static enum mapistore_error create_folder(void *parent, TALLOC_CTX *mem_ctx, uin
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
 	klass = row_string(row, PidTagContainerClass, PR_CONTAINER_CLASS);
-	if (!is_personal(p->ctx) || (klass && strcmp(klass, "IPF.Contact") != 0)) {
+	/* shortcut: no calendar is made from Outlook yet; the calendar write path (M6 slice 2 Task 8) adds it */
+	if (!is_personal(p->ctx) || p->ctx->kind != DAV_KIND_CONTACTS || (klass && strcmp(klass, "IPF.Contact") != 0)) {
 		return MAPISTORE_ERR_DENIED;
 	}
 	name = row_string(row, PidTagDisplayName, PR_DISPLAY_NAME);
@@ -1150,7 +1197,8 @@ static enum mapistore_error deleted_books(struct dav_folder *f, struct UI8Array_
 	TALLOC_CTX		*tmp = talloc_new(NULL);
 	uint64_t		*fmids, *cn;
 	uint32_t		n = 0, nchildren = 0, i, j;
-	size_t			len = strlen(DAV_CONTACTS_URI);
+	const char		*prefix = kind_uri(f->ctx->kind);
+	size_t			len = strlen(prefix);
 	char			**uris, *state;
 	enum mapistore_error	ret;
 
@@ -1166,7 +1214,7 @@ static enum mapistore_error deleted_books(struct dav_folder *f, struct UI8Array_
 	for (i = 0; ret == MAPISTORE_SUCCESS && i < n; i++) {
 		const char *u = uris[i];
 
-		if (strncmp(u, DAV_CONTACTS_URI, len) != 0 || strchr(u + len, '/') != u + strlen(u) - 1 || !strcmp(u, f->ctx->uri)) continue;
+		if (strncmp(u, prefix, len) != 0 || strchr(u + len, '/') != u + strlen(u) - 1 || !strcmp(u, f->ctx->uri)) continue;
 		for (j = 0; j < nchildren && strcmp(children[j]->ctx->uri, u) != 0; j++);
 		if (j < nchildren) continue;
 		if (!ids->lpui8 || !state) {
@@ -1338,7 +1386,7 @@ static enum mapistore_error folder_properties(struct dav_folder *f, TALLOC_CTX *
 			set(d, book_displayname(ctx) ? talloc_strdup(mem_ctx, ctx->displayname) : NULL);
 			break;
 		case PidTagContainerClass:
-			set(d, talloc_strdup(mem_ctx, "IPF.Contact"));
+			set(d, talloc_strdup(mem_ctx, ctx->kind == DAV_KIND_CALENDAR ? "IPF.Appointment" : "IPF.Contact"));
 			break;
 		case PidTagFolderType:
 			set(d, dav_long(mem_ctx, 1)); /* FOLDER_GENERIC */
@@ -1389,20 +1437,32 @@ static const enum MAPITAGS message_candidates[] = {
 	PidTagMessageFlags, PidTagRead, PidTagHasAttachments,
 };
 
+static const enum MAPITAGS appointment_candidates[] = {
+	PidTagMessageClass, PidTagSubject, PidTagNormalizedSubject, PidTagBody, PidTagSensitivity, PidTagStartDate,
+	PidTagEndDate, PidTagSentRepresentingName, PidTagSentRepresentingEmailAddress, PidTagSentRepresentingAddressType,
+	PidTagSenderName, PidTagSenderEmailAddress, PidTagSenderAddressType, PidTagMid, PidTagFolderId, PidTagParentFolderId,
+	PidTagChangeNumber, PidTagChangeKey, PidTagPredecessorChangeList, PidTagLastModificationTime, PidTagMessageFlags,
+	PidTagRead, PidTagHasAttachments,
+};
+
 static const enum MAPITAGS attachment_candidates[] = {
 	PidTagAttachNumber, PidTagAttachMethod, PidTagAttachSize, PidTagRenderingPosition, PidTagAttachFlags,
 	PidTagAttachmentHidden, PidTagAttachLongFilename, PidTagAttachFilename, PidTagDisplayName, PidTagAttachExtension,
 	PidTagAttachDataBinary, PidTagAttachmentContactPhoto,
 };
 
-/* Candidates for an object type; messages add the contact's named properties of this store. */
+/* Candidates for an object type; messages add the contact's (appointment's) named properties of this store. */
 static struct SPropTagArray *candidates(TALLOC_CTX *mem_ctx, struct dav_context *ctx, uint32_t type)
 {
-	const enum MAPITAGS	*fixed = type == DAV_OBJ_FOLDER ? folder_candidates : type == DAV_OBJ_ATTACHMENT ? attachment_candidates : message_candidates;
-	size_t			n = type == DAV_OBJ_FOLDER ? N(folder_candidates)
-				    : type == DAV_OBJ_ATTACHMENT ? N(attachment_candidates) : N(message_candidates);
-	const uint32_t		*named = (const uint32_t *) &ctx->tags;	/* dav_named_tags holds only tags */
-	size_t			nnamed = type == DAV_OBJ_MESSAGE ? sizeof ctx->tags / sizeof(uint32_t) : 0, i;
+	bool			cal = ctx->kind == DAV_KIND_CALENDAR;
+	const enum MAPITAGS	*fixed = type == DAV_OBJ_FOLDER ? folder_candidates : type == DAV_OBJ_ATTACHMENT ? attachment_candidates
+				    : cal ? appointment_candidates : message_candidates;
+	size_t			n = type == DAV_OBJ_FOLDER ? N(folder_candidates) : type == DAV_OBJ_ATTACHMENT ? N(attachment_candidates)
+				    : cal ? N(appointment_candidates) : N(message_candidates);
+	/* dav_named_tags and dav_cal_tags hold only tags */
+	const uint32_t		*named = cal ? (const uint32_t *) &ctx->cal_tags : (const uint32_t *) &ctx->tags;
+	size_t			nnamed = type != DAV_OBJ_MESSAGE ? 0 : cal ? sizeof ctx->cal_tags / sizeof(uint32_t)
+				    : sizeof ctx->tags / sizeof(uint32_t), i;
 	struct SPropTagArray	*a = talloc_zero(mem_ctx, struct SPropTagArray);
 
 	if (!a || !(a->aulPropTag = talloc_array(a, enum MAPITAGS, n + nnamed))) {
@@ -1527,16 +1587,17 @@ static enum mapistore_error table_get_row(void *object, TALLOC_CTX *mem_ctx, enu
 		return MAPISTORE_ERR_NOT_FOUND;
 	}
 	for (i = 0; i < t->column_count; i++) {
-		set(&(*data)[i], dav_item_value(mem_ctx, t->folder, it->mid, it->norm, it->etag, it->card, t->columns[i]));
+		set(&(*data)[i], dav_item_value(mem_ctx, t->folder, it->mid, it->norm, it->etag, it->card, it->ical, t->columns[i]));
 	}
 	return MAPISTORE_SUCCESS;
 }
 
-/* R13: what one session last saw of each book, so every session of a user hears of every change. Owned by the
-   session's connection info: it goes when the session does. */
+/* R13: what one session last saw of each book and calendar, so every session of a user hears of every change.
+   Owned by the session's connection info: it goes when the session does. */
 struct dav_poll_book {
-	char	*norm, *uri, *name;
-	char	*state;		/* the sync token, or every href and ETag when the server keeps no token */
+	enum dav_kind	kind;
+	char		*norm, *uri, *name;
+	char		*state;		/* the sync token, or every href and ETag when the server keeps no token */
 };
 
 struct dav_poll {
@@ -1583,20 +1644,33 @@ static bool change_add(TALLOC_CTX *mem_ctx, struct mapistore_change **list, size
 	return (grown[(*n)++].uri = talloc_strdup(grown, uri)) != NULL;
 }
 
-/* One PROPFIND of the books (names and sync tokens), a full listing only for a book without a token. Added,
-   deleted and renamed books are reported on personal, the folder holding them. */
+/* One more entry at the end of *list (zeroed; its strings go on *list). */
+static struct dav_poll_book *poll_book_add(TALLOC_CTX *mem_ctx, struct dav_poll_book **list, size_t *n)
+{
+	struct dav_poll_book *grown = talloc_realloc(mem_ctx, *list, struct dav_poll_book, *n + 1);
+
+	if (!grown) return NULL;
+	*list = grown;
+	memset(&grown[*n], 0, sizeof grown[*n]);
+	return &grown[(*n)++];
+}
+
+/* For each kind, one PROPFIND of the collections (names and sync tokens), a full listing only for one without a
+   token. Added, deleted and renamed books (calendars) are reported on personal of their kind, the folder holding
+   them. A kind that cannot be listed stays as last seen (nothing reported for it); the poll fails only when
+   none can. */
 static enum mapistore_error dav_poll_changes(struct mapistore_connection_info *conn_info, TALLOC_CTX *mem_ctx,
 					     struct mapistore_change **listp, size_t *np)
 {
-	static const char	personal[] = DAV_CONTACTS_URI "personal/";
 	struct dav_poll		*p;
-	struct dav_poll_book	*now, *old;
+	struct dav_poll_book	*now = NULL, *old, *b;
 	struct dav_book		*books;
 	struct dav_http		*h;
 	TALLOC_CTX		*tmp;
-	enum mapistore_error	ret;
-	size_t			nb, i, j;
-	bool			ok = true;
+	const enum dav_kind	*kinds;
+	enum mapistore_error	ret = MAPISTORE_SUCCESS, failed = MAPISTORE_SUCCESS, r;
+	size_t			nkinds, k, nb, nnow = 0, i, j;
+	bool			ok = true, listed = false;
 
 	*listp = NULL;
 	*np = 0;
@@ -1610,39 +1684,69 @@ static enum mapistore_error dav_poll_changes(struct mapistore_connection_info *c
 		talloc_set_destructor(p, dav_poll_destructor);
 	}
 	if (!(tmp = talloc_new(NULL))) return MAPISTORE_ERR_NO_MEMORY;
-	h = user_http(tmp, conn_info->username, home_url(tmp, conn_info->username));
-	ret = h ? dav_list_books(h, tmp, DAV_KIND_CONTACTS, &books, &nb) : MAPISTORE_ERR_CONN_REFUSED;
-	now = ret == MAPISTORE_SUCCESS ? talloc_zero_array(p, struct dav_poll_book, nb + 1) : NULL;
-	if (ret == MAPISTORE_SUCCESS && !now) ret = MAPISTORE_ERR_NO_MEMORY;
-	for (i = 0; ret == MAPISTORE_SUCCESS && i < nb; i++) {
-		now[i].norm = dav_href_norm(now, books[i].href);
-		now[i].uri = talloc_asprintf(now, DAV_CONTACTS_URI "%s/", books[i].segment);
-		now[i].name = talloc_strdup(now, books[i].displayname ? books[i].displayname : books[i].segment);
-		if (!now[i].norm || !now[i].uri || !now[i].name) ret = MAPISTORE_ERR_NO_MEMORY;
-		for (j = 0; ret == MAPISTORE_SUCCESS && j < p->nbooks && strcmp(p->books[j].norm, now[i].norm) != 0; j++);
-		old = ret == MAPISTORE_SUCCESS && j < p->nbooks ? &p->books[j] : NULL;
-		now[i].state = book_state(now, h, &books[i]);
-		if (now[i].state) {
-			now[i].state = talloc_asprintf_append_buffer(now[i].state, " local %u",
-								      local_changes(conn_info->username, now[i].uri));
-		}
-		/* unreadable now: as last seen, so nothing is reported for it */
-		if (!now[i].state && old && old->state) now[i].state = talloc_strdup(now, old->state);
-		if (!p->primed || ret != MAPISTORE_SUCCESS) continue;
-		if (!old) {
-			ok = ok && change_add(mem_ctx, listp, np, personal, MAPISTORE_CHANGE_FOLDER_ADDED);
+	kinds = offered_kinds(&nkinds);
+	for (k = 0; ret == MAPISTORE_SUCCESS && k < nkinds; k++) {
+		const char *personal = personal_uri(kinds[k]);
+
+		h = user_http(tmp, conn_info->username, home_url(tmp, conn_info->username, kinds[k]));
+		r = h ? dav_list_books(h, tmp, kinds[k], &books, &nb) : MAPISTORE_ERR_CONN_REFUSED;
+		if (r != MAPISTORE_SUCCESS) {
+			failed = r;
+			for (j = 0; ret == MAPISTORE_SUCCESS && j < p->nbooks; j++) {
+				old = &p->books[j];
+				if (old->kind != kinds[k]) continue;
+				if (!(b = poll_book_add(p, &now, &nnow))) {
+					ret = MAPISTORE_ERR_NO_MEMORY;
+					break;
+				}
+				b->kind = old->kind;
+				b->norm = talloc_strdup(now, old->norm);
+				b->uri = talloc_strdup(now, old->uri);
+				b->name = talloc_strdup(now, old->name);
+				b->state = old->state ? talloc_strdup(now, old->state) : NULL;
+				if (!b->norm || !b->uri || !b->name || (old->state && !b->state)) ret = MAPISTORE_ERR_NO_MEMORY;
+			}
 			continue;
 		}
-		if (strcmp(old->name, now[i].name) != 0) {
-			ok = ok && change_add(mem_ctx, listp, np, personal, MAPISTORE_CHANGE_FOLDER_RENAMED);
-		}
-		if (now[i].state && old->state && strcmp(old->state, now[i].state) != 0) {
-			ok = ok && change_add(mem_ctx, listp, np, now[i].uri, MAPISTORE_CHANGE_CONTENTS);
+		listed = true;
+		for (i = 0; ret == MAPISTORE_SUCCESS && i < nb; i++) {
+			if (!(b = poll_book_add(p, &now, &nnow))) {
+				ret = MAPISTORE_ERR_NO_MEMORY;
+				break;
+			}
+			b->kind = kinds[k];
+			b->norm = dav_href_norm(now, books[i].href);
+			b->uri = talloc_asprintf(now, "%s%s/", kind_uri(kinds[k]), books[i].segment);
+			b->name = talloc_strdup(now, books[i].displayname ? books[i].displayname : books[i].segment);
+			if (!b->norm || !b->uri || !b->name) {
+				ret = MAPISTORE_ERR_NO_MEMORY;
+				break;
+			}
+			for (j = 0; j < p->nbooks && strcmp(p->books[j].norm, b->norm) != 0; j++);
+			old = j < p->nbooks ? &p->books[j] : NULL;
+			b->state = book_state(now, h, &books[i]);
+			if (b->state) {
+				b->state = talloc_asprintf_append_buffer(b->state, " local %u", local_changes(conn_info->username, b->uri));
+			}
+			/* unreadable now: as last seen, so nothing is reported for it */
+			if (!b->state && old && old->state) b->state = talloc_strdup(now, old->state);
+			if (!p->primed) continue;
+			if (!old) {
+				ok = ok && change_add(mem_ctx, listp, np, personal, MAPISTORE_CHANGE_FOLDER_ADDED);
+				continue;
+			}
+			if (strcmp(old->name, b->name) != 0) {
+				ok = ok && change_add(mem_ctx, listp, np, personal, MAPISTORE_CHANGE_FOLDER_RENAMED);
+			}
+			if (b->state && old->state && strcmp(old->state, b->state) != 0) {
+				ok = ok && change_add(mem_ctx, listp, np, b->uri, MAPISTORE_CHANGE_CONTENTS);
+			}
 		}
 	}
+	if (ret == MAPISTORE_SUCCESS && !listed) ret = failed;
 	for (j = 0; ret == MAPISTORE_SUCCESS && p->primed && j < p->nbooks; j++) {
-		for (i = 0; i < nb && strcmp(p->books[j].norm, now[i].norm) != 0; i++);
-		if (i == nb) ok = ok && change_add(mem_ctx, listp, np, personal, MAPISTORE_CHANGE_FOLDER_DELETED);
+		for (i = 0; i < nnow && strcmp(p->books[j].norm, now[i].norm) != 0; i++);
+		if (i == nnow) ok = ok && change_add(mem_ctx, listp, np, personal_uri(p->books[j].kind), MAPISTORE_CHANGE_FOLDER_DELETED);
 	}
 	if (ret == MAPISTORE_SUCCESS && !ok) ret = MAPISTORE_ERR_NO_MEMORY;
 	talloc_free(tmp);
@@ -1656,11 +1760,31 @@ static enum mapistore_error dav_poll_changes(struct mapistore_connection_info *c
 	}
 	talloc_free(p->books);
 	p->books = now;
-	p->nbooks = nb;
+	p->nbooks = nnow;
 	p->primed = true;
 	/* reads stop reusing what they listed before */
 	if (*np) generation++;
 	return MAPISTORE_SUCCESS;
+}
+
+const char *const *dav_context_user_addrs(struct dav_context *ctx)
+{
+	struct dav_http	*h;
+	char		**addrs = NULL, **all;
+	size_t		n = 0, i;
+
+	if (ctx->user_addrs) return (const char *const *) ctx->user_addrs;
+	h = dav_context_http(ctx, NULL);
+	if (h) dav_user_addresses(h, h, &addrs, &n);	/* never fails: none on any error */
+	all = talloc_zero_array(ctx, char *, n + 2);
+	if (all && (all[0] = talloc_strdup(all, ctx->username))) {
+		for (i = 0; i < n && (all[i + 1] = talloc_strdup(all, addrs[i])); i++);
+		ctx->user_addrs = all;
+	} else {
+		talloc_free(all);
+	}
+	talloc_free(h);
+	return (const char *const *) ctx->user_addrs;
 }
 
 void dav_folder_fill(struct mapistore_backend *backend)

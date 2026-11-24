@@ -94,7 +94,7 @@ static enum mapistore_error dav_init(void)
 	if (!settings) {
 		settings = dav_settings_load(NULL, mapistore_backend_lp_ctx());
 		if (!settings) {
-			OC_DEBUG(0, "DAV backend: not configured or configuration unusable; contacts are not offered\n");
+			OC_DEBUG(0, "DAV backend: not configured or configuration unusable; contacts and calendars are not offered\n");
 		}
 	}
 	/* A failed init would fail every logon: the backend stays loaded and inert. */
@@ -126,7 +126,7 @@ _PUBLIC_ enum mapistore_error mapistore_init_backend(void)
 		return retval;
 	}
 	backend.backend.name = "dav";
-	backend.backend.description = "CardDAV contacts (SOGo)";
+	backend.backend.description = "CardDAV contacts and CalDAV calendars (SOGo)";
 	backend.backend.namespace = DAV_NAMESPACE;
 	dav_backend_fill(&backend);
 	return mapistore_backend_register(&backend);

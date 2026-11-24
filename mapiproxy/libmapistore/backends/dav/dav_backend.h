@@ -17,6 +17,7 @@
 
 #include "mapiproxy/libmapistore/mapistore.h"
 #include "dav_map.h"
+#include "dav_cal.h"
 
 #define DAV_NAMESPACE "dav://"
 /* Context URIs: dav://contacts/<book segment>/; an item is <context URI><card segment>. */
@@ -69,11 +70,13 @@ struct dav_item {
 
 /* One address book of the session's user. Everything here lives in session memory only. */
 struct dav_context {
-	enum dav_kind		kind;		/* zero (contacts) for every context made so far */
+	enum dav_kind		kind;		/* contacts: an address book; calendar: a calendar collection */
 	char			*username;
 	struct indexing_context	*ictx;
 	struct GUID		replica_guid, mailbox_guid;
 	struct dav_named_tags	tags;
+	struct dav_cal_tags	cal_tags;	/* a calendar context's */
+	char			**user_addrs;	/* calendar: the user's addresses, username first, NULL-terminated; NULL until asked */
 	struct dav_fpstore	*fp;
 	char			*home;		/* the user's address-book home URL */
 	char			*book_href;	/* server path of the book, ending with '/' */
@@ -110,6 +113,7 @@ struct dav_message {
 	char			*href, *etag;	/* href: normalized; both NULL for a message not saved yet */
 	char			*path;		/* the card's server path, as the server spells it */
 	struct dav_card		*card;		/* the version opened; NULL for a new message */
+	struct dav_ical		*ical;		/* the same in a calendar */
 	/* Outlook's write */
 	struct SRow		*props;		/* set since the last save */
 	struct Binary_r		*client_ck, *client_pcl;
@@ -164,6 +168,9 @@ enum mapistore_error dav_item_put(struct dav_context *, uint64_t mid, const char
 void dav_change_record(struct dav_context *, const char *uri, const char *etag, const struct Binary_r *ck,
 		       const struct Binary_r *pcl, bool merged, uint64_t *held);
 enum mapistore_error dav_folder_set_properties(struct dav_folder *, struct SRow *);
+/* The user's own addresses for a calendar context (username first, then calendar-user-address-set), asked once
+   per context; NULL only without memory. */
+const char *const *dav_context_user_addrs(struct dav_context *);
 uint64_t *dav_i8(TALLOC_CTX *, uint64_t);
 uint32_t *dav_long(TALLOC_CTX *, uint32_t);
 uint8_t *dav_bool(TALLOC_CTX *, bool);
@@ -172,9 +179,10 @@ uint8_t *dav_bool(TALLOC_CTX *, bool);
 void dav_message_fill(struct mapistore_backend *);
 /* List members of folder f: a member card of the book <-> the Message EntryID of its contact. */
 void dav_folder_resolver(struct dav_folder *, struct dav_member_resolver *);
-/* One property of the card at norm shown in folder f; NULL when it has none. card may be NULL (not fetched). */
+/* One property of the card (calendar: event) at norm shown in folder f; NULL when it has none. card and ical may be
+   NULL (not fetched). */
 void *dav_item_value(TALLOC_CTX *, struct dav_folder *, uint64_t mid, const char *norm, const char *etag,
-		     const struct dav_card *, enum MAPITAGS);
+		     const struct dav_card *, const struct dav_ical *, enum MAPITAGS);
 enum mapistore_error dav_message_properties(struct dav_message *, TALLOC_CTX *, uint16_t, enum MAPITAGS *,
 					    struct mapistore_property_data *);
 enum mapistore_error dav_attachment_properties(struct dav_message *, TALLOC_CTX *, uint16_t, enum MAPITAGS *,

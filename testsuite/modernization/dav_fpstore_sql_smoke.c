@@ -52,6 +52,9 @@ int main(void)
     /* the parts the database never sees */
     CHECK(classify("/b", "/b/y", live, 1) == GONE && classify("/b", "/b/x", live, 1) == LIVE);
     CHECK(classify("/b", "/bb/y", live, 1) == NOT_MEMBER);
+    /* an event's override rows: left alone while it lives, dropped with it, never a gone item */
+    CHECK(classify("/b", "/b/x#20261203T120000Z", live, 1) == NOT_MEMBER && classify("/b", "/b/y#20261203T120000Z", live, 1) == PART_GONE);
+    CHECK(classify("/b", "/b/xx#20261203T120000Z", live, 1) == PART_GONE);
     allow_queries = true;
     CHECK(tombstone(&s, "u'1", "/b/y'") == MAPISTORE_SUCCESS);
     CHECK(!strcmp(last_query, "UPDATE dav_fingerprints SET etag = NULL WHERE user = 'u\\'1' AND href = '/b/y\\''"));

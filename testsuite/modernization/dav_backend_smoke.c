@@ -1135,11 +1135,13 @@ static uint8_t test_key[32] = "0123456789abcdef0123456789abcdef";
 #define DL_MEMBERS ((0x8055u << 16) | PT_MV_BINARY)
 
 /* The fake running, the backend configured for it and the user's password known. */
-static int backend_up(void)
+static int backend_up_with(const char *mode, const char *home)
 {
-    CHECK(!fake_start());
-    test_settings.url_template = talloc_asprintf(root, "%.*s/dav/%%u/Contacts/",
-                                                 (int)(strstr(fake_base, "/dav/") - fake_base), fake_base);
+    CHECK(!fake_start_mode(mode, home));
+    test_settings.url_template = talloc_asprintf(root, "%.*s/dav/%%u/%s",
+                                                 (int)(strstr(fake_base, "/dav/") - fake_base), fake_base, home + strlen("/dav/u/"));
+    /* --caldav: dav_url names the calendar home too, which holds no address book */
+    test_settings.cal_template = mode ? test_settings.url_template : NULL;
     test_settings.fp_key = test_key;
     test_settings.fp_key_len = sizeof test_key;
     dav_backend_set_settings(&test_settings);
@@ -1149,6 +1151,11 @@ static int backend_up(void)
     dav_backend_fill(&B);
     CHECK(dav_cred_set("u", "p") == MAPISTORE_SUCCESS);
     return 0;
+}
+
+static int backend_up(void)
+{
+    return backend_up_with(NULL, "/dav/u/Contacts/");
 }
 
 static void backend_down(void)
@@ -1185,7 +1192,8 @@ static struct dav_folder *book(const char *segment)
 /* MID and change number of the row named name (0 when absent); the row count in *count. */
 static int row_of(struct dav_folder *f, const char *name, uint64_t *mid, uint64_t *cn, uint32_t *count)
 {
-    enum MAPITAGS cols[] = { PidTagDisplayName, PidTagMid, PidTagChangeNumber, PidTagMessageClass };
+    enum MAPITAGS cols[] = { f->ctx->kind == DAV_KIND_CALENDAR ? PidTagSubject : PidTagDisplayName, PidTagMid, PidTagChangeNumber,
+                             PidTagMessageClass };
     struct mapistore_property_data *d;
     void *t;
     uint32_t n, i;
@@ -3667,6 +3675,254 @@ static int test_cal_fix_round2(void)
     return 0;
 }
 
+/* ---- calendars through the mapistore API, against the fake in --caldav mode ---- */
+
+#define CALS "/dav/u/Calendar/"
+#define CE(n) "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:" n "\r\nSUMMARY:" n "\r\n" \
+              "DTSTART:20261125T120000Z\r\nDTEND:20261125T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+static int cal_up(void)
+{
+    return backend_up_with("--caldav", CALS);
+}
+
+static int cal_put(const char *href, const char *body)
+{
+    struct dav_http *h = client("p");
+    CHECK(dav_put(h, root, href, body, "text/calendar; charset=utf-8", NULL, false, NULL) == MAPISTORE_SUCCESS);
+    talloc_free(h);
+    return 0;
+}
+
+static struct dav_folder *calendar(const char *segment)
+{
+    void *folder = NULL;
+    char *uri = talloc_asprintf(root, "dav://calendar/%s/", segment);
+    return B.backend.create_context(root, &dav_conn, &ictx, uri, &folder) == MAPISTORE_SUCCESS ? folder : NULL;
+}
+
+static int test_cal_list_contexts(void)
+{
+    struct mapistore_contexts_list *l = NULL;
+    struct dav_folder *f, *g;
+    struct dav_http *h;
+    enum MAPITAGS cols[] = { PidTagFolderId, PidTagDisplayName, PidTagParentFolderId, PidTagContainerClass,
+                             PidTagFolderFlags, PidTagDeletedCountTotal, PidTagHierRev };
+    struct mapistore_property_data *d, gd[7];
+    uint64_t fid_work;
+    uint32_t n;
+    void *t, *c;
+
+    CHECK(!cal_up());
+    h = client("p");
+    CHECK(dav_mkcol_book(h, DAV_KIND_CALENDAR, CALS "work/", "Trabalho") == MAPISTORE_SUCCESS);
+    /* personal is Outlook's Calendar; the VTODO-only calendar and the other calendars are not entries */
+    CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_SUCCESS);
+    CHECK(l && !l->next && !strcmp(l->url, "dav://calendar/personal/") && l->role == MAPISTORE_CALENDAR_ROLE
+          && l->main_folder && !strcmp(l->name, "Personal"));
+    /* the other calendar: a subfolder of personal */
+    CHECK((f = calendar("personal")) != NULL);
+    CHECK(B.folder.open_table(f, root, MAPISTORE_FOLDER_TABLE, 1, &t, &n) == MAPISTORE_SUCCESS && n == 1);
+    CHECK(B.table.set_columns(t, 7, cols) == MAPISTORE_SUCCESS);
+    CHECK(B.table.get_row(t, root, MAPISTORE_PREFILTERED_QUERY, 0, &d) == MAPISTORE_SUCCESS);
+    CHECK(d[0].error == 0 && d[1].error == 0 && !strcmp(d[1].data, "Trabalho") && d[2].error == 0
+          && *(uint64_t *)d[2].data == f->fid && d[3].error == 0 && !strcmp(d[3].data, "IPF.Appointment"));
+    CHECK(!d[4].error && !d[5].error && !d[6].error);
+    fid_work = *(uint64_t *)d[0].data;
+    CHECK(B.folder.open_folder(f, root, fid_work, &c) == MAPISTORE_SUCCESS && ((struct dav_folder *)c)->parent_fid == f->fid);
+    /* opened by ID on its own: personal calendar is still its parent */
+    CHECK((g = calendar("work")) != NULL && g->fid == fid_work);
+    CHECK(B.properties.get_properties(g, root, 7, cols, gd) == MAPISTORE_SUCCESS && gd[2].error == 0
+          && *(uint64_t *)gd[2].data == f->fid && !strcmp(gd[3].data, "IPF.Appointment"));
+    CHECK(!gd[4].error && *(uint32_t *)gd[4].data == (FolderFlags_IPM | FolderFlags_Normal) && !gd[5].error && !gd[6].error);
+    /* dav_calendar_url unset: nothing of the calendar side */
+    test_settings.cal_template = NULL;
+    CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_SUCCESS && l == NULL);
+    CHECK(calendar("personal") == NULL);
+    talloc_free(h);
+    backend_down();
+    return 0;
+}
+
+static int test_cal_contents_rows(void)
+{
+    struct dav_folder *f;
+    struct SPropTagArray *avail;
+    struct mapistore_property_data *d;
+    enum MAPITAGS cols[5];
+    uint64_t mid_e, mid_s, cn;
+    uint32_t n, i, seen = 0;
+    void *t;
+    size_t len;
+    char *ev = slurp("cal/sogo_event.ics", &len), *se = slurp("cal/overrides.ics", &len);
+
+    CHECK(!cal_up() && ev && se);
+    if (cal_put(CALS "personal/cr-event.ics", ev) || cal_put(CALS "personal/cr-series.ics", se)) return 1;
+    CHECK((f = calendar("personal")) != NULL);
+    if (row_of(f, "Reuniao de planejamento", &mid_e, &cn, &n) || row_of(f, "Serie semanal", &mid_s, &cn, NULL)) return 1;
+    CHECK(n == 2 && mid_e && mid_s && mid_e != mid_s);
+    cols[0] = PidTagMessageClass; cols[1] = PidTagMid; cols[2] = f->ctx->cal_tags.start_whole;
+    cols[3] = f->ctx->cal_tags.end_whole; cols[4] = f->ctx->cal_tags.recurring;
+    CHECK(B.folder.open_table(f, root, MAPISTORE_MESSAGE_TABLE, 1, &t, &n) == MAPISTORE_SUCCESS && n == 2);
+    CHECK(B.table.set_columns(t, 5, cols) == MAPISTORE_SUCCESS);
+    for (i = 0; i < n; i++) {
+        CHECK(B.table.get_row(t, root, MAPISTORE_PREFILTERED_QUERY, i, &d) == MAPISTORE_SUCCESS);
+        CHECK(!d[0].error && !strcmp(d[0].data, "IPM.Appointment") && !d[2].error && !d[3].error && !d[4].error);
+        if (*(uint64_t *)d[1].data == mid_e) {
+            /* 09:00-10:00 America/Sao_Paulo */
+            CHECK(ftv(d[2].data) == ft_utc(2026, 11, 25, 12, 0) && ftv(d[3].data) == ft_utc(2026, 11, 25, 13, 0));
+            CHECK(!*(uint8_t *)d[4].data);
+            seen |= 1;
+        } else {
+            CHECK(*(uint8_t *)d[4].data && ftv(d[2].data) == ft_utc(2026, 11, 26, 12, 0));
+            seen |= 2;
+        }
+    }
+    CHECK(seen == 3);
+    /* what ICS sends of an appointment */
+    {
+        void *msg;
+        bool start = false, recur = false;
+        CHECK(B.folder.open_message(f, root, mid_s, false, &msg) == MAPISTORE_SUCCESS);
+        CHECK(B.properties.get_available_properties(msg, root, &avail) == MAPISTORE_SUCCESS);
+        for (i = 0; i < avail->cValues; i++) {
+            start |= avail->aulPropTag[i] == f->ctx->cal_tags.start_whole;
+            recur |= avail->aulPropTag[i] == f->ctx->cal_tags.recur;
+        }
+        CHECK(start && recur);
+    }
+    backend_down();
+    return 0;
+}
+
+static int test_cal_ics_incremental(void)
+{
+    struct dav_folder *f;
+    struct UI8Array_r *ids;
+    uint64_t mid_a, mid_b, cn_a, cn_b, mid, cn, dcn0, dcn1;
+    uint32_t n;
+
+    CHECK(!cal_up());
+    if (cal_put(CALS "personal/ia.ics", CE("ia")) || cal_put(CALS "personal/ib.ics", CE("ib"))) return 1;
+    CHECK((f = calendar("personal")) != NULL);
+    if (row_of(f, "ia", &mid_a, &cn_a, NULL) || row_of(f, "ib", &mid_b, &cn_b, NULL)) return 1;
+    CHECK(mid_a && mid_b && cn_a && cn_b);
+    CHECK(B.folder.get_deleted_fmids(f, root, MAPISTORE_MESSAGE_TABLE, 0, &ids, &dcn0) == MAPISTORE_SUCCESS);
+    CHECK(!has_id(ids, mid_a) && !has_id(ids, mid_b));
+    /* webmail edits one: a new change number for that MID only */
+    CHECK(!ctl("edit?path=" CALS "personal/ia.ics"));
+    if (row_of(f, "ia", &mid, &cn, NULL)) return 1;
+    CHECK(mid == mid_a && cn != cn_a);
+    if (row_of(f, "ib", &mid, &cn, NULL)) return 1;
+    CHECK(mid == mid_b && cn == cn_b);
+    /* and deletes the other */
+    CHECK(!ctl("delete?path=" CALS "personal/ib.ics"));
+    CHECK(B.folder.get_deleted_fmids(f, root, MAPISTORE_MESSAGE_TABLE, 0, &ids, &dcn1) == MAPISTORE_SUCCESS);
+    CHECK(has_id(ids, mid_b) && !has_id(ids, mid_a) && dcn1 != dcn0);
+    if (row_of(f, "ia", &mid, &cn, &n)) return 1;
+    CHECK(n == 1);
+    backend_down();
+    return 0;
+}
+
+static int test_cal_poll_reports(void)
+{
+    struct mapistore_connection_info *s1 = talloc_zero(root, struct mapistore_connection_info);
+    struct mapistore_connection_info *s2 = talloc_zero(root, struct mapistore_connection_info);
+    struct dav_http *h;
+
+    CHECK(!cal_up());
+    s1->username = talloc_strdup(s1, "u");
+    s2->username = talloc_strdup(s2, "u");
+    if (cal_put(CALS "personal/pa.ics", CE("pa"))) return 1;
+    if (poll_has(s1, 0, NULL, 0) || poll_has(s2, 0, NULL, 0)) return 1;
+    /* webmail edits an event and creates a calendar */
+    CHECK(!ctl("edit?path=" CALS "personal/pa.ics"));
+    h = client("p");
+    CHECK(dav_mkcol_book(h, DAV_KIND_CALENDAR, CALS "work/", "Trabalho") == MAPISTORE_SUCCESS);
+    if (poll_has(s1, 2, "dav://calendar/personal/", MAPISTORE_CHANGE_CONTENTS) ||
+        poll_has(s2, 2, "dav://calendar/personal/", MAPISTORE_CHANGE_FOLDER_ADDED) || poll_has(s1, 0, NULL, 0)) return 1;
+    CHECK(dav_put(h, root, CALS "work/w.ics", CE("w"), "text/calendar", NULL, false, NULL) == MAPISTORE_SUCCESS);
+    if (poll_has(s1, 1, "dav://calendar/work/", MAPISTORE_CHANGE_CONTENTS)) return 1;
+    CHECK(dav_delete_book(h, CALS "work/") == MAPISTORE_SUCCESS);
+    if (poll_has(s1, 1, "dav://calendar/personal/", MAPISTORE_CHANGE_FOLDER_DELETED)) return 1;
+    /* the address books cannot be listed (dav_url names no home): the calendars are still polled */
+    test_settings.url_template = talloc_asprintf(root, "%.*s/dav/%%u/Nothing/", (int)(strstr(fake_base, "/dav/") - fake_base), fake_base);
+    CHECK(!ctl("edit?path=" CALS "personal/pa.ics"));
+    if (poll_has(s1, 1, "dav://calendar/personal/", MAPISTORE_CHANGE_CONTENTS)) return 1;
+    talloc_free(h);
+    talloc_free(s1);
+    talloc_free(s2);
+    backend_down();
+    return 0;
+}
+
+#define FP_SERIES "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:fps\r\nSUMMARY:Serie fp\r\n" \
+    "DTSTART:20261126T120000Z\r\nRRULE:FREQ=WEEKLY;COUNT=5\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:fps\r\n" \
+    "RECURRENCE-ID:20261203T120000Z\r\nSUMMARY:Ocorrencia fp\r\nDTSTART:20261203T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+static int test_cal_fp_rows_written(void)
+{
+    struct dav_folder *f;
+    struct UI8Array_r *ids;
+    uint64_t fp[DAV_F_COUNT], mid, cn, dcn;
+    char *etag, *norm = CALS "personal/fps.ics", *ovr = CALS "personal/fps.ics#20261203T120000Z";
+    void *msg;
+
+    CHECK(!cal_up());
+    if (cal_put(norm, FP_SERIES)) return 1;
+    CHECK((f = calendar("personal")) != NULL);
+    if (row_of(f, "Serie fp", &mid, &cn, NULL)) return 1;
+    CHECK(mid && B.folder.open_message(f, root, mid, false, &msg) == MAPISTORE_SUCCESS);
+    CHECK(dav_fp_get(f->ctx->fp, root, "u", norm, fp, &etag) == MAPISTORE_SUCCESS && !strcmp(etag, dav_item_by_mid(f->ctx, mid)->etag));
+    CHECK(fp[DAV_C_SUMMARY] == dav_fp(test_key, sizeof test_key, DAV_C_FP_ID(DAV_C_SUMMARY), "Serie fp"));
+    CHECK(fp[DAV_C_LOCATION] == dav_fp(test_key, sizeof test_key, DAV_C_FP_ID(DAV_C_LOCATION), NULL));
+    CHECK(fp[DAV_C_RULE] == dav_fp(test_key, sizeof test_key, DAV_C_FP_ID(DAV_C_RULE), "RRULE:FREQ=WEEKLY;COUNT=5"));
+    /* one row per override, by its RECURRENCE-ID in UTC */
+    CHECK(dav_fp_get(f->ctx->fp, root, "u", ovr, fp, &etag) == MAPISTORE_SUCCESS && fp[0]
+          && fp[0] != dav_fp(test_key, sizeof test_key, DAV_C_FP_ID(DAV_C_COUNT), NULL));
+    /* while the event lives, its override row is neither gone nor dropped */
+    {
+        char **gone;
+        size_t ngone, i;
+        CHECK(dav_fp_prune(f->ctx->fp, "u", CALS "personal", &norm, 1, root, &gone, &ngone) == MAPISTORE_SUCCESS);
+        for (i = 0; i < ngone; i++) CHECK(!strchr(gone[i], '#'));
+        CHECK(dav_fp_get(f->ctx->fp, root, "u", ovr, fp, &etag) == MAPISTORE_SUCCESS);
+    }
+    /* the event goes: the override's row with it, and the event is reported deleted */
+    CHECK(!ctl("delete?path=" CALS "personal/fps.ics"));
+    CHECK((f = calendar("personal")) != NULL);
+    CHECK(B.folder.get_deleted_fmids(f, root, MAPISTORE_MESSAGE_TABLE, 0, &ids, &dcn) == MAPISTORE_SUCCESS && has_id(ids, mid));
+    CHECK(dav_fp_get(f->ctx->fp, root, "u", ovr, fp, &etag) == MAPISTORE_ERR_NOT_FOUND);
+    backend_down();
+    return 0;
+}
+
+/* SOGo down: no calendar entry and no empty calendar, an error. */
+static int test_cal_sogo_down_keeps(void)
+{
+    struct mapistore_contexts_list *l = NULL;
+    struct dav_folder *f;
+    void *t;
+    uint32_t n;
+
+    CHECK(!cal_up());
+    CHECK(!ctl("fail?code=503"));
+    CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_ERR_CONN_REFUSED && l == NULL);
+    CHECK(!ctl("fail?code=0"));
+    dav_cred_forget("u");
+    CHECK(dav_cred_set("u", "changed") == MAPISTORE_SUCCESS);
+    CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_ERR_CONN_REFUSED && l == NULL);
+    dav_cred_forget("u");
+    CHECK(dav_cred_set("u", "p") == MAPISTORE_SUCCESS);
+    CHECK((f = calendar("personal")) != NULL);
+    fake_stop();
+    CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_ERR_CONN_REFUSED && l == NULL);
+    CHECK(B.folder.open_table(f, root, MAPISTORE_MESSAGE_TABLE, 1, &t, &n) == MAPISTORE_ERR_CONN_REFUSED);
+    backend_down();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -3712,7 +3968,9 @@ int main(int argc, char **argv)
         || test_cal_props_unsupported_series() || test_cal_props_invite() || test_cal_goid_roundtrip() || test_cal_is_user()
         || test_cal_busy_table() || test_cal_alarm_only_display_mapped() || test_cal_fields_roundtrip()
         || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule() || test_cal_fix_round1() || test_cal_fix_round2()
-        || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()) { fake_stop(); return 1; }
+        || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()
+        || test_cal_list_contexts() || test_cal_contents_rows() || test_cal_ics_incremental() || test_cal_poll_reports()
+        || test_cal_fp_rows_written() || test_cal_sogo_down_keeps()) { fake_stop(); return 1; }
     printf("dav backend smoke: ok\n");
     talloc_free(root);
     return 0;
