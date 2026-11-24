@@ -6,13 +6,14 @@
    the Free Software Foundation; either version 3 of the License, or
    (at your option) any later version.
 
-   Reads the master VEVENT only (overrides are Task 5). Times: DATE values are midnights of the object's first
-   VTIMEZONE, or of UTC when it has none (SOGo sends all-day events without one), and the zone blobs say the
-   same zone, so Outlook shows the same days. A value Outlook sends back is compared as text (dav_cfield_*),
-   so an unchanged appointment gives the very text it was read as.
-   shortcut: floating times are read in the server's zone but shown with a UTC zone definition; upgrade when
-   a client that writes floating times is found.
+   Reads the master VEVENT only (overrides are Task 5). Times: DATE values and floating times are the server's
+   local time (dav_tz_utc) unless the object has a VTIMEZONE for them, and the zone blobs describe that same
+   zone, so Outlook shows the same days. A value Outlook sends back is compared as text (dav_cfield_*), so an
+   unchanged appointment gives the very text it was read as.
+   shortcut: the server's zone is described as the fixed offset it has at the event's date (its IANA name when
+   TZ or /etc/localtime gives one); upgrade if a client needs the zone's DST history for such events.
  */
+#include <unistd.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,8 +41,8 @@ _Static_assert((int)DAV_C_COUNT <= (int)DAV_F_COUNT, "the fingerprint store's ar
 #define GOID_PREFIX	"040000008200E00074C5B7101A82E008"
 #define UNSUP_PREFIX	"[s\xc3\xa9rie n\xc3\xa3o suportada pelo Outlook:"
 #define BUSY_X		"X-MICROSOFT-CDO-BUSYSTATUS"
-#define UTC_ZONE	"BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:UTC\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:+0000\r\n" \
-			"TZOFFSETTO:+0000\r\nDTSTART:19700101T000000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n"
+#define FIXED_ZONE	"BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:%s\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:%s\r\n" \
+			"TZOFFSETTO:%s\r\nDTSTART:19700101T000000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n"
 
 /* ---- named properties ---- */
 
@@ -202,14 +203,50 @@ static void *bool_new(TALLOC_CTX *mem, bool v)
 struct when {
 	int64_t		start, end;
 	char		*tzid;	/* "" for DATE, UTC and floating */
-	bool		date;
+	bool		date, floating;
+	int		days;	/* DATE: wall-clock days, whatever the DST changes between the instants */
 };
 
-/* an instant of a DTSTART-like line; DATE values with no VTIMEZONE anywhere are UTC midnights */
+/* an instant of a DTSTART-like line (Task 2's rules: DATE and floating are the object's or the server's zone) */
 static int64_t line_ft(const struct dav_ical *ic, const struct dav_line *l)
 {
-	if (is_date(l) && !vtz_find(ic, NULL)) return date_ft_utc(l->value);
 	return dav_tz_utc(ic, l);
+}
+
+/* The server's zone as a VTIMEZONE of the offset it has at t (see the file comment). NULL name: the IANA name,
+   when TZ or /etc/localtime gives one. */
+static char *local_tzid(TALLOC_CTX *mem, int64_t t_ft)
+{
+	const char *tz = getenv("TZ");
+	char link[256], *z;
+	time_t t = (time_t)(t_ft / FT_SEC - FT_EPOCH);
+	struct tm tm;
+	long off;
+	ssize_t n;
+
+	if (tz && *tz == ':') tz++;
+	if (tz && *tz) {
+		if (strchr(tz, '/') && !strchr(tz, ' ') && !strchr(tz, '<')) return talloc_strdup(mem, tz);
+	} else if ((n = readlink("/etc/localtime", link, sizeof link - 1)) > 0) {
+		link[n] = '\0';
+		if ((z = strstr(link, "zoneinfo/"))) return talloc_strdup(mem, z + 9);
+	}
+	if (!localtime_r(&t, &tm)) return talloc_strdup(mem, "UTC");
+	off = tm.tm_gmtoff;
+	if (off == 0) return talloc_strdup(mem, "UTC");
+	if (off % 3600 == 0) return talloc_asprintf(mem, "Etc/GMT%+ld", -off / 3600);
+	return talloc_asprintf(mem, "UTC%+03ld:%02ld", off / 3600, labs(off % 3600) / 60);
+}
+
+static char *local_zone_text(TALLOC_CTX *mem, int64_t t_ft)
+{
+	time_t t = (time_t)(t_ft / FT_SEC - FT_EPOCH);
+	struct tm tm;
+	long off = localtime_r(&t, &tm) ? tm.tm_gmtoff : 0;
+	char o[32];
+
+	snprintf(o, sizeof o, "%c%02ld%02ld", off < 0 ? '-' : '+', labs(off) / 3600, labs(off % 3600) / 60);
+	return talloc_asprintf(mem, FIXED_ZONE, local_tzid(mem, t_ft), o, o);
 }
 
 static bool when_of(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_icomp *m, struct when *w)
@@ -221,26 +258,36 @@ static bool when_of(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav
 	if (!s || !(w->start = line_ft(ic, s))) return false;
 	w->date = is_date(s);
 	tz = w->date || ends_z(s) ? NULL : dav_line_param(mem, s, "TZID");
+	w->floating = !w->date && !ends_z(s) && !tz;
 	w->tzid = tz ? tz : talloc_strdup(mem, "");
 	if (e && (w->end = line_ft(ic, e))) {
+		if (w->date && is_date(e)) w->days = (int)((date_ft_utc(e->value) - date_ft_utc(s->value)) / FT_DAY);
 	} else if ((d = dav_icomp_find(m, "DURATION", 0)) && !icaldurationtype_is_bad_duration(icaldurationtype_from_string(d->value))) {
-		w->end = w->start + (int64_t)icaldurationtype_as_int(icaldurationtype_from_string(d->value)) * FT_SEC;
+		int secs = icaldurationtype_as_int(icaldurationtype_from_string(d->value));
+		w->end = w->start + (int64_t)secs * FT_SEC;
+		if (w->date) w->days = secs / 86400;
 	} else {
 		w->end = w->date ? w->start + FT_DAY : w->start;
+		if (w->date) w->days = 1;
 	}
+	if (w->date && w->days < 1) w->days = 1;
 	if (w->end < w->start) w->end = w->start;
 	return w->tzid != NULL;
 }
 
-/* The zone Outlook shows the event in: its TZID's VTIMEZONE; for a DATE the object's first one; else UTC. */
+/* The zone Outlook shows the event in: its TZID's VTIMEZONE; for a DATE the object's first one; a DATE or
+   floating time without one is the server's zone; else UTC. */
 static struct dav_icomp *zone_of(TALLOC_CTX *mem, const struct dav_ical *ic, const struct when *w)
 {
 	struct dav_icomp *z = w->tzid[0] ? vtz_find(ic, w->tzid) : w->date ? vtz_find(ic, NULL) : NULL;
-	struct dav_ical *utc;
+	struct dav_ical *fz;
+	char *text;
 
 	if (z) return z;
-	utc = dav_ical_parse(mem, UTC_ZONE, strlen(UTC_ZONE));
-	return utc ? dav_ical_child(utc->root, "VTIMEZONE", 0) : NULL;
+	text = (w->date || w->floating) ? local_zone_text(mem, w->start)
+		: talloc_asprintf(mem, FIXED_ZONE, "UTC", "+0000", "+0000");
+	fz = text ? dav_ical_parse(mem, text, strlen(text)) : NULL;
+	return fz ? dav_ical_child(fz->root, "VTIMEZONE", 0) : NULL;
 }
 
 static struct TimeZoneDefinition *pull_tzdef(TALLOC_CTX *mem, const struct Binary_r *b)
@@ -263,8 +310,10 @@ static struct TimeZoneDefinition *pull_tzdef(TALLOC_CTX *mem, const struct Binar
 
 enum series { SER_NONE, SER_OK, SER_UNSUPPORTED };
 
+/* An RDATE or a second RRULE is a series Outlook cannot show (spec: RDATE lists), whatever the first RRULE says. */
 static enum series series_of(const struct dav_icomp *m)
 {
+	if (dav_icomp_find(m, "RDATE", 0) || dav_icomp_find(m, "RRULE", 1)) return SER_UNSUPPORTED;
 	if (!dav_icomp_find(m, "RRULE", 0)) return SER_NONE;
 	return dav_recur_supported(m) ? SER_OK : SER_UNSUPPORTED;
 }
@@ -337,12 +386,12 @@ static int hexval(int c)
 
 _PUBLIC_ struct Binary_r *dav_cal_goid(TALLOC_CTX *mem, const char *uid)
 {
-	struct Binary_r *g = talloc_zero(mem, struct Binary_r);
-	size_t n = strlen(uid), i;
+	struct Binary_r *g = uid ? talloc_zero(mem, struct Binary_r) : NULL;
+	size_t n = uid ? strlen(uid) : 0, i;
 	bool hex = n >= 2 * GOID_HEAD && n % 2 == 0 && strncasecmp(uid, GOID_PREFIX, 32) == 0;
 
 	for (i = 0; hex && i < n; i++) hex = hexval(uid[i]) >= 0;
-	if (!g) return NULL;
+	if (!g) return NULL;	/* no UID, or no memory */
 	if (hex) {
 		g->cb = n / 2;
 		g->lpb = talloc_array(g, uint8_t, g->cb);
@@ -419,19 +468,27 @@ static char *categories_get(TALLOC_CTX *mem, const struct dav_icomp *m)
 	return out;
 }
 
+static const char *const rule_names[] = { "RRULE", "EXDATE", "RDATE" };
+
+/* "NAME[;params]:value" */
+static char *line_text(TALLOC_CTX *mem, const char *name, const struct dav_line *l)
+{
+	char *line = talloc_strdup(mem, name);
+	size_t p;
+
+	for (p = 0; p < l->nparams; p++) line = talloc_asprintf_append(line, ";%s", l->params[p]);
+	return talloc_asprintf_append(line, ":%s", l->value);
+}
+
 static char *rule_get(TALLOC_CTX *mem, const struct dav_icomp *m)
 {
-	static const char *const names[] = { "RRULE", "EXDATE", "RDATE" };
 	char *out = NULL;
 	struct dav_line *l;
 	unsigned i, k;
-	size_t p;
 
 	for (k = 0; k < 3; k++) {
-		for (i = 0; (l = dav_icomp_find(m, names[k], i)); i++) {
-			char *line = talloc_strdup(mem, names[k]);
-			for (p = 0; p < l->nparams; p++) line = talloc_asprintf_append(line, ";%s", l->params[p]);
-			line = talloc_asprintf_append(line, ":%s", l->value);
+		for (i = 0; (l = dav_icomp_find(m, rule_names[k], i)); i++) {
+			char *line = line_text(mem, rule_names[k], l);
 			out = out ? talloc_asprintf(mem, "%s\n%s", out, line) : line;
 		}
 	}
@@ -463,7 +520,7 @@ _PUBLIC_ char *dav_cfield_get(TALLOC_CTX *mem, const struct dav_ical *ic, const 
 			struct dav_line *e = dav_icomp_find(m, "DTEND", 0), *s = dav_icomp_find(m, "DTSTART", 0);
 			char *end;
 			if (e && is_date(e)) end = talloc_strdup(mem, e->value);
-			else end = date_add(mem, s->value, (int)((w.end - w.start) / FT_DAY) ? (int)((w.end - w.start) / FT_DAY) : 1);
+			else end = date_add(mem, s->value, w.days);
 			return end ? talloc_asprintf(mem, "%s/%s//date", s->value, end) : NULL;
 		}
 		return talloc_asprintf(mem, "%s/%s/%s/time", dav_tz_local(mem, NULL, NULL, w.start, false),
@@ -549,25 +606,33 @@ static void set_alarm(struct dav_icomp *m, const char *value)
 	}
 }
 
+/* Patches the lines: those the text keeps stay as they are (folding, position); a changed one is rewritten in
+   place, a missing one removed, a new one appended. */
 static void set_rule(struct dav_icomp *m, const char *value)
 {
-	static const char *const names[] = { "RRULE", "EXDATE", "RDATE" };
 	TALLOC_CTX *tmp = talloc_new(NULL);
 	char *copy = value ? talloc_strdup(tmp, value) : NULL, *save = NULL, *line;
-	unsigned k, seen[3] = { 0, 0, 0 };
+	struct dav_line *want[3][32];	/* shortcut: 32 lines per name; EXDATE lists beyond that are ignored */
+	unsigned k, i, nwant[3] = { 0, 0, 0 };
 
-	for (k = 0; k < 3; k++) while (dav_icomp_find(m, names[k], 0)) dav_icomp_remove(m, names[k], 0);
 	for (line = copy ? strtok_r(copy, "\n", &save) : NULL; line; line = strtok_r(NULL, "\n", &save)) {
-		struct dav_line l;
-		const char **params;
-		size_t i;
+		struct dav_line *l = talloc(tmp, struct dav_line);
+		if (!l) continue;
+		dav_line_parse(tmp, l, line, strlen(line), line, strlen(line));
+		for (k = 0; k < 3 && strcasecmp(l->name, rule_names[k]) != 0; k++) ;
+		if (k < 3 && nwant[k] < 32) want[k][nwant[k]++] = l;
+	}
+	for (k = 0; k < 3; k++) {
+		for (i = 0; i < nwant[k]; i++) {
+			struct dav_line *w = want[k][i], *old = dav_icomp_find(m, rule_names[k], i);
+			const char **params = talloc_zero_array(tmp, const char *, w->nparams + 1);
+			size_t j;
 
-		dav_line_parse(tmp, &l, line, strlen(line), line, strlen(line));
-		for (k = 0; k < 3 && strcasecmp(l.name, names[k]) != 0; k++) ;
-		if (k == 3) continue;
-		params = talloc_zero_array(tmp, const char *, l.nparams + 1);
-		for (i = 0; params && i < l.nparams; i++) params[i] = l.params[i];
-		if (params) dav_icomp_set(m, names[k], seen[k]++, l.value, params);
+			if (old && !strcmp(line_text(tmp, rule_names[k], old), line_text(tmp, rule_names[k], w))) continue;
+			for (j = 0; params && j < w->nparams; j++) params[j] = w->params[j];
+			if (params) dav_icomp_set(m, rule_names[k], i, w->value, params);
+		}
+		while (dav_icomp_find(m, rule_names[k], nwant[k])) dav_icomp_remove(m, rule_names[k], nwant[k]);
 	}
 	talloc_free(tmp);
 }
@@ -674,7 +739,8 @@ _PUBLIC_ enum mapistore_error dav_cal_get_prop(TALLOC_CTX *mem, const struct dav
 		s = ltext(mem, m, "DESCRIPTION");
 		if (ser == SER_UNSUPPORTED) {
 			l = dav_icomp_find(m, "RRULE", 0);
-			v = talloc_asprintf(mem, UNSUP_PREFIX " %s]\r\n%s", l->value, s ? s : "");
+			v = l ? talloc_asprintf(mem, UNSUP_PREFIX " %s]\r\n%s", l->value, s ? s : "")
+			      : talloc_asprintf(mem, UNSUP_PREFIX " RDATE:%s]\r\n%s", dav_icomp_find(m, "RDATE", 0)->value, s ? s : "");
 		} else {
 			v = s;
 		}
@@ -690,12 +756,18 @@ _PUBLIC_ enum mapistore_error dav_cal_get_prop(TALLOC_CTX *mem, const struct dav
 		struct StringArrayW_r *a = talloc_zero(mem, struct StringArrayW_r);
 		unsigned i, n = 0;
 		for (i = 0; a && (l = dav_icomp_find(m, "CATEGORIES", i)); i++) {
-			char *dup = talloc_strdup(tmp, l->value), *save = NULL, *it;
-			for (it = strtok_r(dup, ",", &save); it; it = strtok_r(NULL, ",", &save)) {
-				const char **arr = talloc_realloc(a, a->lppszW, const char *, n + 1);
-				if (!arr) break;
-				a->lppszW = arr;
-				a->lppszW[n++] = dav_text_unescape(a, it);
+			const char *it = l->value;
+			while (*it) {	/* items end at a comma that is not escaped */
+				size_t len = 0;
+				const char **arr;
+				while (it[len] && it[len] != ',') len += it[len] == '\\' && it[len + 1] ? 2 : 1;
+				arr = len ? talloc_realloc(a, a->lppszW, const char *, n + 1) : NULL;
+				if (arr) {
+					char *raw = talloc_strndup(tmp, it, len);
+					a->lppszW = arr;
+					a->lppszW[n++] = raw ? dav_text_unescape(a, raw) : NULL;
+				}
+				it += len + (it[len] == ',');
 			}
 		}
 		if (a && n) { a->cValues = n; v = a; }
@@ -739,7 +811,7 @@ _PUBLIC_ enum mapistore_error dav_cal_get_prop(TALLOC_CTX *mem, const struct dav
 	} else if (tag == PidTagStartDate || tag == PidTagEndDate || tg == t->start_whole || tg == t->end_whole ||
 		   tg == t->duration || tg == t->sub_type) {
 		if (!when_of(tmp, ic, m, &w)) goto done;
-		if (tg == t->duration) v = ulong_new(mem, (uint32_t)((w.end - w.start) / (60 * FT_SEC)));
+		if (tg == t->duration) v = ulong_new(mem, w.date ? (uint32_t)w.days * 1440 : (uint32_t)((w.end - w.start) / (60 * FT_SEC)));
 		else if (tg == t->sub_type) v = bool_new(mem, w.date);
 		else v = ft_new(mem, tag == PidTagStartDate || tg == t->start_whole ? w.start : w.end);
 	} else if (tg == t->tz_struct || tg == t->tz_description || tg == t->tz_start_display || tg == t->tz_end_display || tg == t->tz_recur) {
@@ -767,6 +839,11 @@ static char *store_tzid(TALLOC_CTX *mem, const struct TimeZoneDefinition *def, c
 
 	if (b && b->tzid[0] && def->keyName && (w = dav_tz_windows(b->tzid)) && strcmp(w, def->keyName) == 0) return b->tzid;
 	if (def->keyName && strcmp(def->keyName, "UTC") == 0) return talloc_strdup(mem, "");
+	if (b && b->floating && def->keyName) {	/* the server's zone: a floating time stays floating */
+		char *lz = local_tzid(mem, b->start);
+		const char *lw = lz ? dav_tz_windows(lz) : NULL;
+		if (lz && strcmp(lw ? lw : lz, def->keyName) == 0) return talloc_strdup(mem, "");
+	}
 	return iana ? talloc_strdup(mem, iana) : NULL;
 }
 
@@ -838,14 +915,14 @@ _PUBLIC_ void dav_cal_props_to_fields(TALLOC_CTX *mem, struct SRow *props, const
 		zt = vtz ? talloc_asprintf(mem, "BEGIN:VCALENDAR\r\n%sEND:VCALENDAR\r\n", vtz) : NULL;
 		if (zt) zic = dav_ical_parse(mem, zt, strlen(zt));
 		if (date) {
-			/* the day of each instant in Outlook's zone (UTC when it sent none and the object has no VTIMEZONE) */
+			/* the day of each instant in Outlook's zone (the object's or the server's when it sent none; UTC for a new item) */
 			char *sd, *ed;
 			if (zic) {
 				sd = dav_tz_local(mem, zic, iana, st, false);
 				ed = dav_tz_local(mem, zic, iana, en, false);
 				if (sd && strlen(sd) > 8) sd[8] = '\0';
 				if (ed && strlen(ed) > 8) ed[8] = '\0';
-			} else if (have_b && vtz_find(base, NULL)) {
+			} else if (have_b) {
 				sd = dav_tz_local(mem, base, NULL, st, true);
 				ed = dav_tz_local(mem, base, NULL, en, true);
 			} else {

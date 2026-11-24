@@ -3075,6 +3075,14 @@ static int64_t ftv(void *v)
     return f ? ((int64_t)f->dwHighDateTime << 32) | f->dwLowDateTime : -1;
 }
 
+static struct FILETIME *ft_new_for_test(int64_t v)
+{
+    struct FILETIME *f = talloc(root, struct FILETIME);
+    f->dwLowDateTime = (uint32_t)v;
+    f->dwHighDateTime = (uint32_t)(v >> 32);
+    return f;
+}
+
 static long lv(void *v) { return v ? (long)*(uint32_t *)v : -1; }
 static long bv(void *v) { return v ? (long)*(uint8_t *)v : -1; }
 
@@ -3120,6 +3128,8 @@ static int test_cal_props_single(void)
     return 0;
 }
 
+static int fields_equal(struct dav_ical *ic);
+
 static int test_cal_props_all_day_three_days(void)
 {
     const char *ev = "BEGIN:VEVENT\r\nUID:d3\r\nSUMMARY:Feriado\r\nDTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261228\r\n"
@@ -3133,10 +3143,17 @@ static int test_cal_props_all_day_three_days(void)
     CHECK(ftv(cprop(ic, cal_tags.start_whole)) == ft_utc(2026, 12, 25, 3, 0));
     CHECK(ftv(cprop(ic, cal_tags.end_whole)) == ftv(cprop(ic, cal_tags.start_whole)) + 3 * day);
     CHECK(lv(cprop(ic, cal_tags.duration)) == 3 * 1440);
-    /* SOGo sends all-day events without a VTIMEZONE: UTC midnights and a UTC zone, so Outlook shows the same days */
-    CHECK(bv(cprop(noz, cal_tags.sub_type)) == 1 && ftv(cprop(noz, cal_tags.start_whole)) == ft_utc(2026, 12, 25, 0, 0));
-    CHECK(ftv(cprop(noz, cal_tags.end_whole)) == ft_utc(2026, 12, 28, 0, 0));
-    CHECK(!strcmp(cprop(noz, cal_tags.tz_description), "UTC") && bv(cprop(noz, cal_tags.reminder_set)) == 0);
+    /* SOGo sends all-day events without a VTIMEZONE: the server's local midnights (Task 2), and the zone blob is
+       the server's zone, so Outlook in the same zone shows the same days */
+    set_tz("<-03>3");
+    CHECK(bv(cprop(noz, cal_tags.sub_type)) == 1 && ftv(cprop(noz, cal_tags.start_whole)) == ft_utc(2026, 12, 25, 3, 0));
+    CHECK(ftv(cprop(noz, cal_tags.end_whole)) == ft_utc(2026, 12, 28, 3, 0));
+    {
+        struct TimeZoneStruct *z = get_TimeZoneStruct(root, cprop(noz, cal_tags.tz_struct));
+        CHECK(z && z->lBias == 180 && bv(cprop(noz, cal_tags.reminder_set)) == 0);
+    }
+    CHECK(fields_equal(noz));
+    set_tz(NULL);
     /* a day-long event with no DTEND ends the next midnight */
     ic = cal_ical("BEGIN:VEVENT\r\nUID:d1\r\nDTSTART;VALUE=DATE:20261225\r\nEND:VEVENT\r\n");
     CHECK(ic && ftv(cprop(ic, cal_tags.end_whole)) - ftv(cprop(ic, cal_tags.start_whole)) == day);
@@ -3328,7 +3345,7 @@ static int fields_equal(struct dav_ical *ic)
     for (f = 0; f < DAV_C_COUNT; f++) {
         char *want = dav_cfield_get(root, ic, dav_ical_master(ic), f);
         if (!p[f] && !want) continue;	/* nothing stored, nothing sent */
-        if (f == DAV_C_RULE && !p[f] && dav_icomp_find(dav_ical_master(ic), "RRULE", 0) && !dav_recur_supported(dav_ical_master(ic))) continue;
+        if (f == DAV_C_RULE && !p[f] && (dav_icomp_find(dav_ical_master(ic), "RDATE", 0) || (dav_icomp_find(dav_ical_master(ic), "RRULE", 0) && !dav_recur_supported(dav_ical_master(ic))))) continue;
         if (!p[f] || (want ? !v[f] || strcmp(want, v[f]) : v[f] != NULL)) {
             fprintf(stderr, "cal field %d: present %d want [%s] got [%s]\n", f, p[f], want ? want : "(null)", v[f] ? v[f] : "(null)");
             return 0;
@@ -3426,6 +3443,92 @@ static int test_cal_fields_set_when_and_rule(void)
 }
 
 
+/* Fix round 1 */
+static int test_cal_fix_round1(void)
+{
+    const char *allday = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:d\r\nSUMMARY:Natal\r\nDTSTART;VALUE=DATE:20261225\r\n"
+                         "DTEND;VALUE=DATE:20261226\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    struct dav_ical *ic, *lis;
+    struct dav_icomp *m;
+    char *v[DAV_C_COUNT], *before, *out;
+    bool pr[DAV_C_COUNT];
+    struct SRow *r;
+    struct StringArrayW_r *kw;
+    int f;
+
+    /* C1: an all-day event, server and Outlook both in -03:00: the same DATE comes back, and Outlook moving it
+       one day writes the next DATE */
+    set_tz("<-03>3");
+    CHECK((ic = dav_ical_parse(root, allday, strlen(allday))) && fields_equal(ic));
+    CHECK(ftv(cprop(ic, cal_tags.start_whole)) == ft_utc(2026, 12, 25, 3, 0));
+    r = cal_row_of(outlook_tags, sizeof outlook_tags / sizeof *outlook_tags, ic);
+    dav_cal_props_to_fields(root, r, &cal_tags, ic, v, pr);
+    CHECK(pr[DAV_C_WHEN] && !strcmp(v[DAV_C_WHEN], "20261225/20261226//date"));
+    before = dav_ical_render(root, ic);
+    m = dav_ical_master(ic);
+    dav_cfield_set(ic, m, DAV_C_WHEN, v[DAV_C_WHEN]);
+    CHECK(!strcmp(before, dav_ical_render(root, ic)));
+    for (f = 0; f < r->cValues; f++)
+        if (r->lpProps[f].ulPropTag == cal_tags.start_whole) r->lpProps[f].value.ft = *ft_new_for_test(ft_utc(2026, 12, 26, 3, 0));
+        else if (r->lpProps[f].ulPropTag == cal_tags.end_whole) r->lpProps[f].value.ft = *ft_new_for_test(ft_utc(2026, 12, 27, 3, 0));
+    dav_cal_props_to_fields(root, r, &cal_tags, ic, v, pr);
+    CHECK(!strcmp(v[DAV_C_WHEN], "20261226/20261227//date"));
+    dav_cfield_set(ic, m, DAV_C_WHEN, v[DAV_C_WHEN]);
+    out = dav_ical_render(root, ic);
+    CHECK(strstr(out, "DTSTART;VALUE=DATE:20261226\r\n") && strstr(out, "DTEND;VALUE=DATE:20261227\r\n"));
+    set_tz(NULL);
+
+    /* P1: a day on a DST change is 1440 minutes */
+    CHECK((lis = ical_file("cal/tz_lisbon.ics")) && (m = dav_ical_master(lis)));
+    dav_icomp_set(m, "DTSTART", 0, "20260329", (const char *const[]){ "VALUE=DATE", NULL });
+    dav_icomp_remove(m, "DTEND", 0);
+    dav_icomp_remove(m, "RRULE", 0);
+    CHECK(bv(cprop(lis, cal_tags.sub_type)) == 1 && lv(cprop(lis, cal_tags.duration)) == 1440);
+    CHECK(!strcmp(dav_cfield_get(root, lis, m, DAV_C_WHEN), "20260329/20260330//date"));
+
+    /* I1: an RDATE-only object is an unsupported series, shown plain with the line, and never rewritten */
+    CHECK((ic = cal_ical("BEGIN:VEVENT\r\nUID:rd\r\nSUMMARY:Datas\r\nDTSTART;TZID=" SP ":20261123T090000\r\n"
+                         "DTEND;TZID=" SP ":20261123T100000\r\nRDATE;TZID=" SP ":20261201T090000,20261208T090000\r\nEND:VEVENT\r\n")));
+    CHECK(bv(cprop(ic, cal_tags.recurring)) == 0 && cprop(ic, cal_tags.recur) == NULL);
+    CHECK(!strncmp(cprop(ic, PidTagBody), "[s\xc3\xa9rie n\xc3\xa3o suportada pelo Outlook: RDATE:20261201T090000", 50));
+    CHECK(fields_equal(ic));
+    r = cal_row_of(outlook_tags, sizeof outlook_tags / sizeof *outlook_tags, ic);
+    dav_cal_props_to_fields(root, r, &cal_tags, ic, v, pr);
+    CHECK(!pr[DAV_C_RULE]);
+    before = dav_ical_render(root, ic);
+    for (f = 0; f < DAV_C_COUNT; f++) if (pr[f]) dav_cfield_set(ic, dav_ical_master(ic), f, v[f]);
+    CHECK(!strcmp(before, dav_ical_render(root, ic)));
+    /* the same with a plain Outlook "not recurring" */
+    r->cValues = 1;
+    r->lpProps[0].ulPropTag = cal_tags.recurring;
+    r->lpProps[0].value.b = 0;
+    dav_cal_props_to_fields(root, r, &cal_tags, ic, v, pr);
+    CHECK(!pr[DAV_C_RULE]);
+
+    /* P2: a changed rule patches; the EXDATE line that stays keeps its folding */
+    CHECK((ic = cal_ical("BEGIN:VEVENT\r\nUID:p2\r\nDTSTART;TZID=" SP ":20261123T090000\r\nRRULE:FREQ=DAILY\r\n"
+                         "EXDATE;TZID=" SP ":20261124T090000\r\n"
+                         "EXDATE;TZID=" SP ":20261125T0\r\n 90000\r\nEND:VEVENT\r\n")));
+    m = dav_ical_master(ic);
+    dav_cfield_set(ic, m, DAV_C_RULE, "RRULE:FREQ=DAILY;COUNT=9\nEXDATE;TZID=" SP ":20261124T090000\nEXDATE;TZID=" SP ":20261126T090000");
+    out = dav_ical_render(root, ic);
+    CHECK(strstr(out, "RRULE:FREQ=DAILY;COUNT=9\r\nEXDATE;TZID=" SP ":20261124T090000\r\nEXDATE;TZID=" SP ":20261126T090000\r\n"));
+    CHECK((ic = cal_ical("BEGIN:VEVENT\r\nUID:p2\r\nDTSTART;TZID=" SP ":20261123T090000\r\nRRULE:FREQ=DAILY\r\n"
+                         "EXDATE;TZID=" SP ":20261124T0\r\n 90000\r\nEXDATE;TZID=" SP ":20261125T090000\r\nEND:VEVENT\r\n")));
+    m = dav_ical_master(ic);
+    dav_cfield_set(ic, m, DAV_C_RULE, "RRULE:FREQ=DAILY;COUNT=9\nEXDATE;TZID=" SP ":20261124T090000\nEXDATE;TZID=" SP ":20261126T090000");
+    CHECK(strstr(dav_ical_render(root, ic), "EXDATE;TZID=" SP ":20261124T0\r\n 90000\r\n"));	/* untouched, still folded */
+
+    /* P3 */
+    CHECK(dav_cal_goid(root, NULL) == NULL);
+
+    /* P4: an escaped comma is one category */
+    CHECK((ic = cal_ical("BEGIN:VEVENT\r\nUID:c\r\nDTSTART:20261125T120000Z\r\nCATEGORIES:A\\,B,C\r\nEND:VEVENT\r\n")));
+    CHECK((kw = cprop(ic, cal_tags.keywords)) && kw->cValues == 2 && !strcmp(kw->lppszW[0], "A,B") && !strcmp(kw->lppszW[1], "C"));
+    CHECK(fields_equal(ic));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -3469,7 +3572,7 @@ int main(int argc, char **argv)
         || test_cal_props_single() || test_cal_props_all_day_three_days() || test_cal_props_series()
         || test_cal_props_unsupported_series() || test_cal_props_invite() || test_cal_goid_roundtrip() || test_cal_is_user()
         || test_cal_busy_table() || test_cal_alarm_only_display_mapped() || test_cal_fields_roundtrip()
-        || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule()
+        || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule() || test_cal_fix_round1()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()) { fake_stop(); return 1; }
     printf("dav backend smoke: ok\n");
     talloc_free(root);
