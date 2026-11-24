@@ -5035,6 +5035,71 @@ static int test_cal_all_day_write(void)
     return 0;
 }
 
+/* ---- fix round 2 ---- */
+
+static uint64_t ovr_fp_of(struct dav_ical *ic)
+{
+    struct dav_icomp **ov;
+    char *v[DAV_C_COUNT];
+    size_t n;
+    int f;
+    ov = dav_ical_overrides(root, ic, &n);
+    for (f = 0; f < DAV_C_COUNT; f++) v[f] = n ? dav_cfield_get(root, ic, ov[0], f) : NULL;
+    return dav_cal_override_fp(test_key, sizeof test_key, n ? v : NULL);
+}
+
+/* Both cut the series (webmail to 4, retitling the 12-10 exception; Outlook, newer, to 2): Outlook's rule drops 12-10,
+   and the server's title of it is kept as a line. */
+static int test_cal_merge_dropped_occurrence_line(void)
+{
+    struct dav_ical *b = cal_ical(RSER("FREQ=WEEKLY;COUNT=5", "X")), *server = cal_ical(RSER("FREQ=WEEKLY;COUNT=4", "Y"));
+    struct dav_cal_override o;
+    uint64_t base[DAV_F_COUNT], bo = ovr_fp_of(b);
+    char *v[DAV_C_COUNT], *out;
+    bool p[DAV_C_COUNT];
+
+    cal_fps(b, base);
+    no_cal(v, p);
+    p[DAV_C_RULE] = true;
+    v[DAV_C_RULE] = "RRULE:FREQ=WEEKLY;COUNT=2";
+    memset(&o, 0, sizeof o);
+    o.rid = ft_utc(2026, 12, 10, 12, 0);
+    o.removed = true;	/* not in Outlook's pattern any more */
+    CHECK(cal_merge(server, v, p, base, &o, 1, &bo, 200, 100) == MAPISTORE_SUCCESS);
+    out = dav_ical_render(root, server);
+    CHECK(strstr(out, "RRULE:FREQ=WEEKLY;COUNT=2\r\n") && !strstr(out, "RECURRENCE-ID"));
+    CHECK(!strcmp(desc_of(server), "[2026-11-17 conflito] recorr\xc3\xaancia: FREQ=WEEKLY;COUNT=4\n"
+                                   "[2026-11-17 conflito] ocorr\xc3\xaancia 2026-12-10: t\xc3\xadtulo Y"));
+    return 0;
+}
+
+/* Someone else's meeting: the organizer cut the series and retitled 12-10; Outlook's (older) title of it, a field it
+   may not write, is dropped with the occurrence without a line. */
+static int test_cal_merge_locked_dropped_no_line(void)
+{
+    struct dav_ical *b = cal_ical(RSER("FREQ=WEEKLY;COUNT=5", "X")), *server = cal_ical(RSER("FREQ=WEEKLY;COUNT=2", "Y"));
+    struct dav_cal_override o;
+    uint64_t base[DAV_F_COUNT], bo = ovr_fp_of(b);
+    char *v[DAV_C_COUNT], *out;
+    bool p[DAV_C_COUNT];
+    unsigned locked = 1u << DAV_C_SUMMARY | 1u << DAV_C_LOCATION | 1u << DAV_C_WHEN | 1u << DAV_C_RULE;
+
+    cal_fps(b, base);
+    no_cal(v, p);
+    p[DAV_C_RULE] = true;
+    v[DAV_C_RULE] = "RRULE:FREQ=WEEKLY;COUNT=5";
+    memset(&o, 0, sizeof o);
+    o.rid = ft_utc(2026, 12, 10, 12, 0);
+    o.present[DAV_C_SUMMARY] = true;
+    o.values[DAV_C_SUMMARY] = "Z";
+    CHECK(dav_cal_merge(root, server, (const char **)v, p, base, &o, 1, &bo, 100, 200, test_key, sizeof test_key, TODAY, locked)
+          == MAPISTORE_SUCCESS);
+    out = dav_ical_render(root, server);
+    CHECK(strstr(out, "RRULE:FREQ=WEEKLY;COUNT=2\r\n") && !strstr(out, "RECURRENCE-ID") && !strstr(out, "SUMMARY:Z"));
+    CHECK(!strcmp(desc_of(server), ""));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -5091,7 +5156,8 @@ int main(int argc, char **argv)
         || test_cal_dismiss_not_written() || test_cal_reminder_off_before_fire_written()
         || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()
         || test_cal_merge_server_rule_newer() || test_cal_merge_outlook_override_newer() || test_cal_merge_locked_server_wins_silent()
-        || test_cal_exception_dismiss_not_written() || test_cal_lisbon_series_write() || test_cal_all_day_write()) {
+        || test_cal_exception_dismiss_not_written() || test_cal_lisbon_series_write() || test_cal_all_day_write()
+        || test_cal_merge_dropped_occurrence_line() || test_cal_merge_locked_dropped_no_line()) {
         fake_stop();
         return 1;
     }

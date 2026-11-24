@@ -608,6 +608,7 @@ enum mapistore_error dav_cal_merge(TALLOC_CTX *mem_ctx, struct dav_ical *server,
 	if (!same(new_rule, orig_rule) || (cross && rule_wins) ||
 	    (base && present[DAV_C_RULE] && dav_fp(key, key_len, DAV_C_FP_ID(DAV_C_RULE), new_rule) != base[DAV_C_RULE])) {
 		enum mapistore_error rc = dav_recur_exceptions(tmp, server, &arp, &match);
+		bool rule_by_outlook = d[DAV_C_RULE] > 0;	/* whose rule this is */
 
 		if (rc == MAPISTORE_SUCCESS) nmatch = arp->ExceptionCount;
 		/* no series any more: none matches; a rule Outlook cannot read: left alone */
@@ -619,11 +620,13 @@ enum mapistore_error dav_cal_merge(TALLOC_CTX *mem_ctx, struct dav_ical *server,
 
 			for (j = 0; j < nmatch && match[j] != all[i]; j++);
 			if (j < nmatch) continue;
-			/* the losing side's own changes to it, as conflict lines */
-			for (j = 0; cross && rule_wins && j < n_ovr && ovr[j].rid != rid; j++);
-			if (cross && rule_wins && j < n_ovr && om[j].d == (o_rule ? -1 : 1) &&
+			/* the other side's changes to it (the rule's side dropped its own) as conflict lines; a value already in a
+			   line from the occurrence's own decision (server's on 2, Outlook's on -2) is not repeated, and a value
+			   Outlook was not allowed to write (-1 after a lock) is none of Outlook's */
+			for (j = 0; j < n_ovr && ovr[j].rid != rid; j++);
+			if (j < n_ovr && (rule_by_outlook ? om[j].d == -1 || om[j].d == -2 : om[j].d == 1 || om[j].d == 2) &&
 			    !occurrence_notes(tmp, &notes, today, server, occurrence_label(tmp, server, m, rid),
-					      o_rule ? om[j].sv : om[j].ov, om[j].dv)) goto nomem;
+					      rule_by_outlook ? om[j].sv : om[j].ov, om[j].dv)) goto nomem;
 			dav_icomp_remove_child(server->root, all[i]);
 		}
 	}
