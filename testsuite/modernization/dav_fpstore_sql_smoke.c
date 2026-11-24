@@ -55,6 +55,14 @@ int main(void)
     /* an event's override rows: left alone while it lives, dropped with it, never a gone item */
     CHECK(classify("/b", "/b/x#20261203T120000Z", live, 1) == NOT_MEMBER && classify("/b", "/b/y#20261203T120000Z", live, 1) == PART_GONE);
     CHECK(classify("/b", "/b/xx#20261203T120000Z", live, 1) == PART_GONE);
+    /* an item whose name holds a '#' (%23 decoded) is an item: live, or gone as a tombstone */
+    {
+        char *hl[2] = { "/b/a#b", "/b/c#20261203T120000Z" };
+        CHECK(classify("/b", "/b/a#b", hl, 1) == LIVE && classify("/b", "/b/a#b", live, 1) == GONE);
+        CHECK(classify("/b", "/b/x#2026120T120000Z", live, 1) == GONE && classify("/b", "/b/x#20261203T120000ZZ", live, 1) == GONE);
+        CHECK(classify("/b", "/b/c#20261203T120000Z", hl, 2) == LIVE);	/* listed itself: an item */
+        CHECK(classify("/b", "/b/a#b#20261203T120000Z", hl, 1) == NOT_MEMBER);	/* the override of a live "a#b" */
+    }
     allow_queries = true;
     CHECK(tombstone(&s, "u'1", "/b/y'") == MAPISTORE_SUCCESS);
     CHECK(!strcmp(last_query, "UPDATE dav_fingerprints SET etag = NULL WHERE user = 'u\\'1' AND href = '/b/y\\''"));

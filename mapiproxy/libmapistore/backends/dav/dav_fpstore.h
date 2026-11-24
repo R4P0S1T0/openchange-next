@@ -48,7 +48,7 @@ enum mapistore_error dav_fp_version_get(struct dav_fpstore *, TALLOC_CTX *, cons
 /* The book's items with a row that are not in live: *gone (in mem_ctx) lists their hrefs, items a client
    of the user was given that no longer exist. Their rows stay as tombstones (reported on every full
    listing, so each client learns the deletion) until the href is listed again. An event's override rows
-   ("<href>#<RECURRENCE-ID>") go with their event, and are never listed as gone. */
+   ("<href>#YYYYMMDDTHHMMSSZ", the RECURRENCE-ID in UTC) go with their event, and are never listed as gone. */
 enum mapistore_error dav_fp_prune(struct dav_fpstore *, const char *user, const char *book_href, char **live, size_t n,
 				  TALLOC_CTX *, char ***gone, size_t *ngone);
 

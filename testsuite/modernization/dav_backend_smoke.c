@@ -3923,6 +3923,70 @@ static int test_cal_sogo_down_keeps(void)
     return 0;
 }
 
+/* A bad dav_calendar_url leaves the contacts listed; a Calendar folder already bound stays listed too. */
+static int test_cal_bad_url_keeps_contacts(void)
+{
+    struct mapistore_contexts_list *l = NULL, *e;
+    struct dav_folder *f;
+    uint64_t fid;
+    bool soft;
+    int seen;
+
+    CHECK(!backend_up());
+    test_settings.cal_template = talloc_asprintf(root, "%.*s/dav/%%u/Nope/", (int)(strstr(fake_base, "/dav/") - fake_base), fake_base);
+    if (fi_get_fmid(&ictx, "u", "dav://calendar/personal/", false, &fid, &soft) == MAPISTORE_SUCCESS) fi_del_fmid(&ictx, "u", fid, 0);
+    CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_SUCCESS);
+    CHECK(l && !l->next && !strcmp(l->url, "dav://contacts/personal/") && l->role == MAPISTORE_CONTACTS_ROLE);
+    /* once the Calendar folder is bound to the personal calendar, it stays an entry */
+    CHECK((f = calendar("personal")) != NULL);
+    CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_SUCCESS);
+    for (seen = 0, e = l; e; e = e->next) {
+        if (!strcmp(e->url, "dav://contacts/personal/")) seen |= 1;
+        if (!strcmp(e->url, "dav://calendar/personal/") && e->role == MAPISTORE_CALENDAR_ROLE && e->main_folder) seen |= 2;
+    }
+    CHECK(seen == 3);
+    /* the contacts down: an error, as before */
+    CHECK(!ctl("fail?code=503"));
+    CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_ERR_CONN_REFUSED && l == NULL);
+    CHECK(!ctl("fail?code=0"));
+    backend_down();
+    return 0;
+}
+
+/* An invite's ATTENDEE lines are its recipients; an event without any has none. */
+static int test_cal_attendees_recipients(void)
+{
+    struct dav_folder *f;
+    struct mapistore_message *msg;
+    uint64_t mid, cn;
+    void *m;
+    size_t len;
+    char *inv = slurp("cal/invite_12_attendees.ics", &len);
+
+    CHECK(!cal_up() && inv);
+    if (cal_put(CALS "personal/rc-invite.ics", inv) || cal_put(CALS "personal/rc-plain.ics", CE("rc-plain"))) return 1;
+    CHECK((f = calendar("personal")) != NULL);
+    if (row_of(f, "Revisao trimestral", &mid, &cn, NULL)) return 1;
+    CHECK(mid && B.folder.open_message(f, root, mid, false, &m) == MAPISTORE_SUCCESS);
+    CHECK(B.message.get_message_data(m, root, &msg) == MAPISTORE_SUCCESS);
+    CHECK(msg->recipients_count == 12 && msg->columns->cValues == 6 && msg->columns->aulPropTag[0] == PidTagDisplayName);
+    CHECK(!strcmp(msg->recipients[0].data[0], "Pessoa Numero 00") && !strcmp(msg->recipients[0].data[3], "pessoa00@example.invalid"));
+    CHECK(!strcmp(msg->recipients[0].data[2], "SMTP") && msg->recipients[0].data[5] && msg->recipients[0].type == MAPI_TO);
+    CHECK(!strcmp(msg->recipients[11].data[3], "pessoa11@example.invalid"));
+    {   /* the organizer is the sender, not a recipient */
+        enum MAPITAGS t[] = { PidTagSentRepresentingEmailAddress };
+        struct mapistore_property_data d[1];
+        size_t i;
+        CHECK(B.properties.get_properties(m, root, 1, t, d) == MAPISTORE_SUCCESS && !d[0].error && !strcmp(d[0].data, "ana@example.invalid"));
+        for (i = 0; i < msg->recipients_count; i++) CHECK(strcmp(msg->recipients[i].data[3], "ana@example.invalid"));
+    }
+    if (row_of(f, "rc-plain", &mid, &cn, NULL)) return 1;
+    CHECK(mid && B.folder.open_message(f, root, mid, false, &m) == MAPISTORE_SUCCESS);
+    CHECK(B.message.get_message_data(m, root, &msg) == MAPISTORE_SUCCESS && msg->recipients_count == 0 && msg->recipients == NULL);
+    backend_down();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -3970,7 +4034,8 @@ int main(int argc, char **argv)
         || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule() || test_cal_fix_round1() || test_cal_fix_round2()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()
         || test_cal_list_contexts() || test_cal_contents_rows() || test_cal_ics_incremental() || test_cal_poll_reports()
-        || test_cal_fp_rows_written() || test_cal_sogo_down_keeps()) { fake_stop(); return 1; }
+        || test_cal_fp_rows_written() || test_cal_sogo_down_keeps() || test_cal_bad_url_keeps_contacts()
+        || test_cal_attendees_recipients()) { fake_stop(); return 1; }
     printf("dav backend smoke: ok\n");
     talloc_free(root);
     return 0;

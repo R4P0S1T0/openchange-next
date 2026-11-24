@@ -177,8 +177,7 @@ static void fp_override(const uint8_t *key, size_t key_len, const struct dav_ica
 }
 
 /* The fingerprint row of an override: href "#" its RECURRENCE-ID as UTC YYYYMMDDTHHMMSSZ; NULL when unreadable.
-   shortcut: a server path with a literal '#' (encoded %23) would read as an override's row; SOGo names items by
-   UID, so none is expected. */
+   dav_fp_prune tells these rows by that exact suffix. */
 static char *override_key(TALLOC_CTX *mem_ctx, const struct dav_ical *ic, const struct dav_icomp *ovr, const char *norm)
 {
 	struct dav_line	*l = dav_icomp_find(ovr, "RECURRENCE-ID", 0);
@@ -357,9 +356,39 @@ enum mapistore_error dav_attachment_properties(struct dav_message *m, TALLOC_CTX
 	return MAPISTORE_SUCCESS;
 }
 
-/* Contacts carry no recipients.
-   shortcut: an appointment's attendees are not given as recipients yet (dav_cal_attendees has them); add them when
-   Outlook must show who is invited. */
+/* Recipient columns: SMTP addresses only, so emsmdb never searches the directory by name. */
+static const enum MAPITAGS recipient_columns[] = {
+	PidTagDisplayName, PidTagEmailAddress, PidTagAddressType, PidTagSmtpAddress, PidTagRecipientDisplayName,
+	PidTagEntryId,
+};
+
+/* An appointment's ATTENDEE lines as its recipients (the organizer is its sender); none: no recipients. */
+static enum mapistore_error attendee_recipients(struct mapistore_message *msg, const struct dav_ical *ic)
+{
+	struct dav_cal_attendee	*a;
+	size_t			n, i;
+	void			**d;
+
+	a = dav_cal_attendees(msg, ic, &n);
+	if (!n) return MAPISTORE_SUCCESS;
+	msg->columns->aulPropTag = talloc_memdup(msg->columns, recipient_columns, sizeof recipient_columns);
+	msg->recipients = talloc_zero_array(msg, struct mapistore_message_recipient, n);
+	if (!msg->columns->aulPropTag || !msg->recipients) return MAPISTORE_ERR_NO_MEMORY;
+	msg->columns->cValues = sizeof recipient_columns / sizeof recipient_columns[0];
+	for (i = 0; i < n; i++) {
+		if (!(d = talloc_zero_array(msg->recipients, void *, msg->columns->cValues))) return MAPISTORE_ERR_NO_MEMORY;
+		d[0] = d[4] = a[i].name;
+		d[1] = d[3] = a[i].email;
+		d[2] = talloc_strdup(d, "SMTP");
+		d[5] = dav_one_off(d, a[i].name, a[i].email);
+		msg->recipients[i].type = a[i].type;
+		msg->recipients[i].data = d;
+	}
+	msg->recipients_count = n;
+	return MAPISTORE_SUCCESS;
+}
+
+/* Contacts carry no recipients; an appointment's are its attendees. */
 static enum mapistore_error get_message_data(void *object, TALLOC_CTX *mem_ctx, struct mapistore_message **msgp)
 {
 	struct dav_message		*m = object;
@@ -374,6 +403,10 @@ static enum mapistore_error get_message_data(void *object, TALLOC_CTX *mem_ctx, 
 				    m->folder->ctx->kind == DAV_KIND_CALENDAR ? PidTagNormalizedSubject : PidTagDisplayName) : NULL;
 	if (!msg || !(msg->subject_prefix = talloc_strdup(msg, "")) ||
 	    !(msg->normalized_subject = name ? name : talloc_strdup(msg, "")) || !(msg->columns = talloc_zero(msg, struct SPropTagArray))) {
+		talloc_free(msg);
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	if (m->ical && attendee_recipients(msg, m->ical) != MAPISTORE_SUCCESS) {
 		talloc_free(msg);
 		return MAPISTORE_ERR_NO_MEMORY;
 	}

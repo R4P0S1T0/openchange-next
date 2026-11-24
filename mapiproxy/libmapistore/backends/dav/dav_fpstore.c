@@ -262,18 +262,34 @@ enum mapistore_error dav_fp_delete(struct dav_fpstore *s, const char *user, cons
 
 enum { NOT_MEMBER, LIVE, GONE, PART_GONE };
 
+/* The length of the event href of an override row ("<href>#YYYYMMDDTHHMMSSZ"), or 0 for any other href. */
+static size_t override_base(const char *href)
+{
+	const char	*h = strrchr(href, '#');
+	size_t		i;
+
+	if (!h || strlen(h + 1) != 16 || h[9] != 'T' || h[16] != 'Z') return 0;
+	for (i = 1; i < 16; i++) {
+		if (i != 9 && (h[i] < '0' || h[i] > '9')) return 0;
+	}
+	return (size_t) (h - href);
+}
+
 /* Where href (normalized) stands for book (normalized, no trailing '/') and its live hrefs. An event's override
-   row ("<href>#<RECURRENCE-ID>") is PART_GONE with its event, else left alone. */
+   row is PART_GONE with its event, else left alone; a live href is LIVE whatever it holds (a decoded %23). */
 static int classify(const char *book, const char *href, char **live, size_t n)
 {
-	const char	*hash = strchr(href, '#');
-	size_t		bl = strlen(book), hl = hash ? (size_t) (hash - href) : strlen(href), i;
+	size_t bl = strlen(book), hl, i;
 
 	if (strncmp(href, book, bl) != 0 || href[bl] != '/') return NOT_MEMBER;
 	for (i = 0; i < n; i++) {
-		if (strncmp(live[i], href, hl) == 0 && live[i][hl] == '\0') return hash ? NOT_MEMBER : LIVE;
+		if (strcmp(live[i], href) == 0) return LIVE;
 	}
-	return hash ? PART_GONE : GONE;
+	if (!(hl = override_base(href))) return GONE;
+	for (i = 0; i < n; i++) {
+		if (strncmp(live[i], href, hl) == 0 && live[i][hl] == '\0') return NOT_MEMBER;
+	}
+	return PART_GONE;
 }
 
 static bool href_add(TALLOC_CTX *mem_ctx, char ***list, size_t *k, const char *href)

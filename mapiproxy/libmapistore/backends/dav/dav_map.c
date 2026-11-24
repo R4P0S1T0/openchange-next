@@ -566,7 +566,7 @@ static bool tag_field(const struct dav_named_tags *t, uint32_t tag, enum dav_fie
 	return false;
 }
 
-static struct Binary_r *one_off(TALLOC_CTX *mem, const char *name, const char *email)
+struct Binary_r *dav_one_off(TALLOC_CTX *mem, const char *name, const char *email)
 {
 	struct OneOffEntryId o;
 	struct Binary_r *b;
@@ -620,8 +620,8 @@ static bool list_entries(TALLOC_CTX *mem, const struct dav_card *c, const struct
 		if (!member_visible(mem, l, key, r, &eid)) continue;	/* nothing Outlook could send to */
 		email = param_value(mem, l, "EMAIL");
 		name = param_value(mem, l, "FN");
-		ob = one_off(o->lpbin, name, email);
-		mb = eid ? wrapped(m->lpbin, eid) : one_off(m->lpbin, name, email);
+		ob = dav_one_off(o->lpbin, name, email);
+		mb = eid ? wrapped(m->lpbin, eid) : dav_one_off(m->lpbin, name, email);
 		if (!ob || !mb) return false;
 		m->lpbin[m->cValues++] = *mb;
 		o->lpbin[o->cValues++] = *ob;
@@ -730,7 +730,7 @@ _PUBLIC_ enum mapistore_error dav_card_get_prop(TALLOC_CTX *mem, const struct da
 			if (!(s = dav_field_get(mem, c, DAV_F_EMAIL1 + i))) return MAPISTORE_ERR_NOT_FOUND;
 			s2 = dav_field_get(mem, c, DAV_F_FN);
 			if (tg == t->email_original_entryid[i]) {
-				if (!(v = one_off(mem, s2, s))) return MAPISTORE_ERR_NO_MEMORY;
+				if (!(v = dav_one_off(mem, s2, s))) return MAPISTORE_ERR_NO_MEMORY;
 			} else if (tg == t->email_original_display_name[i]) {
 				v = s;
 			} else {

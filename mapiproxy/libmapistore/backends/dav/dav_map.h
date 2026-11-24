@@ -61,6 +61,8 @@ enum mapistore_error dav_map_nameid(struct namedprops_context *, struct MAPINAME
 const char *dav_prop_string(const struct SPropValue *, uint32_t *tag);
 char *dav_text_clean(TALLOC_CTX *, const char *);
 const struct SPropValue *dav_prop_find(const struct SRow *, uint32_t tag);
+/* A one-off EntryID (MS-OXCDATA 2.2.5.1) for name and SMTP address; NULL without an address. */
+struct Binary_r *dav_one_off(TALLOC_CTX *, const char *name, const char *email);
 
 /* Normalized value (NULL when absent or empty). ADR: the 7 components, each still
    vCard-escaped so the "\n" separator is unambiguous, extended address always empty. */

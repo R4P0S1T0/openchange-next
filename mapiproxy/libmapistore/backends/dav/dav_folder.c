@@ -194,20 +194,34 @@ static enum mapistore_error dav_list_contexts(const char *username, struct index
 	}
 	kinds = offered_kinds(&nkinds);
 	for (k = 0; ret == MAPISTORE_SUCCESS && k < nkinds; k++) {
+		bool kept = false;
+
 		h = user_http(tmp, username, home_url(tmp, username, kinds[k]));
 		ret = h ? dav_list_books(h, tmp, kinds[k], &books, &n) : MAPISTORE_ERR_CONN_REFUSED;
-		if (ret != MAPISTORE_SUCCESS) {
-			OC_DEBUG(1, "DAV backend: %s of %s unavailable (%s); their folders kept\n",
-				 kinds[k] == DAV_KIND_CALENDAR ? "calendars" : "address books", username,
+		if (ret != MAPISTORE_SUCCESS && kinds[k] == DAV_KIND_CONTACTS) {
+			OC_DEBUG(1, "DAV backend: address books of %s unavailable (%s); contacts folders kept\n", username,
 				 h ? mapistore_errstr(ret) : "no password");
 			ret = MAPISTORE_ERR_CONN_REFUSED;
 			break;
 		}
+		if (ret != MAPISTORE_SUCCESS) {
+			uint64_t	fid;
+			bool		soft;
+
+			/* a bad dav_calendar_url (or the calendars alone down) leaves the contacts alone; a Calendar folder
+			   already bound to personal stays listed, or provisioning would delete it */
+			OC_DEBUG(3, "DAV backend: calendars of %s unavailable (%s)\n", username, h ? mapistore_errstr(ret) : "no password");
+			ret = MAPISTORE_SUCCESS;
+			if (!ictx || !ictx->get_fmid ||
+			    ictx->get_fmid(ictx, username, personal_uri(kinds[k]), false, &fid, &soft) != MAPISTORE_SUCCESS) continue;
+			kept = true;
+			n = 0;
+		}
 		for (i = 0; i < n && strcmp(books[i].segment, "personal") != 0; i++);
-		if (i == n) continue;
+		if (!kept && i == n) continue;
 		e = talloc_zero(mem_ctx, struct mapistore_contexts_list);
-		if (!e || !(e->url = talloc_asprintf(e, "%s%s/", kind_uri(kinds[k]), books[i].segment)) ||
-		    !(e->name = talloc_strdup(e, books[i].displayname ? books[i].displayname : books[i].segment))) {
+		if (!e || !(e->url = talloc_strdup(e, personal_uri(kinds[k]))) ||
+		    (!kept && !(e->name = talloc_strdup(e, books[i].displayname ? books[i].displayname : books[i].segment)))) {
 			talloc_free(e);
 			ret = MAPISTORE_ERR_NO_MEMORY;
 			break;
