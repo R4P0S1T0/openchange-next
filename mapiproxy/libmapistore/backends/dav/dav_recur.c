@@ -413,6 +413,7 @@ static int cmp_u32(const void *a, const void *b)
 struct exc {
 	struct ExceptionInfo		e;
 	struct ExtendedException	x;
+	struct dav_icomp		*ovr;
 };
 
 static int cmp_exc(const void *a, const void *b)
@@ -458,6 +459,12 @@ static struct target *targets_of(TALLOC_CTX *mem, const struct series *s, const 
 }
 
 enum mapistore_error dav_recur_to_mapi(TALLOC_CTX *mem, const struct dav_ical *ic, struct AppointmentRecurrencePattern **out)
+{
+	return dav_recur_exceptions(mem, ic, out, NULL);
+}
+
+enum mapistore_error dav_recur_exceptions(TALLOC_CTX *mem, const struct dav_ical *ic, struct AppointmentRecurrencePattern **out,
+					  struct dav_icomp ***ovr)
 {
 	struct dav_icomp *m = ic ? dav_ical_master(ic) : NULL;
 	struct AppointmentRecurrencePattern *a = NULL;
@@ -532,7 +539,7 @@ enum mapistore_error dav_recur_to_mapi(TALLOC_CTX *mem, const struct dav_ical *i
 			OC_DEBUG(3, "DAV backend: override at minute %u has no readable DTSTART; left out of Outlook\n", t[i].min);
 			continue;
 		}
-		if (t[i].ovr) a->ExceptionCount++;
+		if (t[i].ovr) ex[a->ExceptionCount++].ovr = t[i].ovr;
 		if (!nd || p->DeletedInstanceDates[nd - 1] != day_of(t[i].min)) p->DeletedInstanceDates[nd++] = day_of(t[i].min);
 	}
 	p->DeletedInstanceCount = nd;
@@ -541,7 +548,9 @@ enum mapistore_error dav_recur_to_mapi(TALLOC_CTX *mem, const struct dav_ical *i
 	a->ExceptionInfo = talloc_array(a, struct ExceptionInfo, a->ExceptionCount + 1);
 	a->ExtendedException = talloc_array(a, struct ExtendedException, a->ExceptionCount + 1);
 	if (!a->ExceptionInfo || !a->ExtendedException) goto nomem;
+	if (ovr && !(*ovr = talloc_array(a, struct dav_icomp *, a->ExceptionCount + 1))) goto nomem;
 	for (i = 0; i < a->ExceptionCount; i++) {
+		if (ovr) (*ovr)[i] = ex[i].ovr;
 		a->ExceptionInfo[i] = ex[i].e;
 		a->ExtendedException[i] = ex[i].x;
 		p->ModifiedInstanceDates[i] = day_of(ex[i].e.StartDateTime);

@@ -69,7 +69,7 @@ _PUBLIC_ enum mapistore_error dav_cal_tags_resolve(struct namedprops_context *np
 		{ PSETID_Appointment, 0x8234, PT_UNICODE, &t->tz_description }, { PSETID_Appointment, 0x825E, PT_BINARY, &t->tz_start_display },
 		{ PSETID_Appointment, 0x825F, PT_BINARY, &t->tz_end_display }, { PSETID_Appointment, 0x8260, PT_BINARY, &t->tz_recur },
 		{ PSETID_Appointment, 0x8205, PT_LONG, &t->busy_status }, { PSETID_Appointment, 0x8208, PT_UNICODE, &t->location },
-		{ PSETID_Appointment, 0x8201, PT_LONG, &t->sequence },
+		{ PSETID_Appointment, 0x8201, PT_LONG, &t->sequence }, { PSETID_Appointment, 0x8228, PT_SYSTIME, &t->exception_replace_time },
 		{ PSETID_Common, 0x8503, PT_BOOLEAN, &t->reminder_set }, { PSETID_Common, 0x8501, PT_LONG, &t->reminder_delta },
 		{ PSETID_Common, 0x8502, PT_SYSTIME, &t->reminder_time }, { PSETID_Common, 0x8560, PT_SYSTIME, &t->reminder_signal_time },
 		{ PSETID_Meeting, 0x0003, PT_BINARY, &t->global_object_id }, { PSETID_Meeting, 0x0023, PT_BINARY, &t->clean_global_object_id },
@@ -719,10 +719,14 @@ static enum mapistore_error organizer_props(TALLOC_CTX *mem, const struct dav_ic
 	return *v ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
 }
 
-_PUBLIC_ enum mapistore_error dav_cal_get_prop(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_cal_tags *t,
-					       const char *const *user_addrs, enum MAPITAGS tag, void **value)
+/* An exception's embedded message is of this class ([MS-OXOCAL] 2.2.10.1.1) */
+#define EXCEPTION_CLASS	"IPM.OLE.CLASS.{00061055-0000-0000-C000-000000000046}"
+
+/* m: the master, or an override (then the embedded message of its exception). */
+static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_icomp *m,
+					const struct dav_cal_tags *t, const char *const *user_addrs, enum MAPITAGS tag, void **value)
 {
-	struct dav_icomp *m = dav_ical_master(ic);
+	bool exc = m && m != dav_ical_master(ic);
 	uint32_t tg = tag;
 	enum series ser;
 	struct AppointmentRecurrencePattern *arp = NULL;
@@ -743,7 +747,10 @@ _PUBLIC_ enum mapistore_error dav_cal_get_prop(TALLOC_CTX *mem, const struct dav
 	if (!tmp) return MAPISTORE_ERR_NO_MEMORY;
 
 	if (tag == PidTagMessageClass) {
-		v = talloc_strdup(mem, "IPM.Appointment");
+		v = talloc_strdup(mem, exc ? EXCEPTION_CLASS : "IPM.Appointment");
+	} else if (tg == t->exception_replace_time) {
+		l = exc ? dav_icomp_find(m, "RECURRENCE-ID", 0) : NULL;
+		v = l && dav_tz_utc(ic, l) ? ft_new(mem, dav_tz_utc(ic, l)) : NULL;
 	} else if (tag == PidTagSubject || tag == PidTagNormalizedSubject) {
 		v = ltext(mem, m, "SUMMARY");
 	} else if (tg == t->location) {
@@ -840,6 +847,19 @@ done:
 	if (!v) return MAPISTORE_ERR_NOT_FOUND;
 	*value = v;
 	return MAPISTORE_SUCCESS;
+}
+
+_PUBLIC_ enum mapistore_error dav_cal_get_prop(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_cal_tags *t,
+					       const char *const *user_addrs, enum MAPITAGS tag, void **value)
+{
+	return vevent_prop(mem, ic, dav_ical_master(ic), t, user_addrs, tag, value);
+}
+
+_PUBLIC_ enum mapistore_error dav_cal_get_exception_prop(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_icomp *ovr,
+							 const struct dav_cal_tags *t, const char *const *user_addrs,
+							 enum MAPITAGS tag, void **value)
+{
+	return vevent_prop(mem, ic, ovr, t, user_addrs, tag, value);
 }
 
 /* ---- Outlook's properties → field values ---- */

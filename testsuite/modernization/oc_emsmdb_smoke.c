@@ -1,6 +1,8 @@
 /* oc_emsmdb C API with the real ROP execution core from liboc_emsmdb.
  * emsmdbp_init is substituted only where a session is needed without SamDB. */
 #include "mapiproxy/servers/default/emsmdb/oc_emsmdb.c"
+/* Its static FastTransfer writers, to export one message without a whole ICS session. */
+#include "mapiproxy/servers/default/emsmdb/oxcfxics.c"
 
 #define CHECK(c) do { if (!(c)) { \
     fprintf(stderr, "oc_emsmdb check failed at %d: %s\n", __LINE__, #c); \
@@ -1482,6 +1484,158 @@ static int test_ffi_poll_changes(void)
     return 0;
 }
 
+/* M6: a recurring appointment's exception is an embedded message in a hidden attachment (MS-OXOCAL 2.2.10.1);
+   emsmdb's FastTransfer export writes it as NewAttach props StartEmbed props EndEmbed EndAttach. */
+static int exc_marker;
+static enum MAPITAGS exc_columns[32];
+static uint16_t exc_ncolumns;
+static enum mapistore_error exc_contexts(const char *user, struct indexing_context *ictx, TALLOC_CTX *mem,
+                                         struct mapistore_contexts_list **list)
+{
+    struct mapistore_contexts_list *entry = talloc_zero(mem, struct mapistore_contexts_list);
+    if (entry == NULL) return MAPISTORE_ERR_NO_MEMORY;
+    entry->url = talloc_strdup(entry, "excfake://calendar/");
+    entry->name = talloc_strdup(entry, "Calendar");
+    entry->main_folder = true;
+    entry->role = MAPISTORE_CALENDAR_ROLE;
+    entry->prev = entry;  /* DLIST head: prev is the tail */
+    *list = entry;
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error exc_open_message(void *folder, TALLOC_CTX *mem, uint64_t mid, bool rw, void **msg)
+{ *msg = &exc_marker; return MAPISTORE_SUCCESS; }
+static enum mapistore_error exc_attachment_table(void *msg, TALLOC_CTX *mem, void **table, uint32_t *count)
+{ *table = &exc_marker; *count = 1; return MAPISTORE_SUCCESS; }
+static enum mapistore_error exc_set_columns(void *table, uint16_t count, enum MAPITAGS *columns)
+{
+    if (count > 32) return MAPISTORE_ERR_INVALID_PARAMETER;
+    memcpy(exc_columns, columns, count * sizeof *columns);
+    exc_ncolumns = count;
+    return MAPISTORE_SUCCESS;
+}
+static void *exc_value(TALLOC_CTX *mem, enum MAPITAGS tag)
+{
+    static const uint32_t method = afEmbeddedMessage, flags = 2 /* afException */;
+    static const uint8_t hidden = 1;
+    static struct FILETIME when = { 0x12345678, 0x01DB0000 };
+    switch (tag) {
+    case PidTagAttachMethod: return talloc_memdup(mem, &method, sizeof method);
+    case PidTagAttachmentFlags: return talloc_memdup(mem, &flags, sizeof flags);
+    case PidTagAttachmentHidden: return talloc_memdup(mem, &hidden, sizeof hidden);
+    case PidTagExceptionStartTime: case PidTagExceptionEndTime: case PidTagExceptionReplaceTime:
+        return talloc_memdup(mem, &when, sizeof when);
+    case PidTagDisplayName: return talloc_strdup(mem, "Ocorrencia movida");
+    default: return NULL;
+    }
+}
+static enum mapistore_error exc_get_row(void *table, TALLOC_CTX *mem, enum mapistore_query_type type, uint32_t row,
+                                        struct mapistore_property_data **data)
+{
+    uint16_t i;
+    if (row != 0) return MAPISTORE_ERR_NOT_FOUND;
+    *data = talloc_zero_array(mem, struct mapistore_property_data, exc_ncolumns + 1);
+    if (*data == NULL) return MAPISTORE_ERR_NO_MEMORY;
+    for (i = 0; i < exc_ncolumns; i++) {
+        (*data)[i].data = exc_value(mem, exc_columns[i]);
+        (*data)[i].error = (*data)[i].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
+    }
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error exc_open_attachment(void *msg, TALLOC_CTX *mem, uint32_t n, void **att)
+{ *att = &exc_marker; return n == 0 ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND; }
+static unsigned exc_embedded_opens;
+static enum mapistore_error exc_open_embedded(void *att, TALLOC_CTX *mem, void **emb, uint64_t *mid,
+                                              struct mapistore_message **msg)
+{
+    exc_embedded_opens++;
+    *emb = &exc_marker; *mid = (0x1234ULL << 16) | 1;  /* GLOBCNT 0 aborts the export: emsmdb records it in the ID set */
+    *msg = talloc_zero(mem, struct mapistore_message);
+    return *msg ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+}
+static enum mapistore_error exc_props(void *obj, TALLOC_CTX *mem, uint16_t n, enum MAPITAGS *tags,
+                                      struct mapistore_property_data *d)
+{
+    uint16_t i;
+    for (i = 0; i < n; i++) {
+        d[i].data = tags[i] == PidTagMessageClass ? talloc_strdup(mem, "IPM.OLE.CLASS.{00061055-0000-0000-C000-000000000046}")
+                    : tags[i] == PidTagSubject ? talloc_strdup(mem, "Excecao") : NULL;
+        d[i].error = d[i].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
+    }
+    return MAPISTORE_SUCCESS;
+}
+
+/* offset of the 4-byte little-endian marker at or after from, or -1 */
+static long marker_at(const DATA_BLOB *b, size_t from, uint32_t marker)
+{
+    size_t i;
+    for (i = from; i + 4 <= b->length; i++) {
+        if ((b->data[i] | b->data[i + 1] << 8 | b->data[i + 2] << 16 | (uint32_t) b->data[i + 3] << 24) == marker) return (long) i;
+    }
+    return -1;
+}
+
+static int test_fasttransfer_exception_attachment(void)
+{
+    struct mapistore_backend fake;
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct emsmdbp_object *mailbox, *cal = NULL, *msg = NULL;
+    struct emsmdbp_object_synccontext *sc;
+    struct oxcfxics_sync_data *sd;
+    struct mapi_handles *fh;
+    uint64_t ipm, fid;
+    DATA_BLOB out;
+    long attach, embed, subject, end_embed, end_attach;
+    static const uint8_t excecao[] = { 'E', 0, 'x', 0, 'c', 0, 'e', 0, 'c', 0, 'a', 0, 'o', 0, 0, 0 };
+
+    memset(&fake, 0, sizeof fake);
+    CHECK(mapistore_backend_init_defaults(&fake) == MAPISTORE_SUCCESS);
+    fake.backend.name = "excfake"; fake.backend.description = "test"; fake.backend.namespace = "excfake://";
+    fake.backend.init = fake_backend_init; fake.backend.list_contexts = exc_contexts;
+    fake.backend.create_context = fai_create_context; fake.context.get_root_folder = fai_root_folder;
+    fake.folder.open_message = exc_open_message; fake.message.get_attachment_table = exc_attachment_table;
+    fake.table.set_columns = exc_set_columns; fake.table.get_row = exc_get_row;
+    fake.message.open_attachment = exc_open_attachment; fake.message.open_embedded_message = exc_open_embedded;
+    fake.properties.get_properties = exc_props;
+    CHECK(mapistore_backend_register(&fake) == MAPISTORE_SUCCESS);
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
+    CHECK(openchangedb_get_SystemFolderID(session->ctx->oc_ctx, "alice@example.invalid", EMSMDBP_TOP_INFORMATION_STORE, &ipm) == MAPI_E_SUCCESS);
+    CHECK(openchangedb_get_fid_by_name(session->ctx->oc_ctx, "alice@example.invalid", ipm, "Calendar", &fid) == MAPI_E_SUCCESS);
+    mailbox = emsmdbp_object_mailbox_init(session, session->ctx, ORG_OU "alice-0001", true);
+    CHECK(mailbox && mapi_handles_add(session->ctx->handles_ctx, 0, &fh) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_object_open_folder(fh, session->ctx, mailbox, fid, &cal) == MAPISTORE_SUCCESS && emsmdbp_is_mapistore(cal));
+    CHECK(emsmdbp_object_message_open(session, session->ctx, cal, fid, (0x5678ULL << 16) | 1, false, &msg, NULL) == MAPISTORE_SUCCESS);
+
+    /* the embedded message's properties: those the sync asks of every message */
+    sc = talloc_zero(session, struct emsmdbp_object_synccontext);
+    sd = talloc_zero(session, struct oxcfxics_sync_data);
+    CHECK(sc && sd && (sc->properties.aulPropTag = talloc_zero(sc, enum MAPITAGS)));
+    SPropTagArray_add(sc, &sc->properties, PidTagMessageClass);
+    SPropTagArray_add(sc, &sc->properties, PidTagSubject);
+    sd->ndr = ndr_push_init_ctx(sd);
+    sd->cutmarks_ndr = ndr_push_init_ctx(sd);
+    sd->eid_set = RAWIDSET_make(sd, false, true);
+    CHECK(sd->ndr && sd->cutmarks_ndr && sd->eid_set);
+    ndr_set_flags(&sd->ndr->flags, LIBNDR_FLAG_NOALIGN);
+    ndr_set_flags(&sd->cutmarks_ndr->flags, LIBNDR_FLAG_NOALIGN);
+    oxcfxics_push_messageChange_attachments(session->ctx, sc, sd, msg);
+    out = ndr_push_blob(sd->ndr);
+    CHECK(exc_embedded_opens == 1);
+    attach = marker_at(&out, 0, NewAttach);
+    embed = attach < 0 ? -1 : marker_at(&out, attach, StartEmbed);
+    end_embed = embed < 0 ? -1 : marker_at(&out, embed, EndEmbed);
+    end_attach = end_embed < 0 ? -1 : marker_at(&out, end_embed, EndAttach);
+    CHECK(attach >= 0 && embed > attach && end_embed > embed && end_attach > end_embed);
+    /* the attachment's own properties before the embedded message, the exception's subject inside it */
+    CHECK(marker_at(&out, attach, PidTagAttachmentFlags) > attach && marker_at(&out, attach, PidTagAttachmentFlags) < embed);
+    CHECK(marker_at(&out, attach, PidTagExceptionReplaceTime) > attach && marker_at(&out, attach, PidTagExceptionReplaceTime) < embed);
+    subject = marker_at(&out, embed, PidTagSubject);
+    CHECK(subject > embed && subject < end_embed && memcmp(out.data + subject + 8, excecao, sizeof excecao) == 0); /* tag, byte count, UTF-16 */
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) { fprintf(stderr, "usage: %s smb.conf\n", argv[0]); return 2; }
@@ -1498,6 +1652,7 @@ int main(int argc, char **argv)
         test_provision_backend_takes_over_drafts() || test_outbox_taken_over() ||
         test_fai_in_backend_root_kept_in_openchangedb() || test_unread_count_from_backend() || test_native_message_without_freebusy_subject_opens() ||
         test_connect_fails_closed() || test_connect_passes_credentials() || test_execute() || test_fid_for_mailbox_utf7() || test_ffi_folder_changed() || test_ffi_poll_changes() || test_notify_new_top_level_mailbox() ||
+        test_fasttransfer_exception_attachment() ||
         test_ffi_watch_params(argv[1])) return 1;  /* last: it leaves mapistore:imap_* options set */
     talloc_free(oc_root);
     printf("oc_emsmdb null handles, directory connect checks and bounded execute: OK\n");

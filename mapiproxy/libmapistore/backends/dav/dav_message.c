@@ -20,6 +20,7 @@
 #include "dav_http.h"
 #include "dav_fpstore.h"
 #include "dav_tz.h"
+#include "dav_recur.h"
 
 /* Outlook shows a contact's picture from this attachment (MS-OXOCNTC 2.2.1.8). */
 #define CONTACT_PICTURE "ContactPicture.jpg"
@@ -305,6 +306,11 @@ enum mapistore_error dav_message_properties(struct dav_message *m, TALLOC_CTX *m
 
 	for (i = 0; i < count; i++) {
 		data[i].data = NULL;
+		if (m->ovr) {	/* an exception's embedded message */
+			data[i].error = dav_cal_get_exception_prop(mem_ctx, m->ical, m->ovr, &m->folder->ctx->cal_tags,
+								   dav_context_user_addrs(m->folder->ctx), tags[i], &data[i].data);
+			continue;
+		}
 		/* not saved yet: what Outlook set */
 		for (j = 0; !m->href && m->props && j < m->props->cValues; j++) {
 			if ((enum MAPITAGS) m->props->lpProps[j].ulPropTag == tags[i]) {
@@ -325,12 +331,90 @@ enum mapistore_error dav_message_properties(struct dav_message *m, TALLOC_CTX *m
 	return MAPISTORE_SUCCESS;
 }
 
-enum mapistore_error dav_attachment_properties(struct dav_message *m, TALLOC_CTX *mem_ctx, uint16_t count,
+/* A series' exceptions, as its pattern lists them (none for a single event, an unsupported series or an exception). */
+static uint32_t message_exceptions(struct dav_message *m)
+{
+	struct AppointmentRecurrencePattern	*arp;
+	struct dav_icomp			**exc;
+
+	if (!m->exc_read && m->ical && !m->ovr) {
+		m->exc_read = true;
+		if (dav_recur_exceptions(m, m->ical, &arp, &exc) == MAPISTORE_SUCCESS) {
+			m->arp = arp;
+			m->exc = exc;
+		}
+	}
+	return m->arp ? m->arp->ExceptionCount : 0;
+}
+
+static void *exception_prop(TALLOC_CTX *mem_ctx, struct dav_message *m, uint32_t number, uint32_t tag)
+{
+	void *v;
+
+	return dav_cal_get_exception_prop(mem_ctx, m->ical, m->exc[number], &m->folder->ctx->cal_tags,
+					  dav_context_user_addrs(m->folder->ctx), tag, &v) == MAPISTORE_SUCCESS ? v : NULL;
+}
+
+/* UTC original start of an exception (its RECURRENCE-ID); 0 when unreadable. */
+static int64_t exception_start(struct dav_message *m, uint32_t number)
+{
+	TALLOC_CTX	*tmp = talloc_new(NULL);
+	struct FILETIME	*ft = tmp ? exception_prop(tmp, m, number, m->folder->ctx->cal_tags.exception_replace_time) : NULL;
+	int64_t		t = ft ? ((int64_t) ft->dwHighDateTime << 32) | ft->dwLowDateTime : 0;
+
+	talloc_free(tmp);
+	return t;
+}
+
+/* minutes since 1601 (the pattern's local wall clock) as a FILETIME */
+static struct FILETIME *local_ft(TALLOC_CTX *mem_ctx, uint32_t min)
+{
+	struct FILETIME	*ft = talloc(mem_ctx, struct FILETIME);
+	uint64_t	t = (uint64_t) min * 600000000ULL;
+
+	if (ft) {
+		ft->dwLowDateTime = (uint32_t) t;
+		ft->dwHighDateTime = (uint32_t) (t >> 32);
+	}
+	return ft;
+}
+
+/* An exception attachment ([MS-OXOCAL] 2.2.10.1): hidden, its embedded message the override. */
+static enum mapistore_error exception_properties(struct dav_message *m, uint32_t number, TALLOC_CTX *mem_ctx, uint16_t count,
+						 enum MAPITAGS *tags, struct mapistore_property_data *data)
+{
+	struct ExceptionInfo	*e = number < message_exceptions(m) ? &m->arp->ExceptionInfo[number] : NULL;
+	uint16_t		i;
+
+	for (i = 0; i < count; i++) {
+		void *v = NULL;
+
+		switch (e ? tags[i] : 0) {
+		case PidTagAttachNumber:		v = dav_long(mem_ctx, number); break;
+		case PidTagAttachMethod:		v = dav_long(mem_ctx, afEmbeddedMessage); break;
+		case PidTagAttachmentFlags:		v = dav_long(mem_ctx, 0x2); break; /* afException */
+		case PidTagAttachFlags:			v = dav_long(mem_ctx, 0); break;
+		case PidTagRenderingPosition:		v = dav_long(mem_ctx, 0xFFFFFFFF); break;
+		case PidTagAttachmentHidden:		v = dav_bool(mem_ctx, true); break;
+		case PidTagExceptionStartTime:		v = local_ft(mem_ctx, e->StartDateTime); break;
+		case PidTagExceptionEndTime:		v = local_ft(mem_ctx, e->EndDateTime); break;
+		case PidTagExceptionReplaceTime:	v = exception_prop(mem_ctx, m, number, m->folder->ctx->cal_tags.exception_replace_time); break;
+		case PidTagDisplayName:			v = exception_prop(mem_ctx, m, number, PidTagSubject); break;
+		default:				break;
+		}
+		data[i].data = v;
+		data[i].error = v ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
+	}
+	return MAPISTORE_SUCCESS;
+}
+
+enum mapistore_error dav_attachment_properties(struct dav_message *m, uint32_t number, TALLOC_CTX *mem_ctx, uint16_t count,
 					       enum MAPITAGS *tags, struct mapistore_property_data *data)
 {
 	struct Binary_r	*photo = NULL;
 	uint16_t	i;
 
+	if (m->ical) return exception_properties(m, number, mem_ctx, count, tags, data);
 	if (m->card) dav_card_get_prop(mem_ctx, m->card, &m->folder->ctx->tags, NULL, PidTagAttachDataBinary, (void **) &photo);
 	for (i = 0; i < count; i++) {
 		void *v;
@@ -393,20 +477,26 @@ static enum mapistore_error get_message_data(void *object, TALLOC_CTX *mem_ctx, 
 {
 	struct dav_message		*m = object;
 	struct mapistore_message	*msg;
-	void				*name;
+	void				*name = NULL;
 
 	if (!m || m->type != DAV_OBJ_MESSAGE || !msgp) {
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
 	msg = talloc_zero(mem_ctx, struct mapistore_message);
-	name = msg ? dav_item_value(msg, m->folder, m->mid, m->href, m->etag, m->card, m->ical,
-				    m->folder->ctx->kind == DAV_KIND_CALENDAR ? PidTagNormalizedSubject : PidTagDisplayName) : NULL;
+	if (msg && m->ovr) {
+		dav_cal_get_exception_prop(msg, m->ical, m->ovr, &m->folder->ctx->cal_tags, dav_context_user_addrs(m->folder->ctx),
+					   PidTagNormalizedSubject, &name);
+	} else if (msg) {
+		name = dav_item_value(msg, m->folder, m->mid, m->href, m->etag, m->card, m->ical,
+				      m->folder->ctx->kind == DAV_KIND_CALENDAR ? PidTagNormalizedSubject : PidTagDisplayName);
+	}
 	if (!msg || !(msg->subject_prefix = talloc_strdup(msg, "")) ||
 	    !(msg->normalized_subject = name ? name : talloc_strdup(msg, "")) || !(msg->columns = talloc_zero(msg, struct SPropTagArray))) {
 		talloc_free(msg);
 		return MAPISTORE_ERR_NO_MEMORY;
 	}
-	if (m->ical && attendee_recipients(msg, m->ical) != MAPISTORE_SUCCESS) {
+	/* shortcut: an exception's embedded message has no recipients; give it the override's ATTENDEEs when the write path needs them */
+	if (m->ical && !m->ovr && attendee_recipients(msg, m->ical) != MAPISTORE_SUCCESS) {
 		talloc_free(msg);
 		return MAPISTORE_ERR_NO_MEMORY;
 	}
@@ -430,7 +520,7 @@ static enum mapistore_error get_attachment_table(void *object, TALLOC_CTX *mem_c
 	t->folder = m->folder;
 	t->message = m;
 	t->table_type = MAPISTORE_ATTACHMENT_TABLE;
-	t->row_count = has_photo(t, m->folder, m->card) ? 1 : 0;
+	t->row_count = m->ical ? message_exceptions(m) : has_photo(t, m->folder, m->card) ? 1 : 0;
 	*tablep = t;
 	*row_count = t->row_count;
 	return MAPISTORE_SUCCESS;
@@ -444,7 +534,7 @@ static enum mapistore_error open_attachment(void *object, TALLOC_CTX *mem_ctx, u
 	if (!m || m->type != DAV_OBJ_MESSAGE || !attachment) {
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
-	if (number != 0 || !has_photo(m, m->folder, m->card)) {
+	if (m->ical ? number >= message_exceptions(m) : number != 0 || !has_photo(m, m->folder, m->card)) {
 		return MAPISTORE_ERR_NOT_FOUND;
 	}
 	a = talloc_zero(mem_ctx, struct dav_attachment);
@@ -453,7 +543,50 @@ static enum mapistore_error open_attachment(void *object, TALLOC_CTX *mem_ctx, u
 	}
 	a->type = DAV_OBJ_ATTACHMENT;
 	a->message = m;
+	a->number = number;
+	a->exception_start = m->ical ? exception_start(m, number) : 0;
 	*attachment = a;
+	return MAPISTORE_SUCCESS;
+}
+
+/* An exception's embedded message ([MS-OXOCAL] 2.2.10.1): the series' object, showing its override.
+   shortcut: its MID is the series' (emsmdb records it in the sync's ID set; a new one would read as a deleted
+   message on the next sync), give it its own when Outlook needs one. */
+static enum mapistore_error open_embedded_message(void *object, TALLOC_CTX *mem_ctx, void **embedded, uint64_t *mid,
+						  struct mapistore_message **msgp)
+{
+	struct dav_attachment	*a = object;
+	struct dav_message	*m, *e;
+	uint32_t		i, n;
+	enum mapistore_error	ret;
+
+	if (!a || a->type != DAV_OBJ_ATTACHMENT || !embedded || !mid || !msgp) {
+		return MAPISTORE_ERR_INVALID_PARAMETER;
+	}
+	m = a->message;
+	n = a->exception_start ? message_exceptions(m) : 0;
+	for (i = 0; i < n && exception_start(m, i) != a->exception_start; i++);
+	if (i == n) {
+		return MAPISTORE_ERR_NOT_FOUND;
+	}
+	e = talloc_zero(mem_ctx, struct dav_message);
+	if (!e || !talloc_reference(e, m->ical)) {
+		talloc_free(e);
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	e->type = DAV_OBJ_MESSAGE;
+	e->folder = m->folder;
+	e->mid = m->mid;
+	e->ical = m->ical;
+	e->ovr = m->exc[i];
+	e->exc_read = true;
+	ret = get_message_data(e, mem_ctx, msgp);
+	if (ret != MAPISTORE_SUCCESS) {
+		talloc_free(e);
+		return ret;
+	}
+	*embedded = e;
+	*mid = m->mid;
 	return MAPISTORE_SUCCESS;
 }
 
@@ -916,4 +1049,5 @@ void dav_message_fill(struct mapistore_backend *backend)
 	backend->message.get_message_data = get_message_data;
 	backend->message.get_attachment_table = get_attachment_table;
 	backend->message.open_attachment = open_attachment;
+	backend->message.open_embedded_message = open_embedded_message;
 }

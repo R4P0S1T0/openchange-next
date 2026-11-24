@@ -3158,6 +3158,7 @@ static const struct dav_cal_tags cal_tags = {
     .reminder_time = 0x82140000 | PT_SYSTIME, .reminder_signal_time = 0x82150000 | PT_SYSTIME,
     .keywords = 0x82160000 | PT_MV_UNICODE, .global_object_id = 0x82170000 | PT_BINARY,
     .clean_global_object_id = 0x82180000 | PT_BINARY, .sequence = 0x82190000 | PT_LONG,
+    .exception_replace_time = 0x821A0000 | PT_SYSTIME,
 };
 
 static const char *const me[] = { "renan@example.test", "renan.alias@example.test", NULL };
@@ -3987,6 +3988,132 @@ static int test_cal_attendees_recipients(void)
     return 0;
 }
 
+/* Opens the series of cal/exceptions.ics (one moved occurrence, one retitled, one stale override). */
+static int open_exceptions_series(struct dav_folder **fp, uint64_t *mid, void **msg)
+{
+    size_t len;
+    char *ics = slurp("cal/exceptions.ics", &len);
+    uint64_t cn;
+
+    CHECK(!cal_up() && ics);
+    if (cal_put(CALS "personal/exc.ics", ics) || cal_put(CALS "personal/exc-single.ics", CE("exc-single"))) return 1;
+    CHECK((*fp = calendar("personal")) != NULL);
+    if (row_of(*fp, "Serie excecoes", mid, &cn, NULL)) return 1;
+    CHECK(*mid && B.folder.open_message(*fp, root, *mid, false, msg) == MAPISTORE_SUCCESS);
+    return 0;
+}
+
+/* Each exception is a hidden attachment, in the order of the pattern's ExceptionInfo (Outlook pairs them);
+   the stale override is in neither. Columns: what emsmdb asks of an attachment row in a FastTransfer export. */
+static int test_cal_exception_attachments(void)
+{
+    enum MAPITAGS cols[] = { PidTagAttachMethod, PidTagAttachTag, PidTagAttachSize, PidTagAttachEncoding, PidTagAttachFlags,
+                             PidTagAttachmentFlags, PidTagAttachmentHidden, PidTagAttachmentLinkId, PidTagAttachExtension,
+                             PidTagAttachFilename, PidTagAttachLongFilename, PidTagAttachContentId, PidTagAttachMimeTag,
+                             PidTagDisplayName, PidTagCreationTime, PidTagLastModificationTime, PidTagAttachDataBinary,
+                             PidTagAttachmentContactPhoto, PidTagRenderingPosition, PidTagRecordKey, PidTagExceptionStartTime,
+                             PidTagExceptionEndTime, PidTagExceptionReplaceTime, PidTagAttachNumber };
+    const size_t ncols = sizeof cols / sizeof cols[0];
+    struct { int64_t start, end, replace; const char *name; } want[2] = {
+        /* moved: 09:00 -> 14:00 local (São Paulo, -03) */
+        { ft_utc(2026, 12, 3, 14, 0), ft_utc(2026, 12, 3, 15, 0), ft_utc(2026, 12, 3, 12, 0), "Serie excecoes" },
+        /* retitled */
+        { ft_utc(2026, 12, 10, 9, 0), ft_utc(2026, 12, 10, 10, 0), ft_utc(2026, 12, 10, 12, 0), "Titulo novo" },
+    };
+    struct mapistore_property_data *d, od[sizeof cols / sizeof cols[0]];
+    struct AppointmentRecurrencePattern *arp;
+    struct SPropTagArray *avail;
+    struct dav_folder *f;
+    uint64_t mid, cn;
+    uint32_t n, i, k;
+    void *msg, *t, *att;
+    bool start = false;
+
+    if (open_exceptions_series(&f, &mid, &msg)) return 1;
+    CHECK(B.message.get_attachment_table(msg, root, &t, &n) == MAPISTORE_SUCCESS && n == 2);
+    CHECK(B.table.set_columns(t, ncols, cols) == MAPISTORE_SUCCESS);
+    CHECK(dav_recur_to_mapi(root, ((struct dav_message *)msg)->ical, &arp) == MAPISTORE_SUCCESS && arp->ExceptionCount == 2);
+    for (i = 0; i < 2; i++) {
+        CHECK(B.table.get_row(t, root, MAPISTORE_PREFILTERED_QUERY, i, &d) == MAPISTORE_SUCCESS);
+        CHECK(B.message.open_attachment(msg, root, i, &att) == MAPISTORE_SUCCESS);
+        CHECK(B.properties.get_properties(att, root, ncols, cols, od) == MAPISTORE_SUCCESS);
+        for (k = 0; k < 2; k++, d = od) {
+            CHECK(!d[0].error && lv(d[0].data) == 5);                       /* afEmbeddedMessage */
+            CHECK(!d[5].error && lv(d[5].data) == 2);                       /* afException */
+            CHECK(!d[6].error && bv(d[6].data) == 1);                       /* hidden */
+            CHECK(!d[13].error && !strcmp(d[13].data, want[i].name));
+            CHECK(!d[18].error && lv(d[18].data) == (long)0xFFFFFFFF);
+            CHECK(ftv(d[20].data) == want[i].start && ftv(d[21].data) == want[i].end);   /* local */
+            CHECK(ftv(d[22].data) == want[i].replace);                                   /* UTC */
+            CHECK(!d[23].error && lv(d[23].data) == (long)i);
+            CHECK(d[16].error == MAPISTORE_ERR_NOT_FOUND && d[17].error == MAPISTORE_ERR_NOT_FOUND && d[10].error == MAPISTORE_ERR_NOT_FOUND);
+        }
+        /* the pattern's ExceptionInfo at the same index is this occurrence */
+        CHECK((int64_t)arp->ExceptionInfo[i].StartDateTime * 600000000LL == want[i].start);
+    }
+    CHECK(B.message.open_attachment(msg, root, 2, &att) == MAPISTORE_ERR_NOT_FOUND);
+    CHECK(B.message.open_attachment(msg, root, 0, &att) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.get_available_properties(att, root, &avail) == MAPISTORE_SUCCESS);
+    for (i = 0; i < avail->cValues; i++) start |= avail->aulPropTag[i] == PidTagExceptionStartTime;
+    CHECK(start);
+    /* a single event has none */
+    if (row_of(f, "exc-single", &mid, &cn, NULL)) return 1;
+    CHECK(mid && B.folder.open_message(f, root, mid, false, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.message.get_attachment_table(msg, root, &t, &n) == MAPISTORE_SUCCESS && n == 0);
+    CHECK(B.message.open_attachment(msg, root, 0, &att) == MAPISTORE_ERR_NOT_FOUND);
+    backend_down();
+    return 0;
+}
+
+/* An exception's embedded message: the override's properties, of the exception class; no series, no attachments. */
+static int test_cal_embedded_message_props(void)
+{
+    struct dav_folder *f;
+    struct mapistore_message *mm;
+    struct mapistore_property_data d[10];
+    struct SPropTagArray *avail;
+    enum MAPITAGS cols[10];
+    uint64_t mid, emid;
+    uint32_t n, i;
+    void *msg, *att, *emb, *t;
+    bool start = false, recur = false;
+
+    if (open_exceptions_series(&f, &mid, &msg)) return 1;
+    cols[0] = PidTagMessageClass; cols[1] = PidTagSubject; cols[2] = f->ctx->cal_tags.start_whole;
+    cols[3] = f->ctx->cal_tags.end_whole; cols[4] = f->ctx->cal_tags.recurring; cols[5] = f->ctx->cal_tags.recur;
+    cols[6] = f->ctx->cal_tags.exception_replace_time; cols[7] = f->ctx->cal_tags.location; cols[8] = PidTagMid;
+    cols[9] = PidTagChangeKey;
+    /* the moved one */
+    CHECK(B.message.open_attachment(msg, root, 0, &att) == MAPISTORE_SUCCESS);
+    CHECK(B.message.open_embedded_message(att, root, &emb, &emid, &mm) == MAPISTORE_SUCCESS);
+    CHECK(emid == mid && mm && !strcmp(mm->normalized_subject, "Serie excecoes") && mm->recipients_count == 0);
+    CHECK(B.properties.get_properties(emb, root, 10, cols, d) == MAPISTORE_SUCCESS);
+    CHECK(!d[0].error && !strcmp(d[0].data, "IPM.OLE.CLASS.{00061055-0000-0000-C000-000000000046}"));
+    CHECK(!d[1].error && !strcmp(d[1].data, "Serie excecoes"));
+    CHECK(ftv(d[2].data) == ft_utc(2026, 12, 3, 17, 0) && ftv(d[3].data) == ft_utc(2026, 12, 3, 18, 0));
+    CHECK(!d[4].error && bv(d[4].data) == 0 && d[5].error == MAPISTORE_ERR_NOT_FOUND);
+    CHECK(ftv(d[6].data) == ft_utc(2026, 12, 3, 12, 0) && !d[7].error && !strcmp(d[7].data, "Sala 1"));
+    CHECK(d[8].error == MAPISTORE_ERR_NOT_FOUND && d[9].error == MAPISTORE_ERR_NOT_FOUND);
+    /* what an ICS export asks of it */
+    CHECK(B.properties.get_available_properties(emb, root, &avail) == MAPISTORE_SUCCESS);
+    for (i = 0; i < avail->cValues; i++) {
+        start |= avail->aulPropTag[i] == f->ctx->cal_tags.start_whole;
+        recur |= avail->aulPropTag[i] == f->ctx->cal_tags.recur;
+    }
+    CHECK(start && !recur);
+    CHECK(B.message.get_attachment_table(emb, root, &t, &n) == MAPISTORE_SUCCESS && n == 0);
+    /* the retitled one */
+    CHECK(B.message.open_attachment(msg, root, 1, &att) == MAPISTORE_SUCCESS);
+    CHECK(B.message.open_embedded_message(att, root, &emb, &emid, &mm) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.get_properties(emb, root, 10, cols, d) == MAPISTORE_SUCCESS);
+    CHECK(!strcmp(d[1].data, "Titulo novo") && ftv(d[2].data) == ft_utc(2026, 12, 10, 12, 0));
+    /* the series itself replaces nothing */
+    CHECK(B.properties.get_properties(msg, root, 10, cols, d) == MAPISTORE_SUCCESS);
+    CHECK(!strcmp(d[0].data, "IPM.Appointment") && d[6].error == MAPISTORE_ERR_NOT_FOUND && !d[5].error);
+    backend_down();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -4035,7 +4162,10 @@ int main(int argc, char **argv)
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()
         || test_cal_list_contexts() || test_cal_contents_rows() || test_cal_ics_incremental() || test_cal_poll_reports()
         || test_cal_fp_rows_written() || test_cal_sogo_down_keeps() || test_cal_bad_url_keeps_contacts()
-        || test_cal_attendees_recipients()) { fake_stop(); return 1; }
+        || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_cal_embedded_message_props()) {
+        fake_stop();
+        return 1;
+    }
     printf("dav backend smoke: ok\n");
     talloc_free(root);
     return 0;

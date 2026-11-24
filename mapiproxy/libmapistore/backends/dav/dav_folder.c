@@ -1429,7 +1429,8 @@ static enum mapistore_error get_properties(void *object, TALLOC_CTX *mem_ctx, ui
 	case DAV_OBJ_MESSAGE:
 		return dav_message_properties(object, mem_ctx, count, tags, data);
 	case DAV_OBJ_ATTACHMENT:
-		return dav_attachment_properties(((struct dav_attachment *) object)->message, mem_ctx, count, tags, data);
+		return dav_attachment_properties(((struct dav_attachment *) object)->message, ((struct dav_attachment *) object)->number,
+						 mem_ctx, count, tags, data);
 	default:
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
@@ -1462,7 +1463,8 @@ static const enum MAPITAGS appointment_candidates[] = {
 static const enum MAPITAGS attachment_candidates[] = {
 	PidTagAttachNumber, PidTagAttachMethod, PidTagAttachSize, PidTagRenderingPosition, PidTagAttachFlags,
 	PidTagAttachmentHidden, PidTagAttachLongFilename, PidTagAttachFilename, PidTagDisplayName, PidTagAttachExtension,
-	PidTagAttachDataBinary, PidTagAttachmentContactPhoto,
+	PidTagAttachDataBinary, PidTagAttachmentContactPhoto, PidTagAttachmentFlags, PidTagExceptionStartTime,
+	PidTagExceptionEndTime, PidTagExceptionReplaceTime,
 };
 
 /* Candidates for an object type; messages add the contact's (appointment's) named properties of this store. */
@@ -1591,7 +1593,7 @@ static enum mapistore_error table_get_row(void *object, TALLOC_CTX *mem_ctx, enu
 		return MAPISTORE_ERR_NO_MEMORY;
 	}
 	if (t->table_type == MAPISTORE_ATTACHMENT_TABLE) {
-		return dav_attachment_properties(t->message, mem_ctx, t->column_count, t->columns, *data);
+		return dav_attachment_properties(t->message, row, mem_ctx, t->column_count, t->columns, *data);
 	}
 	if (t->table_type == MAPISTORE_FOLDER_TABLE) {
 		return folder_properties(t->folders[row], mem_ctx, t->column_count, t->columns, *data);

@@ -124,12 +124,19 @@ struct dav_message {
 	uint64_t		held_cn;	/* after a merged save without keys: the change Outlook holds */
 	bool			full;		/* purged: the upload carries the whole message, absent = removed */
 	struct dav_attachment	*photo;		/* the contact picture Outlook attached */
+	/* a series: its exceptions, read once */
+	struct AppointmentRecurrencePattern *arp;
+	struct dav_icomp	**exc;		/* the override VEVENT of each ExceptionInfo, in its order */
+	bool			exc_read;
+	struct dav_icomp	*ovr;		/* an exception's embedded message: its override VEVENT (in ical) */
 };
 
 struct dav_attachment {
-	uint32_t		type;		/* DAV_OBJ_ATTACHMENT: the contact picture */
+	uint32_t		type;		/* DAV_OBJ_ATTACHMENT: the contact picture or an exception */
 	struct dav_message	*message;
 	struct Binary_r		*data;		/* written by Outlook */
+	uint32_t		number;		/* its row in the attachment table */
+	int64_t			exception_start; /* an exception's: UTC original start (its RECURRENCE-ID); 0: the picture */
 };
 
 struct dav_table {
@@ -185,7 +192,8 @@ void *dav_item_value(TALLOC_CTX *, struct dav_folder *, uint64_t mid, const char
 		     const struct dav_card *, const struct dav_ical *, enum MAPITAGS);
 enum mapistore_error dav_message_properties(struct dav_message *, TALLOC_CTX *, uint16_t, enum MAPITAGS *,
 					    struct mapistore_property_data *);
-enum mapistore_error dav_attachment_properties(struct dav_message *, TALLOC_CTX *, uint16_t, enum MAPITAGS *,
+/* number: the attachment's row */
+enum mapistore_error dav_attachment_properties(struct dav_message *, uint32_t number, TALLOC_CTX *, uint16_t, enum MAPITAGS *,
 					       struct mapistore_property_data *);
 
 /* dav_merge.c */

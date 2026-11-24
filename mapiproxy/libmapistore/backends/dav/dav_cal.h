@@ -34,6 +34,7 @@ struct dav_cal_tags {
 	uint32_t	tz_struct, tz_description, tz_start_display, tz_end_display, tz_recur;
 	uint32_t	busy_status, location, reminder_set, reminder_delta, reminder_time, reminder_signal_time;
 	uint32_t	keywords, global_object_id, clean_global_object_id, sequence;
+	uint32_t	exception_replace_time;
 };
 
 enum mapistore_error dav_cal_tags_resolve(struct namedprops_context *, struct dav_cal_tags *);
@@ -48,6 +49,10 @@ void dav_cfield_set(struct dav_ical *, struct dav_icomp *vevent, enum dav_cfield
    An unsupported series shows as a plain appointment at its first occurrence. */
 enum mapistore_error dav_cal_get_prop(TALLOC_CTX *, const struct dav_ical *, const struct dav_cal_tags *,
 				      const char *const *user_addrs, enum MAPITAGS, void **value);
+/* The same for the embedded message of an exception ([MS-OXOCAL] 2.2.10.1): its override VEVENT's properties. */
+enum mapistore_error dav_cal_get_exception_prop(TALLOC_CTX *, const struct dav_ical *, const struct dav_icomp *ovr,
+						const struct dav_cal_tags *, const char *const *user_addrs, enum MAPITAGS,
+						void **value);
 
 /* Outlook's properties as field values. base (may be NULL): the stored object, for what Outlook did not send. */
 void dav_cal_props_to_fields(TALLOC_CTX *, struct SRow *, const struct dav_cal_tags *, const struct dav_ical *base,

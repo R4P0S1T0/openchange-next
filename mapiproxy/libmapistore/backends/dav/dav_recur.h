@@ -27,6 +27,10 @@ bool dav_recur_supported(const struct dav_icomp *master);
 /* MAPISTORE_ERR_NOT_FOUND: no master or no RRULE; MAPISTORE_ERR_INVALID_DATA: unsupported rule.
    Overrides whose RECURRENCE-ID is not an occurrence are left out (logged). */
 enum mapistore_error dav_recur_to_mapi(TALLOC_CTX *, const struct dav_ical *, struct AppointmentRecurrencePattern **);
+/* The same, and *ovr (allocated on the pattern; NULL: not wanted): the override VEVENT of each ExceptionInfo, in its
+   order. Outlook pairs each ExceptionInfo with an exception attachment in this order. */
+enum mapistore_error dav_recur_exceptions(TALLOC_CTX *, const struct dav_ical *, struct AppointmentRecurrencePattern **,
+					  struct dav_icomp ***ovr);
 
 /* Patches the master's RRULE and EXDATE lines (left byte-for-byte alone when the
    blob says what they already say). tzid: the series' zone (NULL: UTC, or
