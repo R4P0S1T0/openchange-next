@@ -2889,6 +2889,16 @@ static int test_recur_lisbon_dst_series(void)
                             tm.tm_mday, tm.tm_hour, tm.tm_min);
         CHECK(tm.tm_hour == 9 && utc_of(ical_file("cal/tz_lisbon.ics"), v) == ft_utc(2026, 3, 23 + 7 * k, k ? 8 : 9, 0));
     }
+    /* all day from the day Lisbon loses an hour: still a whole day each time */
+    {
+        const char *timed = "DTSTART;TZID=Europe/Lisbon:20260323T090000\r\nDTEND;TZID=Europe/Lisbon:20260323T100000\r\n";
+        char *at = strstr(text, timed), *allday;
+        CHECK(at);
+        allday = talloc_asprintf(root, "%.*sDTSTART;VALUE=DATE:20260329\r\nDTEND;VALUE=DATE:20260330\r\n%s",
+                                 (int)(at - text), text, at + strlen(timed));
+        CHECK((a = recur_roundtrip(allday, "Europe/Lisbon")));
+        CHECK(a->StartTimeOffset == 0 && a->EndTimeOffset - a->StartTimeOffset == 1440);
+    }
     /* an override after the change, its RECURRENCE-ID written in UTC by another client */
     ovr = talloc_asprintf(root, "%.*sBEGIN:VEVENT\r\nUID:x\r\nRECURRENCE-ID:20260406T080000Z\r\nSUMMARY:Weekly Lisboa\r\n"
                           "DTSTART;TZID=Europe/Lisbon:20260406T100000\r\nDTEND;TZID=Europe/Lisbon:20260406T110000\r\n"
@@ -2909,16 +2919,30 @@ static int test_recur_unsupported(void)
         "RRULE:FREQ=MONTHLY;BYDAY=TU;BYSETPOS=5\r\n", "RRULE:FREQ=MONTHLY;BYDAY=TU;BYSETPOS=1,3\r\n",
         "RRULE:FREQ=MONTHLY;BYDAY=TU;BYSETPOS=-2\r\n", "RRULE:FREQ=MONTHLY;BYMONTHDAY=1;BYSETPOS=1\r\n",
         "RRULE:FREQ=MONTHLY;BYMONTHDAY=1,15\r\n", "RRULE:FREQ=MONTHLY;BYDAY=1MO,3MO\r\n", "RRULE:FREQ=YEARLY;BYWEEKNO=20\r\n",
-        "RRULE:FREQ=YEARLY;BYMONTH=1,7\r\n", "RRULE:FREQ=MONTHLY;BYDAY=5FR\r\n", "RRULE:garbage\r\n", "",
+        "RRULE:FREQ=YEARLY;BYMONTH=1,7\r\n", "RRULE:FREQ=MONTHLY;BYDAY=5FR\r\n", "RRULE:garbage\r\n",
+        /* BY-parts Outlook's daily/weekly patterns cannot hold */
+        "RRULE:FREQ=DAILY;BYMONTHDAY=15\r\n", "RRULE:FREQ=WEEKLY;BYDAY=MO,TU;BYSETPOS=1\r\n",
+        /* Outlook's yearly month is DTSTART's (November here) */
+        "RRULE:FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=5\r\n", "",
     };
+    struct AppointmentRecurrencePattern *good = recur_of("DTSTART" SPT "20261102T090000\r\nDTEND" SPT "20261102T100000\r\n"
+                                                         "RRULE:FREQ=DAILY;COUNT=5\r\nEXDATE" SPT "20261103T090000\r\n", NULL);
     struct dav_ical *ic;
-    size_t i;
+    size_t i, n;
+    CHECK(good);
     for (i = 0; i < sizeof bad / sizeof *bad; i++) {
         char *t = series_text(talloc_asprintf(root, "DTSTART" SPT "20261102T090000\r\n%s", bad[i]), NULL);
         struct AppointmentRecurrencePattern *a;
+        int64_t *starts;
         CHECK((ic = dav_ical_parse(root, t, strlen(t))));
         if (dav_recur_supported(dav_ical_master(ic)) || dav_recur_to_mapi(root, ic, &a) == MAPISTORE_SUCCESS) {
             fprintf(stderr, "recur: accepted %s", bad[i]);
+            return 1;
+        }
+        /* an Outlook blob never overwrites a rule Outlook could not read */
+        if (*bad[i] && (dav_recur_from_mapi(root, ic, good, SP, &starts, &n) == MAPISTORE_SUCCESS
+                        || strcmp(dav_ical_render(root, ic), t) != 0)) {
+            fprintf(stderr, "recur: blob written over %s", bad[i]);
             return 1;
         }
     }

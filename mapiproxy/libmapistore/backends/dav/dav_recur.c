@@ -159,6 +159,15 @@ bool dav_recur_supported(const struct dav_icomp *m)
 	if (r.by_set_pos[0] != NONE && (nday == 0 || r.by_set_pos[0] < -1 || r.by_set_pos[0] == 0 || r.by_set_pos[0] > 4)) return false;
 	if (r.by_month_day[0] != NONE && (nday || r.by_month_day[0] == 0 || r.by_month_day[0] < -1)) return false;
 	if (r.by_month[0] != NONE && r.freq != ICAL_YEARLY_RECURRENCE) return false;
+	/* Outlook's daily and weekly patterns hold no day of month nor position */
+	if (r.freq <= ICAL_WEEKLY_RECURRENCE && (r.by_month_day[0] != NONE || r.by_set_pos[0] != NONE)) return false;
+	/* Outlook's yearly month is DTSTART's */
+	if (r.by_month[0] != NONE) {
+		struct dav_line *ds = dav_icomp_find(m, "DTSTART", 0);
+		struct icaltimetype st;
+		bool utc;
+		if (!ds || !parse_dt(ds->value, &st, &utc) || st.month != r.by_month[0]) return false;
+	}
 	for (i = 0; i < nday; i++) {
 		pos = icalrecurrencetype_day_position(r.by_day[i]);
 		/* weekly days carry no ordinal; monthly/yearly: one "n-th day" or plain days + BYSETPOS */
@@ -454,7 +463,7 @@ enum mapistore_error dav_recur_to_mapi(TALLOC_CTX *mem, const struct dav_ical *i
 	struct series s;
 	struct target *t;
 	struct exc *ex;
-	struct dav_line *ds, *de;
+	struct dav_line *de;
 	TALLOC_CTX *tmp;
 	uint32_t last = 0, count = 0, dur = 0;
 	size_t nt, i, nd = 0;
@@ -483,10 +492,10 @@ enum mapistore_error dav_recur_to_mapi(TALLOC_CTX *mem, const struct dav_ical *i
 	a->ReaderVersion2 = 0x3006;
 	a->WriterVersion2 = 0x3009;
 	a->StartTimeOffset = s.date ? 0 : s.start.hour * 60 + s.start.minute;
-	ds = dav_icomp_find(m, "DTSTART", 0);
+	/* wall-clock length, as Outlook's offsets: an all-day event is 1440 even on a DST day */
 	if ((de = dav_icomp_find(m, "DTEND", 0))) {
-		int64_t a_ft = dav_tz_utc(ic, ds), b_ft = dav_tz_utc(ic, de);
-		if (a_ft && b_ft > a_ft) dur = (b_ft - a_ft) / 600000000LL;
+		struct icaltimetype en;
+		if (local_of(tmp, &s, de, de->value, &en) && to_min(&en) > to_min(&s.start)) dur = to_min(&en) - to_min(&s.start);
 	} else if ((de = dav_icomp_find(m, "DURATION", 0)) && !icaldurationtype_is_bad_duration(icaldurationtype_from_string(de->value))) {
 		dur = icaldurationtype_as_int(icaldurationtype_from_string(de->value)) / 60;
 	} else if (s.date) {
@@ -703,6 +712,7 @@ enum mapistore_error dav_recur_from_mapi(TALLOC_CTX *mem, struct dav_ical *ic, c
 	size_t nwant, nhave = 0, i;
 	bool date, utc;
 	char *rule;
+	enum mapistore_error rc;
 
 	if (!ds || !a || !starts || !n || !parse_dt(ds->value, &st, &utc) || (a->ExceptionCount && !a->ExceptionInfo))
 		return MAPISTORE_ERR_INVALID_PARAMETER;
@@ -713,7 +723,13 @@ enum mapistore_error dav_recur_from_mapi(TALLOC_CTX *mem, struct dav_ical *ic, c
 	tmp = talloc_new(NULL);
 	if (!tmp) return MAPISTORE_ERR_NO_MEMORY;
 	want = exdates_of(tmp, a, &nwant);
-	if (dav_recur_to_mapi(tmp, ic, &cur) == MAPISTORE_SUCCESS) have = exdates_of(tmp, cur, &nhave);
+	rc = dav_recur_to_mapi(tmp, ic, &cur);
+	if (rc == MAPISTORE_SUCCESS) have = exdates_of(tmp, cur, &nhave);
+	else if (rc != MAPISTORE_ERR_NOT_FOUND || dav_icomp_find(m, "RDATE", 0)) {
+		/* a rule Outlook could not read is not Outlook's to rewrite */
+		talloc_free(tmp);
+		return rc == MAPISTORE_ERR_INVALID_DATA ? MAPISTORE_ERR_DENIED : rc;
+	}
 	if (!want) goto nomem;
 
 	/* what the object already says stays byte-for-byte */

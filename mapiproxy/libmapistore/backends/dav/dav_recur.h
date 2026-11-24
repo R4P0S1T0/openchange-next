@@ -31,7 +31,8 @@ enum mapistore_error dav_recur_to_mapi(TALLOC_CTX *, const struct dav_ical *, st
 /* Patches the master's RRULE and EXDATE lines (left byte-for-byte alone when the
    blob says what they already say). tzid: the series' zone (NULL: UTC, or
    floating/DATE as DTSTART is). *starts: UTC FILETIME of each exception's
-   original start (its RECURRENCE-ID), *n of them, allocated on mem. */
+   original start (its RECURRENCE-ID), *n of them, allocated on mem.
+   MAPISTORE_ERR_DENIED, object untouched: its current rule is one Outlook cannot show. */
 enum mapistore_error dav_recur_from_mapi(TALLOC_CTX *, struct dav_ical *, const struct AppointmentRecurrencePattern *,
 					 const char *tzid, int64_t **starts, size_t *n);
 
