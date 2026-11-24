@@ -3328,6 +3328,24 @@ static int test_cal_props_unsupported_series(void)
     return 0;
 }
 
+/* M1: a rule dav_recur_supported accepts but cannot expand (COUNT over the walk cap) is an unsupported series */
+static int test_cal_props_unexpandable_series(void)
+{
+    struct dav_ical *ic = cal_ical("BEGIN:VEVENT\r\nUID:u3\r\nSUMMARY:Enorme\r\nDTSTART;TZID=" SP ":20261123T090000\r\n"
+                                   "DTEND;TZID=" SP ":20261123T100000\r\nRRULE:FREQ=DAILY;COUNT=200000\r\nEND:VEVENT\r\n");
+    char *v[DAV_C_COUNT];
+    bool p[DAV_C_COUNT];
+    uint8_t no = 0;
+    CHECK(ic && dav_recur_supported(dav_ical_master(ic)));
+    CHECK(bv(cprop(ic, cal_tags.recurring)) == 0 && cprop(ic, cal_tags.recur) == NULL && cprop(ic, cal_tags.recurrence_type) == NULL);
+    CHECK(!strcmp(cprop(ic, PidTagBody), "[s\xc3\xa9rie n\xc3\xa3o suportada pelo Outlook: FREQ=DAILY;COUNT=200000]\r\n"));
+    CHECK(dav_cal_unsupported(ic));
+    /* Outlook sends it back as a plain appointment: the rule is not removed */
+    dav_cal_props_to_fields(root, props(1, cal_tags.recurring, &no), &cal_tags, ic, v, p);
+    CHECK(!p[DAV_C_RULE]);
+    return 0;
+}
+
 static int test_cal_props_invite(void)
 {
     struct dav_ical *ic = ical_file("cal/invite_12_attendees.ics");
@@ -5180,7 +5198,7 @@ int main(int argc, char **argv)
         || test_recur_lisbon_dst_series() || test_recur_unsupported() || test_recur_orphan_override()
         || test_recur_daily_since_2010_fast() || test_recur_far_orphan_override() || test_recur_stale_exdate_kept()
         || test_cal_props_single() || test_cal_props_all_day_three_days() || test_cal_props_series()
-        || test_cal_props_unsupported_series() || test_cal_props_invite() || test_cal_goid_roundtrip() || test_cal_is_user()
+        || test_cal_props_unsupported_series() || test_cal_props_unexpandable_series() || test_cal_props_invite() || test_cal_goid_roundtrip() || test_cal_is_user()
         || test_cal_busy_table() || test_cal_alarm_only_display_mapped() || test_cal_fields_roundtrip()
         || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule() || test_cal_fix_round1() || test_cal_fix_round2()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()

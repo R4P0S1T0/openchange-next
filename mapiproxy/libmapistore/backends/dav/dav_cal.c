@@ -327,6 +327,20 @@ static enum series series_of(const struct dav_icomp *m)
 	return dav_recur_supported(m) ? SER_OK : SER_UNSUPPORTED;
 }
 
+/* series_of, and a supported rule that cannot be expanded (too many or no occurrences) is unsupported too:
+   never Recurring without a pattern */
+static enum series series_shown(const struct dav_ical *ic, const struct dav_icomp *m)
+{
+	struct AppointmentRecurrencePattern *arp;
+	enum series s = series_of(m);
+	TALLOC_CTX *tmp;
+
+	if (s != SER_OK || !(tmp = talloc_new(NULL))) return s;
+	if (dav_recur_to_mapi(tmp, ic, &arp) == MAPISTORE_ERR_INVALID_DATA) s = SER_UNSUPPORTED;
+	talloc_free(tmp);
+	return s;
+}
+
 /* body without the first line when it is ours */
 static const char *strip_series_line(const char *body)
 {
@@ -762,6 +776,7 @@ static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *
 		v = ltext(mem, m, "LOCATION");
 	} else if (tag == PidTagBody) {
 		s = ltext(mem, m, "DESCRIPTION");
+		if (ser == SER_OK) ser = series_shown(ic, m);
 		if (ser == SER_UNSUPPORTED) {
 			l = dav_icomp_find(m, "RRULE", 0);
 			v = l ? talloc_asprintf(mem, UNSUP_PREFIX " %s]\r\n%s", l->value, s ? s : "")
@@ -817,11 +832,12 @@ static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *
 			else v = ft_new(mem, tg == t->reminder_time ? w.start : w.start - min * 60 * FT_SEC);
 		}
 	} else if (tg == t->recurring) {
-		v = bool_new(mem, ser == SER_OK);
+		v = bool_new(mem, ser == SER_OK && series_shown(ic, m) == SER_OK);
 	} else if (tg == t->recur || tg == t->recurrence_type || tg == t->recurrence_pattern || tg == t->clip_start || tg == t->clip_end) {
 		if (ser != SER_OK) goto done;
 		ret = dav_recur_to_mapi(tmp, ic, &arp);
-		if (ret != MAPISTORE_SUCCESS) goto done;
+		if (ret == MAPISTORE_ERR_INVALID_DATA) ret = MAPISTORE_SUCCESS;	/* shown as unsupported: no pattern */
+		if (ret != MAPISTORE_SUCCESS || !arp) goto done;
 		if (tg == t->recur) {
 			v = set_AppointmentRecurrencePattern(mem, arp);
 		} else if (tg == t->recurrence_type) {
@@ -979,7 +995,7 @@ _PUBLIC_ void dav_cal_props_to_fields(TALLOC_CTX *mem, struct SRow *props, const
 	/* rule: the blob onto a copy of the stored object; a series Outlook cannot show is never rewritten */
 	p = dav_prop_find(props, t->recur);
 	p2 = dav_prop_find(props, t->recurring);
-	if ((p || p2) && !(bm && series_of(bm) == SER_UNSUPPORTED)) {
+	if ((p || p2) && !(bm && series_shown(base, bm) == SER_UNSUPPORTED)) {
 		if (p && (!p2 || p2->value.b) && bm) {
 			struct AppointmentRecurrencePattern *arp = get_AppointmentRecurrencePattern(mem, (struct Binary_r *)&p->value.bin);
 			char *text = dav_ical_render(mem, base);
@@ -1007,7 +1023,9 @@ _PUBLIC_ char *dav_cal_vtimezone(TALLOC_CTX *mem, struct SRow *props, const stru
 	return def ? dav_tz_to_vtimezone(mem, def, tzid) : NULL;
 }
 
-_PUBLIC_ bool dav_cal_unsupported(const struct dav_icomp *m)
+_PUBLIC_ bool dav_cal_unsupported(const struct dav_ical *ic)
 {
-	return m && series_of(m) == SER_UNSUPPORTED;
+	const struct dav_icomp *m = ic ? dav_ical_master(ic) : NULL;
+
+	return m && series_shown(ic, m) == SER_UNSUPPORTED;
 }

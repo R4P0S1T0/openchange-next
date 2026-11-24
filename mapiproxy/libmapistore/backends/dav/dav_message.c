@@ -1228,7 +1228,7 @@ static unsigned locked_fields(struct dav_context *ctx, const struct dav_ical *ic
 	if (org && !dav_cal_is_user(org->value, ctx->username, dav_context_user_addrs(ctx))) {
 		locked |= 1u << DAV_C_SUMMARY | 1u << DAV_C_LOCATION | 1u << DAV_C_WHEN | 1u << DAV_C_RULE;
 	}
-	if (dav_cal_unsupported(m)) locked |= 1u << DAV_C_WHEN | 1u << DAV_C_RULE;
+	if (dav_cal_unsupported(ic)) locked |= 1u << DAV_C_WHEN | 1u << DAV_C_RULE;
 	return locked;
 }
 

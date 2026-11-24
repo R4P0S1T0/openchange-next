@@ -60,8 +60,8 @@ void dav_cal_props_to_fields(TALLOC_CTX *, struct SRow *, const struct dav_cal_t
 
 /* "BEGIN:VTIMEZONE..END:VTIMEZONE\r\n" of the zone Outlook sent (*tzid its TZID); NULL when it sent none. */
 char *dav_cal_vtimezone(TALLOC_CTX *, struct SRow *, const struct dav_cal_tags *, const char **tzid);
-/* A series Outlook cannot show (its times and rule are not Outlook's to change). */
-bool dav_cal_unsupported(const struct dav_icomp *master);
+/* A series Outlook cannot show, or cannot expand (its times and rule are not Outlook's to change). */
+bool dav_cal_unsupported(const struct dav_ical *);
 
 struct dav_cal_attendee {
 	char		*name, *email;
