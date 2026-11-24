@@ -33,7 +33,10 @@ enum mapistore_error dav_fp_get(struct dav_fpstore *, TALLOC_CTX *, const char *
 				uint64_t fp[DAV_F_COUNT], char **etag);
 enum mapistore_error dav_fp_put(struct dav_fpstore *, const char *user, const char *href,
 				const uint64_t fp[DAV_F_COUNT], const char *etag);
+/* Also removes the item's override rows ("<href>#YYYYMMDDTHHMMSSZ"). */
 enum mapistore_error dav_fp_delete(struct dav_fpstore *, const char *user, const char *href);
+/* Only the override rows of the event at href. */
+enum mapistore_error dav_fp_delete_overrides(struct dav_fpstore *, const char *user, const char *href);
 /* The item is gone: its row stays as a tombstone (see dav_fp_prune) so every client of the user learns it. */
 enum mapistore_error dav_fp_tombstone(struct dav_fpstore *, const char *user, const char *href);
 

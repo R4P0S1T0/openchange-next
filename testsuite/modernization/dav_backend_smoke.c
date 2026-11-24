@@ -4114,6 +4114,690 @@ static int test_cal_embedded_message_props(void)
     return 0;
 }
 
+/* ---- appointments: write ---- */
+
+#define WCAL CALS "personal/"
+
+static char *unfold(char *body)
+{
+    char *o, *i;
+    for (o = i = body; i && *i; ) {
+        if (!strncmp(i, "\r\n ", 3)) i += 3;
+        else *o++ = *i++;
+    }
+    if (o) *o = '\0';
+    return body;
+}
+
+/* The stored event, unfolded. */
+static char *cal_stored(const char *name)
+{
+    struct dav_http *h = client("p");
+    char *body = NULL, *etag;
+    if (dav_get(h, root, talloc_asprintf(root, WCAL "%s", name), &body, &etag) != MAPISTORE_SUCCESS) body = NULL;
+    talloc_free(h);
+    return unfold(body);
+}
+
+/* Name of the one event of the calendar whose body has needle (NULL if none); *n: the calendar's events. */
+static char *cal_stored_with(const char *needle, size_t *count)
+{
+    struct dav_http *h = client("p");
+    struct dav_change *ch;
+    char *tok, *body, *etag, *found = NULL;
+    size_t n, i;
+    bool full;
+    if (dav_sync(h, root, WCAL, NULL, &ch, &n, &tok, &full) != MAPISTORE_SUCCESS) n = 0;
+    if (count) *count = 0;
+    for (i = 0; i < n; i++) {
+        if (!ch[i].etag) continue;
+        if (count) (*count)++;
+        if (dav_get(h, root, ch[i].href, &body, &etag) == MAPISTORE_SUCCESS && strstr(body, needle)) {
+            found = talloc_strdup(root, strrchr(ch[i].href, '/') + 1);
+        }
+    }
+    talloc_free(h);
+    return found;
+}
+
+static char *cal_text(const char *vevents)
+{
+    return talloc_asprintf(root, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:" SP "\r\n"
+                           "BEGIN:STANDARD\r\nTZOFFSETFROM:-0300\r\nTZOFFSETTO:-0300\r\nDTSTART:19700101T000000\r\n"
+                           "END:STANDARD\r\nEND:VTIMEZONE\r\n%sEND:VCALENDAR\r\n", vevents);
+}
+
+static void row_put(struct SRow *row, uint32_t tag, const void *value)
+{
+    uint32_t i;
+    for (i = 0; i < row->cValues && row->lpProps[i].ulPropTag != tag; i++);
+    if (i == row->cValues) {
+        row->lpProps = talloc_realloc(row, row->lpProps, struct SPropValue, row->cValues + 1);
+        i = row->cValues++;
+    }
+    set_SPropValue_proptag(&row->lpProps[i], tag, value);
+}
+
+/* What Outlook holds of appointment mid (what it uploads back in cached mode). */
+static struct SRow *outlook_has(struct dav_folder *f, uint64_t mid)
+{
+    const struct dav_cal_tags *t = &f->ctx->cal_tags;
+    enum MAPITAGS tags[] = { PidTagMessageClass, PidTagSubject, PidTagBody, PidTagSensitivity, t->location, t->start_whole,
+                             t->end_whole, t->sub_type, t->recur, t->recurring, t->tz_start_display, t->tz_end_display,
+                             t->tz_recur, t->busy_status, t->reminder_set, t->reminder_delta, t->reminder_signal_time,
+                             t->keywords, t->global_object_id };
+    struct mapistore_property_data d[sizeof tags / sizeof tags[0]];
+    struct SRow *row = talloc_zero(root, struct SRow);
+    size_t i;
+    void *msg;
+    if (B.folder.open_message(f, root, mid, false, &msg) != MAPISTORE_SUCCESS ||
+        B.properties.get_properties(msg, root, sizeof tags / sizeof tags[0], tags, d) != MAPISTORE_SUCCESS) return NULL;
+    static uint8_t counter;
+    struct Binary_r *ck = talloc_zero(root, struct Binary_r), *pcl = pcl_of(msg), *both;
+    for (i = 0; i < sizeof tags / sizeof tags[0]; i++) if (!d[i].error) row_put(row, tags[i], d[i].data);
+    /* its upload names the version it was given (ICS: its change key and PCL) */
+    if (!ck || !pcl || !(ck->lpb = talloc_zero_array(ck, uint8_t, 22)) || !(both = talloc_zero(root, struct Binary_r)) ||
+        !(both->lpb = talloc_array(both, uint8_t, pcl->cb + 23))) return NULL;
+    ck->cb = 22;
+    memset(ck->lpb, 0xAB, 16);
+    ck->lpb[21] = ++counter;
+    memcpy(both->lpb, pcl->lpb, pcl->cb);
+    both->lpb[pcl->cb] = 22;
+    memcpy(both->lpb + pcl->cb + 1, ck->lpb, 22);
+    both->cb = pcl->cb + 23;
+    row_put(row, PidTagChangeKey, ck);
+    row_put(row, PidTagPredecessorChangeList, both);
+    return row;
+}
+
+static struct FILETIME *ft_at(int64_t v) { return ft_new_for_test(v); }
+
+static uint64_t cal_mid(struct dav_folder *f, const char *subject)
+{
+    uint64_t mid, cn;
+    return row_of(f, subject, &mid, &cn, NULL) ? 0 : mid;
+}
+
+static int test_cal_save_new_put(void)
+{
+    struct dav_folder *f;
+    struct dav_ical *zic = cal_ical(single_event);
+    const struct dav_cal_tags *t;
+    struct Binary_r *def = cprop(zic, cal_tags.tz_start_display), *goid = dav_cal_goid(root, "uid-do-outlook-1"), *blob;
+    struct AppointmentRecurrencePattern *arp;
+    uint32_t ten = 10, busy = 2, n;
+    uint8_t yes = 1, no = 0;
+    uint64_t mid, cn, fp[DAV_F_COUNT];
+    char *name, *body, *etag;
+    void *msg;
+
+    CHECK(!cal_up() && def && goid);
+    CHECK((f = calendar("personal")) != NULL);
+    t = &f->ctx->cal_tags;
+    CHECK(B.folder.create_message(f, root, 0x99990001, 1, &msg) == MAPISTORE_ERR_DENIED);	/* FAI */
+    CHECK(B.folder.create_message(f, root, 0x99990001, 0, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, props(10, PidTagMessageClass, "IPM.Appointment", PidTagSubject, "Nova reuniao",
+                                                 t->start_whole, ft_at(ft_utc(2026, 11, 25, 12, 0)), t->end_whole, ft_at(ft_utc(2026, 11, 25, 13, 0)),
+                                                 t->tz_start_display, def, t->sub_type, &no, t->reminder_set, &yes,
+                                                 t->reminder_delta, &ten, t->busy_status, &busy, t->global_object_id, goid)) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    CHECK((name = cal_stored_with("UID:uid-do-outlook-1\r\n", NULL)) != NULL);
+    CHECK(strcmp(name, "uid-do-outlook-1.ics") != 0 && strlen(name) == 36 + 4 && !strcmp(name + 36, ".ics"));	/* <uuid>.ics */
+    body = cal_stored(name);
+    CHECK(!strncmp(body, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//openchange-next//dav//EN\r\nBEGIN:VTIMEZONE\r\nTZID:" SP "\r\n",
+                   strlen("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//openchange-next//dav//EN\r\nBEGIN:VTIMEZONE\r\nTZID:" SP "\r\n")));
+    CHECK(strstr(body, "DTSTART;TZID=" SP ":20261125T090000\r\n") && strstr(body, "DTEND;TZID=" SP ":20261125T100000\r\n"));
+    CHECK(strstr(body, "SUMMARY:Nova reuniao\r\n") && strstr(body, "TRIGGER:-PT10M\r\n") && strstr(body, "DTSTAMP:") && !strstr(body, "RRULE"));
+    /* the row keeps Outlook's MID; fingerprints of the stored version */
+    if (row_of(f, "Nova reuniao", &mid, &cn, &n)) return 1;
+    CHECK(mid == 0x99990001 && n == 1);
+    CHECK(dav_fp_get(f->ctx->fp, root, "u", talloc_asprintf(root, WCAL "%s", name), fp, &etag) == MAPISTORE_SUCCESS);
+    CHECK(fp[DAV_C_SUMMARY] == dav_fp(test_key, sizeof test_key, DAV_C_FP_ID(DAV_C_SUMMARY), "Nova reuniao"));
+    /* no GlobalObjectId: a new UID, the href's; a series: its rule from the pattern */
+    CHECK(dav_recur_to_mapi(root, cal_ical("BEGIN:VEVENT\r\nUID:p\r\nDTSTART;TZID=" SP ":20261126T090000\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\n"
+                                           "END:VEVENT\r\n"), &arp) == MAPISTORE_SUCCESS && (blob = set_AppointmentRecurrencePattern(root, arp)));
+    CHECK(B.folder.create_message(f, root, 0x99990002, 0, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, props(7, PidTagMessageClass, "IPM.Appointment", PidTagSubject, "Nova serie",
+                                                 t->start_whole, ft_at(ft_utc(2026, 11, 26, 12, 0)), t->end_whole, ft_at(ft_utc(2026, 11, 26, 13, 0)),
+                                                 t->tz_start_display, def, t->recurring, &yes, t->recur, blob)) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    CHECK((name = cal_stored_with("SUMMARY:Nova serie\r\n", NULL)) && (body = cal_stored(name)));
+    CHECK(strstr(body, talloc_asprintf(root, "UID:%.36s\r\n", name)) && strstr(body, "RRULE:FREQ=WEEKLY;COUNT=4"));
+    CHECK(strstr(body, "DTSTART;TZID=" SP ":20261126T090000\r\n"));
+    backend_down();
+    return 0;
+}
+
+/* body without the lines that begin with any of prefixes, and without VALARM blocks */
+static char *without(const char *body, const char *const *prefixes, bool alarms)
+{
+    char *out = talloc_strdup(root, ""), *copy = talloc_strdup(root, body), *line, *save = NULL;
+    bool in_alarm = false;
+    size_t k;
+    for (line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        bool skip = false;
+        if (alarms && !strncmp(line, "BEGIN:VALARM", 12)) in_alarm = true;
+        for (k = 0; prefixes[k]; k++) skip |= !strncmp(line, prefixes[k], strlen(prefixes[k]));
+        if (!skip && !in_alarm) out = talloc_asprintf_append(out, "%s\n", line);
+        if (alarms && !strncmp(line, "END:VALARM", 10)) in_alarm = false;
+    }
+    return out;
+}
+
+/* Review Focus 2: an invite from someone else, Outlook changes the reminder: only the VALARM and the stamps differ. */
+static int test_cal_save_patch_only_touched(void)
+{
+    static const char *const stamps[] = { "DTSTAMP:", "LAST-MODIFIED:", NULL }, *const none[] = { NULL };
+    struct dav_folder *f;
+    struct SRow *row;
+    uint32_t ten = 10;
+    uint8_t yes = 1;
+    uint64_t mid;
+    size_t len;
+    char *inv = slurp("cal/invite_12_attendees.ics", &len), *body;
+
+    CHECK(!cal_up() && inv);
+    if (cal_put(WCAL "inv.ics", inv)) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Revisao trimestral")));
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, f->ctx->cal_tags.reminder_set, &yes);
+    row_put(row, f->ctx->cal_tags.reminder_delta, &ten);
+    if (upload(f, mid, row, MAPISTORE_SUCCESS)) return 1;
+    body = cal_stored("inv.ics");
+    CHECK(strstr(body, "BEGIN:VALARM\r\nTRIGGER:-PT10M\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nEND:VALARM\r\n"));
+    CHECK(strstr(body, "LAST-MODIFIED:") && !strstr(body, "DTSTAMP:20261120T140000Z") && !strstr(body, "SEQUENCE"));
+    CHECK(!strcmp(without(body, stamps, true), without(unfold(talloc_strdup(root, inv)), stamps, false)));
+    CHECK(strcmp(without(body, none, true), without(unfold(talloc_strdup(root, inv)), none, false)) != 0);
+    backend_down();
+    return 0;
+}
+
+/* Someone else's meeting: its time, subject and place are the organizer's. */
+static int test_cal_invite_time_change_denied(void)
+{
+    struct dav_folder *f;
+    struct SRow *row;
+    uint64_t mid;
+    size_t len;
+    char *inv = slurp("cal/invite_12_attendees.ics", &len);
+
+    CHECK(!cal_up() && inv);
+    if (cal_put(WCAL "inv.ics", inv)) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Revisao trimestral")));
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, f->ctx->cal_tags.start_whole, ft_at(ft_utc(2026, 12, 1, 14, 0)));
+    row_put(row, f->ctx->cal_tags.end_whole, ft_at(ft_utc(2026, 12, 1, 15, 0)));
+    if (upload(f, mid, row, MAPISTORE_ERR_DENIED)) return 1;
+    CHECK(!strcmp(cal_stored("inv.ics"), unfold(talloc_strdup(root, inv))));
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, PidTagSubject, "Outro titulo");
+    if (upload(f, mid, row, MAPISTORE_ERR_DENIED)) return 1;
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, f->ctx->cal_tags.location, "Outra sala");
+    if (upload(f, mid, row, MAPISTORE_ERR_DENIED)) return 1;
+    CHECK(!strcmp(cal_stored("inv.ics"), unfold(talloc_strdup(root, inv))));
+    backend_down();
+    return 0;
+}
+
+/* ... while the user's own fields are written, attendees and organizer kept. */
+static int test_cal_invite_reminder_allowed(void)
+{
+    struct dav_folder *f;
+    struct SRow *row;
+    struct StringArrayW_r kw = { .cValues = 1, .lppszW = (const char *[]){ "Azul" } };
+    uint32_t tentative = 1, priv = 2, n = 0;
+    uint64_t mid;
+    size_t len;
+    char *inv = slurp("cal/invite_12_attendees.ics", &len), *body, *p;
+
+    CHECK(!cal_up() && inv);
+    if (cal_put(WCAL "inv.ics", inv)) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Revisao trimestral")));
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, f->ctx->cal_tags.keywords, &kw);
+    row_put(row, f->ctx->cal_tags.busy_status, &tentative);
+    row_put(row, PidTagSensitivity, &priv);
+    row_put(row, PidTagBody, "minhas notas");
+    if (upload(f, mid, row, MAPISTORE_SUCCESS)) return 1;
+    body = cal_stored("inv.ics");
+    CHECK(strstr(body, "CATEGORIES:Azul\r\n") && strstr(body, "X-MICROSOFT-CDO-BUSYSTATUS:TENTATIVE\r\n") && strstr(body, "CLASS:PRIVATE\r\n"));
+    CHECK(strstr(body, "DESCRIPTION:minhas notas\r\n") && strstr(body, "ORGANIZER;CN=Ana Exemplo:mailto:ana@example.invalid\r\n"));
+    for (p = body; (p = strstr(p, "\r\nATTENDEE;")); p++) n++;
+    CHECK(n == 12 && !strstr(body, "SEQUENCE"));
+    backend_down();
+    return 0;
+}
+
+#define MEV(summary, start, end) "BEGIN:VEVENT\r\nUID:mv\r\nSUMMARY:" summary "\r\nDTSTART;TZID=" SP ":" start "\r\n" \
+    "DTEND;TZID=" SP ":" end "\r\nSEQUENCE:2\r\nEND:VEVENT\r\n"
+
+static void cal_fps(struct dav_ical *ic, uint64_t fp[DAV_F_COUNT])
+{
+    int f;
+    memset(fp, 0, DAV_F_COUNT * sizeof *fp);
+    for (f = 0; f < DAV_C_COUNT; f++) fp[f] = dav_fp(test_key, sizeof test_key, DAV_C_FP_ID(f), dav_cfield_get(root, ic, dav_ical_master(ic), f));
+}
+
+static void no_cal(char *v[DAV_C_COUNT], bool p[DAV_C_COUNT])
+{
+    int f;
+    for (f = 0; f < DAV_C_COUNT; f++) { v[f] = NULL; p[f] = false; }
+}
+
+static char *desc_of(struct dav_ical *ic)
+{
+    char *d = dav_cfield_get(root, ic, dav_ical_master(ic), DAV_C_DESCRIPTION);
+    return d ? d : "";
+}
+
+static int cal_merge(struct dav_ical *server, char *v[DAV_C_COUNT], bool p[DAV_C_COUNT], const uint64_t *base,
+                     struct dav_cal_override *o, size_t n, const uint64_t *bo, time_t ot, time_t st)
+{
+    return dav_cal_merge(root, server, (const char **)v, p, base, o, n, bo, ot, st, test_key, sizeof test_key, TODAY, 0);
+}
+
+/* Outlook moves it, webmail renames it: both kept, no conflict line; the move is a new SEQUENCE. */
+static int test_cal_merge_move_vs_rename(void)
+{
+    struct dav_ical *server = cal_ical(MEV("Renomeado", "20261125T090000", "20261125T100000"));
+    uint64_t base[DAV_F_COUNT];
+    char *v[DAV_C_COUNT], *out;
+    bool p[DAV_C_COUNT];
+
+    cal_fps(cal_ical(MEV("Original", "20261125T090000", "20261125T100000")), base);
+    no_cal(v, p);
+    p[DAV_C_WHEN] = p[DAV_C_SUMMARY] = true;
+    v[DAV_C_WHEN] = "20261125T130000Z/20261125T140000Z/" SP "/time";
+    v[DAV_C_SUMMARY] = "Original";
+    CHECK(cal_merge(server, v, p, base, NULL, 0, NULL, 200, 100) == MAPISTORE_SUCCESS);
+    out = dav_ical_render(root, server);
+    CHECK(strstr(out, "SUMMARY:Renomeado\r\n") && strstr(out, "DTSTART;TZID=" SP ":20261125T100000\r\n") && strstr(out, "SEQUENCE:3\r\n"));
+    CHECK(!strstr(out, "conflito") && strstr(out, "DTSTAMP:") && strstr(out, "LAST-MODIFIED:"));
+    return 0;
+}
+
+/* Both move it: the later move wins, the other time in a DESCRIPTION line. */
+static int test_cal_merge_both_move_newer_wins_line(void)
+{
+    struct dav_ical *server;
+    uint64_t base[DAV_F_COUNT];
+    char *v[DAV_C_COUNT];
+    bool p[DAV_C_COUNT];
+
+    cal_fps(cal_ical(MEV("M", "20261125T090000", "20261125T100000")), base);
+    no_cal(v, p);
+    p[DAV_C_WHEN] = true;
+    v[DAV_C_WHEN] = "20261125T130000Z/20261125T140000Z/" SP "/time";	/* 10:00 */
+    server = cal_ical(MEV("M", "20261125T110000", "20261125T120000"));
+    CHECK(cal_merge(server, v, p, base, NULL, 0, NULL, 200, 100) == MAPISTORE_SUCCESS);
+    CHECK(strstr(dav_ical_render(root, server), "DTSTART;TZID=" SP ":20261125T100000\r\n"));
+    CHECK(!strcmp(desc_of(server), "[2026-11-17 conflito] hor\xc3\xa1rio: 2026-11-25 11:00 - 2026-11-25 12:00 (" SP ")"));
+    server = cal_ical(MEV("M", "20261125T110000", "20261125T120000"));
+    CHECK(cal_merge(server, v, p, base, NULL, 0, NULL, 100, 200) == MAPISTORE_SUCCESS);
+    CHECK(strstr(dav_ical_render(root, server), "DTSTART;TZID=" SP ":20261125T110000\r\n") && !strstr(dav_ical_render(root, server), "SEQUENCE:3"));
+    CHECK(!strcmp(desc_of(server), "[2026-11-17 conflito] hor\xc3\xa1rio: 2026-11-25 10:00 - 2026-11-25 11:00 (" SP ")"));
+    return 0;
+}
+
+#define RSER(rule, ovsum) "BEGIN:VEVENT\r\nUID:rs\r\nSUMMARY:Serie\r\nDTSTART;TZID=" SP ":20261126T090000\r\n" \
+    "DTEND;TZID=" SP ":20261126T100000\r\nRRULE:" rule "\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:rs\r\n" \
+    "RECURRENCE-ID;TZID=" SP ":20261210T090000\r\nSUMMARY:" ovsum "\r\nDTSTART;TZID=" SP ":20261210T090000\r\n" \
+    "DTEND;TZID=" SP ":20261210T100000\r\nEND:VEVENT\r\n"
+
+/* Outlook cuts the series to 2 occurrences (its pattern drops the exception of the 3rd); webmail retitled that
+   exception meanwhile. */
+static int rule_vs_override(struct dav_ical **server, time_t ot, time_t st)
+{
+    struct dav_ical *b = cal_ical(RSER("FREQ=WEEKLY;COUNT=5", "X"));
+    struct dav_icomp **ov;
+    struct dav_cal_override o;
+    uint64_t base[DAV_F_COUNT], bo;
+    char *v[DAV_C_COUNT], *ovv[DAV_C_COUNT];
+    bool p[DAV_C_COUNT];
+    size_t n;
+    int f;
+
+    cal_fps(b, base);
+    ov = dav_ical_overrides(root, b, &n);
+    for (f = 0; f < DAV_C_COUNT; f++) ovv[f] = dav_cfield_get(root, b, ov[0], f);
+    bo = dav_cal_override_fp(test_key, sizeof test_key, ovv);
+    no_cal(v, p);
+    p[DAV_C_RULE] = true;
+    v[DAV_C_RULE] = "RRULE:FREQ=WEEKLY;COUNT=2";
+    memset(&o, 0, sizeof o);
+    o.rid = ft_utc(2026, 12, 10, 12, 0);
+    o.removed = true;
+    *server = cal_ical(RSER("FREQ=WEEKLY;COUNT=5", "Y"));
+    CHECK(cal_merge(*server, v, p, base, &o, 1, &bo, ot, st) == MAPISTORE_SUCCESS);
+    return 0;
+}
+
+static int test_cal_merge_rule_vs_override_rule_newer(void)
+{
+    struct dav_ical *server;
+    char *out;
+
+    if (rule_vs_override(&server, 200, 100)) return 1;
+    out = dav_ical_render(root, server);
+    CHECK(strstr(out, "RRULE:FREQ=WEEKLY;COUNT=2\r\n") && !strstr(out, "RECURRENCE-ID") && strstr(out, "SEQUENCE:1\r\n"));
+    CHECK(!strcmp(desc_of(server), "[2026-11-17 conflito] ocorr\xc3\xaancia 2026-12-10: t\xc3\xadtulo Y"));
+    return 0;
+}
+
+static int test_cal_merge_rule_vs_override_override_newer(void)
+{
+    struct dav_ical *server;
+    char *out;
+
+    if (rule_vs_override(&server, 100, 200)) return 1;
+    out = dav_ical_render(root, server);
+    CHECK(strstr(out, "RRULE:FREQ=WEEKLY;COUNT=5\r\n") && strstr(out, "RECURRENCE-ID") && strstr(out, "SUMMARY:Y\r\n"));
+    CHECK(!strstr(out, "SEQUENCE"));
+    CHECK(!strcmp(desc_of(server), "[2026-11-17 conflito] recorr\xc3\xaancia: FREQ=WEEKLY;COUNT=2"));
+    return 0;
+}
+
+/* No fingerprint: both changed, the most recent edit wins, the other in a line. */
+static int test_cal_merge_no_base(void)
+{
+    struct dav_ical *server = cal_ical(MEV("A", "20261125T090000", "20261125T100000"));
+    char *v[DAV_C_COUNT];
+    bool p[DAV_C_COUNT];
+
+    no_cal(v, p);
+    p[DAV_C_SUMMARY] = p[DAV_C_WHEN] = true;
+    v[DAV_C_SUMMARY] = "B";
+    v[DAV_C_WHEN] = "20261125T120000Z/20261125T130000Z/" SP "/time";	/* the same time: nothing to decide */
+    CHECK(cal_merge(server, v, p, NULL, NULL, 0, NULL, 200, 100) == MAPISTORE_SUCCESS);
+    CHECK(!strcmp(dav_cfield_get(root, server, dav_ical_master(server), DAV_C_SUMMARY), "B"));
+    CHECK(!strcmp(desc_of(server), "[2026-11-17 conflito] t\xc3\xadtulo: A") && strstr(dav_ical_render(root, server), "SEQUENCE:2\r\n"));
+    server = cal_ical(MEV("A", "20261125T090000", "20261125T100000"));
+    CHECK(cal_merge(server, v, p, NULL, NULL, 0, NULL, 100, 200) == MAPISTORE_SUCCESS);
+    CHECK(!strcmp(dav_cfield_get(root, server, dav_ical_master(server), DAV_C_SUMMARY), "A"));
+    CHECK(!strcmp(desc_of(server), "[2026-11-17 conflito] t\xc3\xadtulo: B"));
+    return 0;
+}
+
+#define XSER "BEGIN:VEVENT\r\nUID:xs\r\nSUMMARY:Serie x\r\nORGANIZER:mailto:u@example.com\r\nATTENDEE;CN=Bia:mailto:bia@x.test\r\n" \
+    "DTSTART;TZID=" SP ":20261126T090000\r\nDTEND;TZID=" SP ":20261126T100000\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n"
+#define XOVR "BEGIN:VEVENT\r\nUID:xs\r\nRECURRENCE-ID;TZID=" SP ":20261203T090000\r\nSUMMARY:Excecao\r\n" \
+    "DTSTART;TZID=" SP ":20261203T100000\r\nDTEND;TZID=" SP ":20261203T110000\r\nEND:VEVENT\r\n"
+/* not an occurrence (a Friday): Review Focus 4, it stays untouched */
+#define XORF "BEGIN:VEVENT\r\nUID:xs\r\nRECURRENCE-ID;TZID=" SP ":20261204T090000\r\nSUMMARY:Orfa\r\n" \
+    "DTSTART;TZID=" SP ":20261204T090000\r\nDTEND;TZID=" SP ":20261204T100000\r\nEND:VEVENT\r\n"
+#define EXC_CLASS "IPM.OLE.CLASS.{00061055-0000-0000-C000-000000000046}"
+
+static struct Binary_r *pattern_of(const char *vevents)
+{
+    struct AppointmentRecurrencePattern *arp;
+    return dav_recur_to_mapi(root, cal_ical(vevents), &arp) == MAPISTORE_SUCCESS ? set_AppointmentRecurrencePattern(root, arp) : NULL;
+}
+
+static int count_of(const char *body, const char *needle)
+{
+    int n = 0;
+    const char *p;
+    for (p = body; (p = strstr(p, needle)); p++) n++;
+    return n;
+}
+
+/* Outlook makes an exception (an attachment with an embedded message), edits it, removes it. */
+static int test_cal_save_exception_from_outlook(void)
+{
+    struct dav_folder *f;
+    const struct dav_cal_tags *t;
+    struct mapistore_message *mm;
+    struct SRow *row;
+    struct Binary_r *with = pattern_of(XSER XOVR), *plain = pattern_of(XSER);
+    uint64_t mid, emid, fp[DAV_F_COUNT];
+    uint32_t aid, five = 5, n;
+    size_t count;
+    void *msg, *att, *emb, *tab;
+    char *body, *etag;
+
+    CHECK(!cal_up() && with && plain);
+    if (cal_put(WCAL "xs.ics", cal_text(XSER XORF))) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Serie x")));
+    t = &f->ctx->cal_tags;
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, t->recur, with);
+    CHECK(B.folder.open_message(f, root, mid, true, &msg) == MAPISTORE_SUCCESS && B.message.purge(msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, row) == MAPISTORE_SUCCESS);
+    CHECK(B.message.create_attachment(msg, root, &att, &aid) == MAPISTORE_SUCCESS && aid == 0);
+    CHECK(B.properties.set_properties(att, props(2, PidTagAttachMethod, &five, PidTagExceptionReplaceTime,
+                                                 ft_at(ft_utc(2026, 12, 3, 12, 0)))) == MAPISTORE_SUCCESS);
+    CHECK(B.message.create_embedded_message(att, root, &emb, &mm) == MAPISTORE_SUCCESS && mm);
+    CHECK(B.properties.set_properties(emb, props(4, PidTagMessageClass, EXC_CLASS, PidTagSubject, "Excecao",
+                                                 t->start_whole, ft_at(ft_utc(2026, 12, 3, 13, 0)),
+                                                 t->end_whole, ft_at(ft_utc(2026, 12, 3, 14, 0)))) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(emb, root) == MAPISTORE_SUCCESS);
+    /* the exception is the series' override, never an item of its own */
+    CHECK(cal_stored_with("SUMMARY:Excecao", &count) == NULL && count == 1);
+    CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    CHECK(cal_stored_with("Excecao", &count) && count == 1);
+    body = cal_stored("xs.ics");
+    CHECK(strstr(body, "RECURRENCE-ID;TZID=" SP ":20261203T090000\r\n") && strstr(body, "SUMMARY:Excecao\r\n"));
+    CHECK(strstr(body, "DTSTART;TZID=" SP ":20261203T100000\r\n") && strstr(body, "DTEND;TZID=" SP ":20261203T110000\r\n"));
+    CHECK(strstr(body, "RRULE:FREQ=WEEKLY;COUNT=4\r\n") && count_of(body, "ATTENDEE;CN=Bia:mailto:bia@x.test\r\n") == 2);
+    CHECK(count_of(body, "ORGANIZER:mailto:u@example.com\r\n") == 2 && count_of(body, "UID:xs\r\n") == 3);	/* master, new override, orphan */
+    /* Outlook reads it back as its exception */
+    CHECK(B.folder.open_message(f, root, mid, true, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.message.get_attachment_table(msg, root, &tab, &n) == MAPISTORE_SUCCESS && n == 1);
+    /* an online edit of it: the embedded message has no recipients, which removes no attendee */
+    CHECK(B.message.open_attachment(msg, root, 0, &att) == MAPISTORE_SUCCESS);
+    CHECK(B.message.open_embedded_message(att, root, &emb, &emid, &mm) == MAPISTORE_SUCCESS && mm->recipients_count == 0);
+    CHECK(B.properties.set_properties(emb, props(1, PidTagSubject, "Excecao 2")) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(emb, root) == MAPISTORE_SUCCESS && B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    body = cal_stored("xs.ics");
+    CHECK(strstr(body, "SUMMARY:Excecao 2\r\n") && count_of(body, "ATTENDEE;CN=Bia:mailto:bia@x.test\r\n") == 2);
+    CHECK(strstr(body, "DTSTART;TZID=" SP ":20261203T100000\r\n"));
+    CHECK(dav_fp_get(f->ctx->fp, root, "u", WCAL "xs.ics#20261203T120000Z", fp, &etag) == MAPISTORE_SUCCESS);
+    /* Outlook removes it: its pattern lists no exception */
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, t->recur, plain);
+    if (upload(f, mid, row, MAPISTORE_SUCCESS)) return 1;
+    body = cal_stored("xs.ics");
+    CHECK(!strstr(body, "RECURRENCE-ID;TZID=" SP ":20261203") && !strstr(body, "Excecao") && strstr(body, "RRULE:FREQ=WEEKLY;COUNT=4\r\n"));
+    CHECK(strstr(body, XORF));
+    CHECK(dav_fp_get(f->ctx->fp, root, "u", WCAL "xs.ics#20261203T120000Z", fp, &etag) == MAPISTORE_ERR_NOT_FOUND);
+    backend_down();
+    return 0;
+}
+
+#define USER "BEGIN:VEVENT\r\nUID:us\r\nSUMMARY:Diaria\r\nDESCRIPTION:texto\r\nDTSTART:20261125T120000Z\r\n" \
+    "DTEND:20261125T130000Z\r\nRRULE:FREQ=DAILY;BYHOUR=9,10\r\nEND:VEVENT\r\n"
+
+/* A series Outlook cannot show: its body is written (without the view's line), its time is not. */
+static int test_cal_unsupported_series_body_edit(void)
+{
+    struct dav_folder *f;
+    struct SRow *row;
+    const struct SPropValue *b;
+    uint64_t mid;
+    char *body;
+
+    CHECK(!cal_up());
+    if (cal_put(WCAL "us.ics", cal_text(USER))) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Diaria")));
+    CHECK((row = outlook_has(f, mid)) && (b = dav_prop_find(row, PidTagBody)) && strstr(b->value.lpszW, "suportada"));
+    row_put(row, PidTagBody, talloc_asprintf(root, "%.*snovo texto", (int)(strstr(b->value.lpszW, "\r\n") + 2 - b->value.lpszW), b->value.lpszW));
+    if (upload(f, mid, row, MAPISTORE_SUCCESS)) return 1;
+    body = cal_stored("us.ics");
+    CHECK(strstr(body, "DESCRIPTION:novo texto\r\n") && strstr(body, "RRULE:FREQ=DAILY;BYHOUR=9,10\r\n") && !strstr(body, "suportada"));
+    CHECK(strstr(body, "DTSTART:20261125T120000Z\r\n") && !strstr(body, "SEQUENCE"));
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, f->ctx->cal_tags.start_whole, ft_at(ft_utc(2026, 11, 25, 13, 0)));
+    row_put(row, f->ctx->cal_tags.end_whole, ft_at(ft_utc(2026, 11, 25, 14, 0)));
+    if (upload(f, mid, row, MAPISTORE_ERR_DENIED)) return 1;
+    CHECK(!strcmp(cal_stored("us.ics"), body));
+    backend_down();
+    return 0;
+}
+
+#define AEV "BEGIN:VEVENT\r\nUID:al\r\nSUMMARY:Alarme\r\nDTSTART:20261125T120000Z\r\nDTEND:20261125T130000Z\r\n" \
+    "BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nDESCRIPTION:Lembrete\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+
+/* Reminder off with a signal time already past (Outlook's dismiss): nothing written. Review Focus 3. */
+static int reminder_off(int64_t signal_from_now, char **body)
+{
+    struct dav_folder *f;
+    struct SRow *row;
+    uint8_t no = 0;
+    uint64_t mid;
+
+    CHECK(!cal_up());
+    if (cal_put(WCAL "al.ics", cal_text(AEV))) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Alarme")));
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, f->ctx->cal_tags.reminder_set, &no);
+    row_put(row, f->ctx->cal_tags.reminder_signal_time, ft_at(((int64_t)time(NULL) + signal_from_now + 11644473600LL) * 10000000LL));
+    if (upload(f, mid, row, MAPISTORE_SUCCESS)) return 1;
+    *body = cal_stored("al.ics");
+    backend_down();
+    return 0;
+}
+
+static int test_cal_dismiss_not_written(void)
+{
+    char *body;
+
+    if (reminder_off(-3600, &body)) return 1;
+    CHECK(!strcmp(body, cal_text(AEV)));
+    return 0;
+}
+
+static int test_cal_reminder_off_before_fire_written(void)
+{
+    char *body;
+
+    if (reminder_off(86400, &body)) return 1;
+    CHECK(!strstr(body, "VALARM") && strstr(body, "SUMMARY:Alarme\r\n") && strstr(body, "LAST-MODIFIED:"));
+    return 0;
+}
+
+#define DEV(n, extra) "BEGIN:VEVENT\r\nUID:" n "\r\nSUMMARY:" n "\r\nDTSTART:20261125T120000Z\r\nDTEND:20261125T130000Z\r\n" \
+    extra "END:VEVENT\r\n"
+
+static int test_cal_delete_after_remote_edit_survives(void)
+{
+    struct dav_folder *f, *f2;
+    struct UI8Array_r *ids;
+    uint64_t mid, mid2, mid_g, dcn, fp[DAV_F_COUNT];
+    char *etag;
+    void *msg;
+
+    CHECK(!cal_up());
+    if (cal_put(WCAL "ds.ics", cal_text(DEV("ds", ""))) || cal_put(WCAL "dg.ics", FP_SERIES)) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "ds")) && (mid_g = cal_mid(f, "Serie fp")));
+    CHECK(B.folder.open_message(f, root, mid, false, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.folder.open_message(f, root, mid_g, false, &msg) == MAPISTORE_SUCCESS);
+    CHECK(dav_fp_get(f->ctx->fp, root, "u", WCAL "dg.ics#20261203T120000Z", fp, &etag) == MAPISTORE_SUCCESS);
+    if (cal_put(WCAL "ds.ics", cal_text(DEV("ds", "DESCRIPTION:editado no celular\r\n")))) return 1;
+    /* the version Outlook saw goes; the newer one comes back under a new ID */
+    CHECK(B.folder.delete_message(f, mid, 0) == MAPISTORE_SUCCESS);
+    CHECK(cal_stored("ds.ics") && strstr(cal_stored("ds.ics"), "DESCRIPTION:editado no celular"));
+    CHECK((mid2 = cal_mid(f, "ds")) && mid2 != mid);
+    CHECK(B.folder.get_deleted_fmids(f, root, MAPISTORE_MESSAGE_TABLE, 0, &ids, &dcn) == MAPISTORE_SUCCESS && has_id(ids, mid) && !has_id(ids, mid2));
+    /* unchanged elsewhere: deleted, with its override's row; the event's row a tombstone */
+    CHECK(B.folder.delete_message(f, mid_g, 0) == MAPISTORE_SUCCESS);
+    CHECK(cal_stored("dg.ics") == NULL);
+    CHECK(dav_fp_get(f->ctx->fp, root, "u", WCAL "dg.ics", fp, &etag) == MAPISTORE_ERR_NOT_FOUND);
+    CHECK(dav_fp_get(f->ctx->fp, root, "u", WCAL "dg.ics#20261203T120000Z", fp, &etag) == MAPISTORE_ERR_NOT_FOUND);
+    CHECK((f2 = calendar("personal")) != NULL);
+    CHECK(B.folder.get_deleted_fmids(f2, root, MAPISTORE_MESSAGE_TABLE, 0, &ids, &dcn) == MAPISTORE_SUCCESS && has_id(ids, mid_g));
+    backend_down();
+    return 0;
+}
+
+static bool calendar_named(const char *displayname)
+{
+    struct dav_http *h = client("p");
+    struct dav_book *b;
+    size_t n, i;
+    bool found = false;
+    if (dav_list_books(h, root, DAV_KIND_CALENDAR, &b, &n) == MAPISTORE_SUCCESS) {
+        for (i = 0; i < n; i++) if (b[i].displayname && !strcmp(b[i].displayname, displayname)) found = true;
+    }
+    talloc_free(h);
+    return found;
+}
+
+static int test_cal_calendar_create_rename_delete(void)
+{
+    struct dav_folder *f, *child;
+    enum MAPITAGS tags[] = { PidTagDisplayName, PidTagContainerClass };
+    struct mapistore_property_data d[2];
+    void *c;
+
+    CHECK(!cal_up());
+    CHECK((f = calendar("personal")) != NULL);
+    CHECK(B.folder.create_folder(f, root, 0x88890001, props(2, PidTagDisplayName, "Contatos", PidTagContainerClass, "IPF.Contact"), &c)
+          == MAPISTORE_ERR_DENIED);
+    CHECK(B.folder.create_folder(f, root, 0x88890001, props(2, PidTagDisplayName, "Projetos", PidTagContainerClass, "IPF.Appointment"), &c)
+          == MAPISTORE_SUCCESS);
+    child = c;
+    CHECK(child->fid == 0x88890001 && child->ctx->kind == DAV_KIND_CALENDAR && calendar_named("Projetos"));
+    CHECK(!strncmp(child->ctx->uri, "dav://calendar/", 15) && !strncmp(child->ctx->book_href, CALS, strlen(CALS)));
+    CHECK(B.properties.get_properties(child, root, 2, tags, d) == MAPISTORE_SUCCESS);
+    CHECK(d[0].error == 0 && !strcmp(d[0].data, "Projetos") && d[1].error == 0 && !strcmp(d[1].data, "IPF.Appointment"));
+    CHECK(B.folder.create_folder(child, root, 0x88890002, props(1, PidTagDisplayName, "Sub"), &c) == MAPISTORE_ERR_DENIED);
+    CHECK(B.properties.set_properties(child, props(1, PidTagDisplayName, "Projetos 2")) == MAPISTORE_SUCCESS);
+    CHECK(calendar_named("Projetos 2") && !calendar_named("Projetos"));
+    CHECK(B.folder.delete(child) == MAPISTORE_SUCCESS);
+    CHECK(!calendar_named("Projetos 2"));
+    CHECK(B.folder.delete(f) == MAPISTORE_ERR_DENIED);
+    backend_down();
+    return 0;
+}
+
+/* SEQUENCE + 1 only when the time (or rule) changes; a 412 redone, at most 3 times; deleted elsewhere: recreated. */
+static int test_cal_sequence_bump(void)
+{
+    struct dav_folder *f;
+    struct SRow *row;
+    uint64_t mid, mid2, cn;
+    uint32_t n;
+    void *msg;
+    char *name, *body;
+
+    CHECK(!cal_up());
+    if (cal_put(WCAL "sq.ics", cal_text(DEV("sq", "SEQUENCE:3\r\nX-KEEP:yes\r\n")))) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "sq")));
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, PidTagSubject, "sq2");
+    if (upload(f, mid, row, MAPISTORE_SUCCESS)) return 1;
+    CHECK(strstr(cal_stored("sq.ics"), "SEQUENCE:3\r\n") && strstr(cal_stored("sq.ics"), "SUMMARY:sq2\r\n"));
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, f->ctx->cal_tags.start_whole, ft_at(ft_utc(2026, 11, 25, 14, 0)));
+    row_put(row, f->ctx->cal_tags.end_whole, ft_at(ft_utc(2026, 11, 25, 15, 0)));
+    if (upload(f, mid, row, MAPISTORE_SUCCESS)) return 1;
+    body = cal_stored("sq.ics");
+    CHECK(strstr(body, "SEQUENCE:4\r\n") && strstr(body, "DTSTART:20261125T140000Z\r\n") && strstr(body, "X-KEEP:yes\r\n"));
+    /* changed again and again meanwhile */
+    CHECK(B.folder.open_message(f, root, mid, true, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, props(1, PidTagSubject, "sq3")) == MAPISTORE_SUCCESS);
+    CHECK(!ctl("conflict?n=4"));
+    CHECK(B.message.save(msg, root) == MAPISTORE_ERR_CONFLICT);
+    CHECK(!ctl("conflict?n=3"));
+    CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS && strstr(cal_stored("sq.ics"), "SUMMARY:sq3\r\n"));
+    /* deleted on webmail before Outlook's upload: Outlook's version again, at a fresh href, the same UID and MID */
+    if (cal_put(WCAL "rc.ics", cal_text(DEV("rc", "X-KEEP:yes\r\n")))) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "rc")));
+    CHECK(B.folder.open_message(f, root, mid, true, &msg) == MAPISTORE_SUCCESS);
+    CHECK(!ctl("delete?path=" WCAL "rc.ics"));
+    CHECK(B.properties.set_properties(msg, props(1, PidTagSubject, "rc novo")) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    CHECK(cal_stored("rc.ics") == NULL);
+    CHECK((name = cal_stored_with("UID:rc\r\n", NULL)) && strcmp(name, "rc.ics") != 0);
+    body = cal_stored(name);
+    CHECK(strstr(body, "SUMMARY:rc novo\r\n") && strstr(body, "X-KEEP:yes\r\n"));
+    if (row_of(f, "rc novo", &mid2, &cn, &n)) return 1;
+    CHECK(mid2 == mid && n == 2);	/* sq and rc */
+    backend_down();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -4162,7 +4846,13 @@ int main(int argc, char **argv)
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()
         || test_cal_list_contexts() || test_cal_contents_rows() || test_cal_ics_incremental() || test_cal_poll_reports()
         || test_cal_fp_rows_written() || test_cal_sogo_down_keeps() || test_cal_bad_url_keeps_contacts()
-        || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_cal_embedded_message_props()) {
+        || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_cal_embedded_message_props()
+        || test_cal_save_new_put() || test_cal_save_patch_only_touched() || test_cal_merge_move_vs_rename()
+        || test_cal_merge_both_move_newer_wins_line() || test_cal_merge_rule_vs_override_rule_newer()
+        || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_save_exception_from_outlook()
+        || test_cal_invite_time_change_denied() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
+        || test_cal_dismiss_not_written() || test_cal_reminder_off_before_fire_written()
+        || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()) {
         fake_stop();
         return 1;
     }

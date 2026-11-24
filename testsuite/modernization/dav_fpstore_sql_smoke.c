@@ -42,7 +42,22 @@ int main(void)
     CHECK(strlen(hex) == DAV_F_COUNT * 16 + 1 && !strncmp(hex, "0123456789ABCDEF0000000000000001", 32));
     for (i = 2; i < DAV_F_COUNT; i++) CHECK(!strncmp(hex + i * 16, "0000000000000000", 16));
     CHECK(dav_fp_delete(&s, "u'1", "/b/x'y") == MAPISTORE_SUCCESS);
-    CHECK(!strcmp(last_query, "DELETE FROM dav_fingerprints WHERE user = 'u\\'1' AND href = '/b/x\\'y'"));
+    /* the event's override rows go with it, and only those (exact suffix) */
+    CHECK(!strcmp(last_query, "DELETE FROM dav_fingerprints WHERE user = 'u\\'1' AND LEFT(href, CHAR_LENGTH('/b/x\\'y')) = '/b/x\\'y' "
+                  "AND SUBSTRING(href, CHAR_LENGTH('/b/x\\'y') + 1) REGEXP '^#[0-9]{8}T[0-9]{6}Z$'"));
+    {
+        struct dav_fpstore *m = talloc_zero(NULL, struct dav_fpstore);
+        CHECK(dav_fp_put(m, "u", "/b/e", fp, "e") == 0 && dav_fp_put(m, "u", "/b/e#20261203T120000Z", fp, "e") == 0
+              && dav_fp_put(m, "u", "/b/e#x", fp, "e") == 0 && dav_fp_put(m, "v", "/b/e#20261203T120000Z", fp, "e") == 0);
+        CHECK(dav_fp_delete_overrides(m, "u", "/b/e") == MAPISTORE_SUCCESS);
+        CHECK(dav_fp_get(m, m, "u", "/b/e", got, &etag) == 0 && dav_fp_get(m, m, "u", "/b/e#x", got, &etag) == 0
+              && dav_fp_get(m, m, "v", "/b/e#20261203T120000Z", got, &etag) == 0);
+        CHECK(dav_fp_get(m, m, "u", "/b/e#20261203T120000Z", got, &etag) == MAPISTORE_ERR_NOT_FOUND);
+        CHECK(dav_fp_put(m, "u", "/b/e#20261203T120000Z", fp, "e") == 0 && dav_fp_delete(m, "u", "/b/e") == 0);
+        CHECK(dav_fp_get(m, m, "u", "/b/e#20261203T120000Z", got, &etag) == MAPISTORE_ERR_NOT_FOUND);
+        talloc_free(m);
+        etag = NULL;
+    }
     allow_queries = false;
     CHECK(dav_fp_put(&s, "u", "/b/x", fp, "e") == MAPISTORE_ERR_DATABASE_OPS);
     CHECK(dav_fp_get(&s, NULL, "u'1", "/b/x", got, &etag) == MAPISTORE_ERR_DATABASE_OPS && etag == NULL);
@@ -85,7 +100,7 @@ int main(void)
         CHECK(!strcmp(last_query, "SELECT HEX(ck), etag, HEX(fp) FROM dav_fingerprint_versions WHERE user = 'u' AND href = '/b/x' ORDER BY seq DESC"));
         allow_queries = true;
         CHECK(dav_fp_delete(&s, "u", "/b/x") == MAPISTORE_SUCCESS);
-        CHECK(!strcmp(last_query, "DELETE FROM dav_fingerprints WHERE user = 'u' AND href = '/b/x'"));
+        CHECK(strstr(last_query, "DELETE FROM dav_fingerprints WHERE user = 'u' AND LEFT(href, CHAR_LENGTH('/b/x')) = '/b/x' ") == last_query);
     }
     puts("dav fpstore SQL smoke: ok");
     return 0;

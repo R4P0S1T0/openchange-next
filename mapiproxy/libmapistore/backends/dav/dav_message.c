@@ -166,14 +166,12 @@ static void fp_override(const uint8_t *key, size_t key_len, const struct dav_ica
 			uint64_t fp[DAV_F_COUNT])
 {
 	TALLOC_CTX	*tmp = talloc_new(NULL);
-	char		*s = tmp ? talloc_strdup(tmp, "") : NULL, *v;
+	char		*v[DAV_C_COUNT];
 	int		f;
 
-	for (f = 0; s && f < DAV_C_COUNT; f++) {
-		if ((v = dav_cfield_get(tmp, ic, ovr, f))) s = talloc_asprintf_append_buffer(s, "%d=%s\n", f, v);
-	}
+	for (f = 0; f < DAV_C_COUNT; f++) v[f] = tmp ? dav_cfield_get(tmp, ic, ovr, f) : NULL;
 	memset(fp, 0, DAV_F_COUNT * sizeof *fp);
-	fp[0] = dav_fp(key, key_len, DAV_C_FP_ID(DAV_C_COUNT), s);
+	fp[0] = dav_cal_override_fp(key, key_len, v);
 	talloc_free(tmp);
 }
 
@@ -191,7 +189,8 @@ static char *override_key(TALLOC_CTX *mem_ctx, const struct dav_ical *ic, const 
 	return talloc_asprintf(mem_ctx, "%s#%s", norm, buf);
 }
 
-/* The overrides of the version Outlook is now shown: one row each (Outlook's exceptions merge one by one). */
+/* The overrides of the version Outlook is now shown: one row each (Outlook's exceptions merge one by one); the rows of
+   overrides it no longer has go. */
 static enum mapistore_error record_overrides(struct dav_context *ctx, const struct dav_settings *st, const char *norm,
 					     const char *etag, const struct dav_ical *ic)
 {
@@ -203,6 +202,7 @@ static enum mapistore_error record_overrides(struct dav_context *ctx, const stru
 	char			*key;
 
 	ovr = tmp ? dav_ical_overrides(tmp, ic, &n) : NULL;
+	if (ret == MAPISTORE_SUCCESS) ret = dav_fp_delete_overrides(ctx->fp, ctx->username, norm);
 	for (i = 0; ret == MAPISTORE_SUCCESS && i < n; i++) {
 		if (!(key = override_key(tmp, ic, ovr[i], norm))) continue;
 		fp_override(st->fp_key, st->fp_key_len, ic, ovr[i], fp);
@@ -580,6 +580,11 @@ static enum mapistore_error open_embedded_message(void *object, TALLOC_CTX *mem_
 	e->ical = m->ical;
 	e->ovr = m->exc[i];
 	e->exc_read = true;
+	e->rid = a->exception_start;
+	if (!(e->series = talloc_reference(e, m))) {
+		talloc_free(e);
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
 	ret = get_message_data(e, mem_ctx, msgp);
 	if (ret != MAPISTORE_SUCCESS) {
 		talloc_free(e);
@@ -654,7 +659,8 @@ static enum mapistore_error message_set_properties(struct dav_message *m, struct
 	return MAPISTORE_SUCCESS;
 }
 
-/* Only the contact picture is kept (PidTagAttachmentContactPhoto); other attachments have no vCard form. */
+/* Only the contact picture is kept (PidTagAttachmentContactPhoto); other attachments have no vCard form. An
+   exception's attachment tells its occurrence (PidTagExceptionReplaceTime). */
 static enum mapistore_error attachment_set_properties(struct dav_attachment *a, struct SRow *row)
 {
 	uint32_t i;
@@ -667,6 +673,8 @@ static enum mapistore_error attachment_set_properties(struct dav_attachment *a, 
 			if (!(a->data = mapistore_binary_dup(a, &p->value.bin))) return MAPISTORE_ERR_NO_MEMORY;
 		} else if (p->ulPropTag == PidTagAttachmentContactPhoto && p->value.b) {
 			a->message->photo = a;
+		} else if (p->ulPropTag == PidTagExceptionReplaceTime && a->message->folder->ctx->kind == DAV_KIND_CALENDAR) {
+			a->exception_start = ((int64_t) p->value.ft.dwHighDateTime << 32) | p->value.ft.dwLowDateTime;
 		}
 	}
 	return MAPISTORE_SUCCESS;
@@ -700,8 +708,45 @@ static enum mapistore_error create_attachment(void *object, TALLOC_CTX *mem_ctx,
 	}
 	a->type = DAV_OBJ_ATTACHMENT;
 	a->message = m;
+	/* an appointment's: a new exception, numbered after the ones the series has (it reports none of theirs) */
+	a->number = m->folder->ctx->kind == DAV_KIND_CALENDAR ? message_exceptions(m) + m->nnew_att++ : 0;
 	*attachment = a;
-	*aid = 0;
+	*aid = a->number;
+	return MAPISTORE_SUCCESS;
+}
+
+/* The embedded message of an exception attachment Outlook creates: written into the series' override on the
+   series' save, never an item of its own. */
+static enum mapistore_error create_embedded_message(void *object, TALLOC_CTX *mem_ctx, void **embedded,
+						    struct mapistore_message **msgp)
+{
+	struct dav_attachment		*a = object;
+	struct dav_message		*e;
+	struct mapistore_message	*msg;
+
+	if (!a || a->type != DAV_OBJ_ATTACHMENT || !embedded || !msgp) {
+		return MAPISTORE_ERR_INVALID_PARAMETER;
+	}
+	if (a->message->folder->ctx->kind != DAV_KIND_CALENDAR) {
+		return MAPISTORE_ERR_DENIED;
+	}
+	e = talloc_zero(mem_ctx, struct dav_message);
+	msg = e ? talloc_zero(mem_ctx, struct mapistore_message) : NULL;
+	if (!msg || !(e->series = talloc_reference(e, a->message)) || !(msg->subject_prefix = talloc_strdup(msg, "")) ||
+	    !(msg->normalized_subject = talloc_strdup(msg, "")) || !(msg->columns = talloc_zero(msg, struct SPropTagArray))) {
+		talloc_free(msg);
+		talloc_free(e);
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	e->type = DAV_OBJ_MESSAGE;
+	e->folder = a->message->folder;
+	e->mid = a->message->mid;
+	/* a new attachment is the series' child, alive as long as e's reference; it may name its occurrence later */
+	e->att = talloc_parent(a) == (void *) a->message ? a : NULL;
+	e->rid = a->exception_start;
+	e->exc_read = true;
+	*embedded = e;
+	*msgp = msg;
 	return MAPISTORE_SUCCESS;
 }
 
@@ -951,6 +996,483 @@ static bool outlook_holds(TALLOC_CTX *mem_ctx, const struct dav_card *stored, co
 	return true;
 }
 
+/* ---- appointments ---- */
+
+/* An exception Outlook saved (its embedded message), kept on the series until the series is saved. */
+struct dav_exc_write {
+	int64_t		rid;	/* UTC original start of the occurrence */
+	struct SRow	*props;
+};
+
+static int64_t ft_value(const struct FILETIME *ft)
+{
+	return ((int64_t) ft->dwHighDateTime << 32) | ft->dwLowDateTime;
+}
+
+static struct SRow *row_dup(TALLOC_CTX *mem_ctx, const struct SRow *row)
+{
+	struct SRow *r = talloc_zero(mem_ctx, struct SRow);
+
+	if (!r || !(r->lpProps = talloc_array(r, struct SPropValue, row ? row->cValues + 1 : 1))) {
+		talloc_free(r);
+		return NULL;
+	}
+	if (row) {
+		mapi_copy_spropvalues(r, row->lpProps, r->lpProps, row->cValues);
+		r->cValues = row->cValues;
+	}
+	return r;
+}
+
+/* An exception's embedded message saved: its properties wait on the series for the series' save (the occurrence's
+   override is part of the series' object). */
+static enum mapistore_error exception_save(struct dav_message *e)
+{
+	struct dav_message		*s = e->series;
+	const struct SPropValue		*p = e->props ? dav_prop_find(e->props, e->folder->ctx->cal_tags.exception_replace_time) : NULL;
+	int64_t				rid = p ? ft_value(&p->value.ft) : e->att ? e->att->exception_start : e->rid;
+	struct dav_exc_write		*w;
+	size_t				i;
+
+	if (!rid) {
+		/* shortcut: an exception that names no original start is dropped; check what Outlook sends if one shows up */
+		OC_DEBUG(1, "DAV backend: exception of mid 0x%"PRIx64" names no occurrence; not written\n", s->mid);
+		return MAPISTORE_SUCCESS;
+	}
+	for (i = 0; i < s->nexc_w && s->exc_w[i].rid != rid; i++);
+	if (i == s->nexc_w) {
+		if (!(w = talloc_realloc(s, s->exc_w, struct dav_exc_write, s->nexc_w + 1))) return MAPISTORE_ERR_NO_MEMORY;
+		s->exc_w = w;
+		s->exc_w[s->nexc_w++].props = NULL;
+	}
+	talloc_free(s->exc_w[i].props);
+	s->exc_w[i].rid = rid;
+	return (s->exc_w[i].props = row_dup(s, e->props)) ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+}
+
+static struct dav_ical *ical_copy(TALLOC_CTX *mem_ctx, const struct dav_ical *ic)
+{
+	char *text = dav_ical_render(mem_ctx, ic);
+
+	return text ? dav_ical_parse(mem_ctx, text, strlen(text)) : NULL;
+}
+
+static int64_t rid_of(const struct dav_ical *ic, const struct dav_icomp *o)
+{
+	struct dav_line *l = dav_icomp_find(o, "RECURRENCE-ID", 0);
+
+	return l ? dav_tz_utc(ic, l) : 0;
+}
+
+/* The object as an exception message's base: its override at rid as the master (the master when it has none). */
+static struct dav_ical *occurrence_base(TALLOC_CTX *mem_ctx, const struct dav_ical *ic, int64_t rid)
+{
+	struct dav_ical		*c = ical_copy(mem_ctx, ic);
+	struct dav_icomp	**o;
+	size_t			n, i;
+
+	o = c ? dav_ical_overrides(mem_ctx, c, &n) : NULL;
+	for (i = 0; o && i < n; i++) {
+		if (rid_of(c, o[i]) != rid) continue;
+		dav_icomp_remove_child(c->root, dav_ical_master(c));
+		dav_icomp_remove(o[i], "RECURRENCE-ID", 0);
+		break;
+	}
+	return c;
+}
+
+/* The pattern Outlook sent: the RULE it gives the object and each exception's RECURRENCE-ID. false: none sent (or not
+   one for this object). */
+static bool blob_rule(TALLOC_CTX *mem_ctx, const struct dav_ical *ic, struct SRow *row, const struct dav_cal_tags *t,
+		      char **rule, int64_t **starts, size_t *n)
+{
+	const struct SPropValue			*p = dav_prop_find(row, t->recur), *on = dav_prop_find(row, t->recurring);
+	struct AppointmentRecurrencePattern	*arp;
+	struct dav_ical				*c;
+	struct dav_icomp			*m;
+	struct dav_line				*ds;
+
+	*n = 0;
+	if (!p || (on && !on->value.b) || !ic) return false;
+	arp = get_AppointmentRecurrencePattern(mem_ctx, (struct Binary_r *) &p->value.bin);
+	c = arp ? ical_copy(mem_ctx, ic) : NULL;
+	m = c ? dav_ical_master(c) : NULL;
+	ds = m ? dav_icomp_find(m, "DTSTART", 0) : NULL;
+	if (!ds || dav_recur_from_mapi(mem_ctx, c, arp, dav_line_param(mem_ctx, ds, "TZID"), starts, n) != MAPISTORE_SUCCESS) return false;
+	*rule = dav_cfield_get(mem_ctx, c, m, DAV_C_RULE);
+	return true;
+}
+
+/* Outlook's exceptions against server: each one it saved (its fields), each other its pattern lists (unchanged) and,
+   when it sent its pattern, each override of server it no longer has (removed). base[i]: its "#" row, 0 if none.
+   shortcut: an override's base is its row for the version Outlook was last shown, not the version its PCL names;
+   version the "#" rows if a stale offline client ever reverts an occurrence edited elsewhere. */
+static struct dav_cal_override *exception_entries(TALLOC_CTX *mem_ctx, struct dav_message *m, const struct dav_ical *server,
+						  const char *norm, bool sent, const int64_t *starts, size_t nstarts,
+						  uint64_t **basep, size_t *np)
+{
+	struct dav_context		*ctx = m->folder->ctx;
+	struct AppointmentRecurrencePattern *arp;
+	struct dav_cal_override		*o;
+	struct dav_icomp		**so = NULL;
+	uint64_t			fp[DAV_F_COUNT], *base;
+	size_t				n = 0, nso = 0, i, j;
+	char				*etag;
+
+	/* the overrides Outlook can have as exceptions: one whose RECURRENCE-ID is no occurrence it never saw */
+	if (sent && dav_recur_exceptions(mem_ctx, server, &arp, &so) == MAPISTORE_SUCCESS) nso = arp->ExceptionCount;
+	o = talloc_zero_array(mem_ctx, struct dav_cal_override, m->nexc_w + nstarts + nso + 1);
+	base = talloc_zero_array(mem_ctx, uint64_t, m->nexc_w + nstarts + nso + 1);
+	if (!o || !base) return NULL;
+	for (i = 0; i < m->nexc_w; i++, n++) {
+		o[n].rid = m->exc_w[i].rid;
+		dav_cal_props_to_fields(mem_ctx, m->exc_w[i].props, &ctx->cal_tags, occurrence_base(mem_ctx, server, o[n].rid),
+					o[n].values, o[n].present);
+	}
+	for (i = 0; i < nstarts; i++) {
+		for (j = 0; j < n && o[j].rid != starts[i]; j++);
+		if (j < n) continue;
+		o[n++].rid = starts[i];
+	}
+	for (i = 0; i < nso; i++) {
+		int64_t rid = rid_of(server, so[i]);
+
+		for (j = 0; j < nstarts && starts[j] != rid; j++);
+		if (j < nstarts || !rid) continue;
+		o[n].rid = rid;
+		o[n++].removed = true;
+	}
+	for (i = 0; norm && i < n; i++) {
+		struct timespec	ts = { .tv_sec = (time_t) (o[i].rid / 10000000LL - 11644473600LL) };
+		struct tm	tm;
+		char		buf[20];
+
+		if (gmtime_r(&ts.tv_sec, &tm) && strftime(buf, sizeof buf, "%Y%m%dT%H%M%SZ", &tm) &&
+		    dav_fp_get(ctx->fp, mem_ctx, ctx->username, talloc_asprintf(mem_ctx, "%s#%s", norm, buf), fp, &etag) == MAPISTORE_SUCCESS) {
+			base[i] = fp[0];
+		}
+	}
+	*basep = base;
+	*np = n;
+	return o;
+}
+
+/* Outlook's zone in the object, for a WHEN of a zone it does not have yet. */
+static void add_zone(TALLOC_CTX *mem_ctx, struct dav_ical *ic, struct SRow *row, const struct dav_cal_tags *t, const char *when)
+{
+	const char		*w = when ? strchr(when, '/') : NULL, *tz = w ? strchr(w + 1, '/') : NULL, *k = tz ? strrchr(when, '/') : NULL;
+	const char		*vtzid = NULL;
+	char			*tzid, *vtz, *text;
+	struct dav_ical		*z;
+	struct dav_icomp	*c, **ch;
+	struct dav_line		*l;
+	unsigned		i;
+
+	if (!k || k <= tz + 1) return;	/* no zone (a TZID has '/' of its own) */
+	tzid = talloc_strndup(mem_ctx, tz + 1, k - tz - 1);
+	for (i = 0; tzid && (c = dav_ical_child(ic->root, "VTIMEZONE", i)); i++) {
+		if ((l = dav_icomp_find(c, "TZID", 0)) && strcmp(l->value, tzid) == 0) return;
+	}
+	vtz = tzid ? dav_cal_vtimezone(mem_ctx, row, t, &vtzid) : NULL;
+	text = vtz ? talloc_asprintf(mem_ctx, "BEGIN:VCALENDAR\r\n%sEND:VCALENDAR\r\n", vtz) : NULL;
+	z = text ? dav_ical_parse(mem_ctx, text, strlen(text)) : NULL;
+	c = z ? dav_ical_child(z->root, "VTIMEZONE", 0) : NULL;
+	if (!c || !vtzid || strcmp(vtzid, tzid) != 0 || !(ch = talloc_realloc(ic->root, ic->root->children, struct dav_icomp *, ic->root->nchildren + 1))) {
+		OC_DEBUG(1, "DAV backend: zone %s not added\n", tzid ? tzid : "?");
+		return;
+	}
+	/* before the events, after the calendar's own lines */
+	memmove(ch + 1, ch, ic->root->nchildren * sizeof *ch);
+	ch[0] = talloc_steal(ic->root, c);
+	c->at = ic->root->nchildren ? ch[1]->at : ic->root->nlines;
+	ic->root->children = ch;
+	ic->root->nchildren++;
+}
+
+/* When the server's version was made: its LAST-MODIFIED, else when this process first saw its ETag. */
+static time_t event_time(struct dav_context *ctx, const struct dav_ical *ic, const char *norm, const char *etag)
+{
+	struct dav_line	*l = dav_icomp_find(dav_ical_master(ic), "LAST-MODIFIED", 0);
+	struct tm	tm;
+
+	memset(&tm, 0, sizeof tm);
+	if (l && sscanf(l->value, "%4d%2d%2dT%2d%2d%2dZ", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) == 6) {
+		tm.tm_year -= 1900;
+		tm.tm_mon -= 1;
+		return timegm(&tm);
+	}
+	return dav_etag_time(ctx, norm, etag);
+}
+
+/* Fields Outlook may not change: someone else's meeting keeps its organizer's subject, place, time and rule; a series
+   Outlook cannot show keeps its time and rule. */
+static unsigned locked_fields(struct dav_context *ctx, const struct dav_ical *ic)
+{
+	struct dav_icomp	*m = dav_ical_master(ic);
+	struct dav_line		*org = m ? dav_icomp_find(m, "ORGANIZER", 0) : NULL;
+	unsigned		locked = 0;
+
+	if (org && !dav_cal_is_user(org->value, ctx->username, dav_context_user_addrs(ctx))) {
+		locked |= 1u << DAV_C_SUMMARY | 1u << DAV_C_LOCATION | 1u << DAV_C_WHEN | 1u << DAV_C_RULE;
+	}
+	if (dav_cal_unsupported(m)) locked |= 1u << DAV_C_WHEN | 1u << DAV_C_RULE;
+	return locked;
+}
+
+struct event_write {
+	char			*v[DAV_C_COUNT];
+	bool			p[DAV_C_COUNT];
+	bool			sent;		/* Outlook sent its pattern */
+	int64_t			*starts;
+	size_t			nstarts;
+	time_t			now;
+	char			today[11];
+};
+
+/* GET the current event, merge Outlook's write into it, PUT it back if it did not change meanwhile (nothing to
+   write: no PUT). */
+static enum mapistore_error event_merge_put(struct dav_message *m, struct dav_http *h, TALLOC_CTX *mem_ctx, struct SRow *row,
+					    struct event_write *w, struct dav_ical **icp, char **etag)
+{
+	const struct dav_settings	*st = dav_backend_settings();
+	struct dav_context		*ctx = m->folder->ctx;
+	struct dav_cal_override		*ovr;
+	uint64_t			fp[DAV_F_COUNT], *base_ovr;
+	const uint64_t			*base = NULL;
+	char				*body, *current, *base_etag, *out;
+	struct dav_ical			*ic;
+	size_t				n;
+	enum mapistore_error		ret;
+
+	ret = dav_get(h, mem_ctx, m->path, &body, &current);
+	if (ret != MAPISTORE_SUCCESS) return ret;
+	if (!current || !(ic = dav_ical_parse(mem_ctx, body, strlen(body))) || !dav_ical_master(ic)) return MAPISTORE_ERR_INVALID_DATA;
+	/* the base, as for a contact (see merge_put) */
+	if (m->client_pcl) {
+		if (dav_fp_version_get(ctx->fp, mem_ctx, ctx->username, m->href, m->client_pcl, fp, &base_etag) == MAPISTORE_SUCCESS) base = fp;
+	} else if (m->has_given) {
+		base = m->given_fp;
+	} else if (!m->full && m->ical) {
+		fp_event(st->fp_key, st->fp_key_len, m->ical, dav_ical_master(m->ical), fp);
+		base = fp;
+	}
+	if (w->p[DAV_C_WHEN]) add_zone(mem_ctx, ic, row, &ctx->cal_tags, w->v[DAV_C_WHEN]);
+	ovr = exception_entries(mem_ctx, m, ic, m->href, w->sent, w->starts, w->nstarts, &base_ovr, &n);
+	if (!ovr) return MAPISTORE_ERR_NO_MEMORY;
+	ret = dav_cal_merge(mem_ctx, ic, (const char **) w->v, w->p, base, ovr, n, base_ovr, outlook_time(row, w->now),
+			    event_time(ctx, ic, m->href, current), st->fp_key, st->fp_key_len, w->today, locked_fields(ctx, ic));
+	if (ret != MAPISTORE_SUCCESS) return ret;
+	*icp = ic;
+	if (!(out = dav_ical_render(mem_ctx, ic))) return MAPISTORE_ERR_NO_MEMORY;
+	if (strcmp(out, body) == 0) {
+		*etag = current;	/* nothing to write (a dismissed reminder, an unchanged upload) */
+		return MAPISTORE_SUCCESS;
+	}
+	return dav_put(h, mem_ctx, m->path, out, "text/calendar; charset=utf-8", current, false, etag);
+}
+
+/* A new event, or Outlook's version again after another client deleted it (the UID kept): at a fresh href. */
+static enum mapistore_error event_create(struct dav_message *m, struct dav_http *h, TALLOC_CTX *mem_ctx, struct SRow *row,
+					 struct event_write *w, struct dav_ical **icp, char **pathp, char **etag)
+{
+	const struct dav_settings	*st = dav_backend_settings();
+	struct dav_context		*ctx = m->folder->ctx;
+	const struct SPropValue		*goid = dav_prop_find(row, ctx->cal_tags.global_object_id);
+	struct dav_cal_override		*ovr;
+	struct dav_icomp		*master;
+	uint64_t			fp[DAV_F_COUNT], *base_ovr;
+	const char			*tzid = NULL;
+	char				*name = new_uid(mem_ctx), *uid, *vtz = NULL, *body, *rule;
+	struct dav_ical			*ic;
+	size_t				n, i;
+	enum mapistore_error		ret;
+
+	if (!name) return MAPISTORE_ERR_NO_MEMORY;
+	if (m->ical) {
+		ic = ical_copy(mem_ctx, m->ical);
+	} else {
+		uid = goid ? dav_cal_uid(mem_ctx, &goid->value.bin) : NULL;
+		if (w->p[DAV_C_WHEN] && w->v[DAV_C_WHEN] && !strstr(w->v[DAV_C_WHEN], "//")) vtz = dav_cal_vtimezone(mem_ctx, row, &ctx->cal_tags, &tzid);
+		body = talloc_asprintf(mem_ctx, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//openchange-next//dav//EN\r\n%s"
+				       "BEGIN:VEVENT\r\nUID:%s\r\nDTSTAMP:19700101T000000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+				       vtz ? vtz : "", uid && *uid ? uid : name);
+		ic = body ? dav_ical_parse(mem_ctx, body, strlen(body)) : NULL;
+		/* the time first: the pattern is read against it */
+		if (ic && w->p[DAV_C_WHEN]) dav_cfield_set(ic, dav_ical_master(ic), DAV_C_WHEN, w->v[DAV_C_WHEN]);
+		if (ic && blob_rule(mem_ctx, ic, row, &ctx->cal_tags, &rule, &w->starts, &w->nstarts)) {
+			w->sent = true;
+			w->p[DAV_C_RULE] = true;
+			w->v[DAV_C_RULE] = rule;
+		}
+	}
+	if (!ic || !(master = dav_ical_master(ic))) return MAPISTORE_ERR_NO_MEMORY;
+	if (w->p[DAV_C_WHEN]) add_zone(mem_ctx, ic, row, &ctx->cal_tags, w->v[DAV_C_WHEN]);
+	/* what the object already says is the base: every value Outlook sent is its own */
+	fp_event(st->fp_key, st->fp_key_len, ic, master, fp);
+	ovr = exception_entries(mem_ctx, m, ic, NULL, w->sent, w->starts, w->nstarts, &base_ovr, &n);
+	if (!ovr) return MAPISTORE_ERR_NO_MEMORY;
+	for (i = 0; i < n; i++) {
+		struct dav_icomp **so;
+		size_t nso, k;
+		uint64_t ofp[DAV_F_COUNT];
+
+		so = dav_ical_overrides(mem_ctx, ic, &nso);
+		for (k = 0; k < nso; k++) {
+			if (rid_of(ic, so[k]) != ovr[i].rid) continue;
+			fp_override(st->fp_key, st->fp_key_len, ic, so[k], ofp);
+			base_ovr[i] = ofp[0];
+		}
+	}
+	ret = dav_cal_merge(mem_ctx, ic, (const char **) w->v, w->p, fp, ovr, n, base_ovr, outlook_time(row, w->now), 0,
+			    st->fp_key, st->fp_key_len, w->today, 0);
+	if (ret != MAPISTORE_SUCCESS) return ret;
+	*icp = ic;
+	*pathp = talloc_asprintf(mem_ctx, "%s%s.ics", ctx->book_href, name);
+	body = dav_ical_render(mem_ctx, ic);
+	if (!*pathp || !body) return MAPISTORE_ERR_NO_MEMORY;
+	return dav_put(h, mem_ctx, *pathp, body, "text/calendar; charset=utf-8", NULL, true, etag);
+}
+
+/* Whether the stored event is what Outlook holds: its fields, and each occurrence as Outlook has it. */
+static bool event_holds(TALLOC_CTX *mem_ctx, struct dav_message *m, const struct dav_ical *stored, const struct event_write *w)
+{
+	const struct dav_settings	*st = dav_backend_settings();
+	struct dav_icomp		*sm = dav_ical_master(stored), *om = m->ical ? dav_ical_master(m->ical) : NULL;
+	struct dav_icomp		**so, **oo;
+	uint64_t			a[DAV_F_COUNT], b[DAV_F_COUNT];
+	size_t				nso, noo = 0, i, j, k;
+	int				f;
+	bool				found;
+
+	for (f = 0; f < DAV_C_COUNT; f++) {
+		if (!same(w->p[f] ? w->v[f] : om ? dav_cfield_get(mem_ctx, m->ical, om, f) : NULL, dav_cfield_get(mem_ctx, stored, sm, f))) return false;
+	}
+	so = dav_ical_overrides(mem_ctx, stored, &nso);
+	oo = m->ical ? dav_ical_overrides(mem_ctx, m->ical, &noo) : NULL;
+	for (i = 0; i < nso; i++) {
+		int64_t rid = rid_of(stored, so[i]);
+
+		for (k = 0; k < m->nexc_w && m->exc_w[k].rid != rid; k++);
+		if (k < m->nexc_w) continue;	/* Outlook's own write of it */
+		for (j = 0; j < noo && rid_of(m->ical, oo[j]) != rid; j++);
+		if (j == noo) return false;
+		fp_override(st->fp_key, st->fp_key_len, stored, so[i], a);
+		fp_override(st->fp_key, st->fp_key_len, m->ical, oo[j], b);
+		if (a[0] != b[0]) return false;
+	}
+	for (j = 0; j < noo; j++) {	/* gone, and not by Outlook */
+		int64_t rid = rid_of(m->ical, oo[j]);
+
+		for (i = 0, found = false; i < nso; i++) found |= rid_of(stored, so[i]) == rid;
+		for (k = 0; !found && k < w->nstarts; k++) if (w->starts[k] == rid) return false;
+		if (!found && !w->sent) return false;
+	}
+	return true;
+}
+
+/* Outlook's write of an appointment (and the exceptions it saved) into SOGo, merged field by field. */
+static enum mapistore_error event_save(struct dav_message *m)
+{
+	struct dav_context		*ctx = m->folder->ctx;
+	const struct dav_cal_tags	*t = &ctx->cal_tags;
+	const struct SPropValue		*on, *sig;
+	struct event_write		w;
+	struct dav_http			*h;
+	struct dav_ical			*ic = NULL, *got;
+	struct SRow			*row;
+	TALLOC_CTX			*tmp;
+	char				*path, *etag = NULL, *body, *norm, *rule;
+	struct tm			tm;
+	int				attempt;
+	unsigned			k;
+	static const enum dav_cfield	whole[] = { DAV_C_SUMMARY, DAV_C_LOCATION, DAV_C_DESCRIPTION, DAV_C_CATEGORIES, DAV_C_CLASS };
+	enum mapistore_error		ret = MAPISTORE_ERR_NOT_FOUND;
+
+	if (m->path && !m->props && !m->nexc_w && !m->full) {
+		return MAPISTORE_SUCCESS;	/* nothing written since the last save */
+	}
+	memset(&w, 0, sizeof w);
+	w.now = time(NULL);
+	strftime(w.today, sizeof w.today, "%Y-%m-%d", localtime_r(&w.now, &tm));
+	tmp = talloc_new(NULL);
+	row = tmp ? (m->props ? m->props : row_dup(tmp, NULL)) : NULL;
+	h = row ? dav_context_http(ctx, tmp) : NULL;
+	if (!h) {
+		talloc_free(tmp);
+		return row ? MAPISTORE_ERR_CONN_REFUSED : MAPISTORE_ERR_NO_MEMORY;
+	}
+	dav_cal_props_to_fields(tmp, row, t, m->ical, w.v, w.p);
+	/* a reminder switched off after it fired is Outlook's dismiss: a local action, nothing for SOGo
+	   shortcut: dismiss is told apart from "reminder off" by the signal time; a reminder turned off after it fired is
+	   treated as a dismiss — revisit if users report it */
+	on = dav_prop_find(row, t->reminder_set);
+	sig = dav_prop_find(row, t->reminder_signal_time);
+	if (on && !on->value.b && sig && ft_value(&sig->value.ft) / 10000000LL - 11644473600LL <= (int64_t) w.now) {
+		w.p[DAV_C_ALARM] = false;
+	}
+	/* a whole message: what it lacks, Outlook removed */
+	for (k = 0; m->full && k < sizeof whole / sizeof whole[0]; k++) {
+		if (!w.p[whole[k]]) {
+			w.p[whole[k]] = true;
+			w.v[whole[k]] = NULL;
+		}
+	}
+	if (m->ical && blob_rule(tmp, m->ical, row, t, &rule, &w.starts, &w.nstarts)) w.sent = true;
+	path = m->path;
+	/* changed again meanwhile (412): merged again, at most 3 times */
+	for (attempt = 0; path && attempt < 4; attempt++) {
+		ret = event_merge_put(m, h, tmp, row, &w, &ic, &etag);
+		if (ret != MAPISTORE_ERR_CONFLICT) break;
+	}
+	if (ret == MAPISTORE_ERR_NOT_FOUND) {
+		ret = event_create(m, h, tmp, row, &w, &ic, &path, &etag);
+	}
+	if (ret != MAPISTORE_SUCCESS) {
+		OC_DEBUG(1, "DAV backend: mid 0x%"PRIx64" not saved (%s)\n", m->mid, mapistore_errstr(ret));
+		talloc_free(tmp);
+		return ret;
+	}
+	/* no ETag in the answer: the stored version tells it */
+	if (!etag && dav_get(h, tmp, path, &body, &etag) == MAPISTORE_SUCCESS && (got = dav_ical_parse(tmp, body, strlen(body)))) {
+		ic = got;
+	}
+	norm = dav_href_norm(tmp, path);
+	if (!etag || !norm) {
+		OC_DEBUG(1, "DAV backend: mid 0x%"PRIx64" saved without an ETag; the next sync shows it\n", m->mid);
+		dav_context_resync(ctx);
+		talloc_free(tmp);
+		return MAPISTORE_SUCCESS;
+	}
+	dav_change_record(ctx, dav_item_uri(tmp, ctx, norm), etag, m->client_ck, m->client_pcl,
+			  !event_holds(tmp, m, ic, &w), &m->held_cn);
+	ret = dav_item_put(ctx, m->mid, path, etag, NULL, ic);
+	if (ret != MAPISTORE_SUCCESS) {
+		OC_DEBUG(1, "DAV backend: index of mid 0x%"PRIx64" not updated (%s)\n", m->mid, mapistore_errstr(ret));
+	}
+	record_fingerprints(ctx, norm, etag, NULL, ic);
+	/* the message is now the stored version: a later save merges from it */
+	path = talloc_strdup(m, path);	/* may be m->path */
+	talloc_free(m->href);
+	talloc_free(m->etag);
+	talloc_free(m->path);
+	if (m->ical) talloc_unlink(m, m->ical);
+	m->href = talloc_strdup(m, norm);
+	m->etag = talloc_strdup(m, etag);
+	m->path = path;
+	m->ical = talloc_reference(m, ic) ? ic : NULL;
+	m->full = false;
+	m->exc_read = false;
+	m->arp = NULL;
+	m->exc = NULL;
+	TALLOC_FREE(m->exc_w);
+	m->nexc_w = 0;
+	TALLOC_FREE(m->props);
+	TALLOC_FREE(m->client_ck);
+	TALLOC_FREE(m->client_pcl);
+	talloc_free(tmp);
+	return m->href && m->etag && m->path && m->ical ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+}
+
 /* Outlook's write into SOGo, merged field by field with what other clients wrote (see dav_merge.c). */
 static enum mapistore_error save(void *message, TALLOC_CTX *mem_ctx)
 {
@@ -972,10 +1494,8 @@ static enum mapistore_error save(void *message, TALLOC_CTX *mem_ctx)
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
 	ctx = m->folder->ctx;
-	/* shortcut: appointments are read-only until the calendar write path (M6 slice 2 Task 8) */
-	if (ctx->kind != DAV_KIND_CONTACTS) {
-		return MAPISTORE_ERR_DENIED;
-	}
+	if (m->series) return exception_save(m);
+	if (ctx->kind == DAV_KIND_CALENDAR) return event_save(m);
 	tmp = talloc_new(NULL);
 	row = tmp ? outlook_row(tmp, m) : NULL;
 	h = row ? dav_context_http(ctx, tmp) : NULL;
@@ -1014,7 +1534,7 @@ static enum mapistore_error save(void *message, TALLOC_CTX *mem_ctx)
 	}
 	dav_change_record(ctx, dav_item_uri(tmp, ctx, norm), etag, m->client_ck, m->client_pcl,
 			  !outlook_holds(tmp, c, m->card, v, p), &m->held_cn);
-	ret = dav_item_put(ctx, m->mid, path, etag, c);
+	ret = dav_item_put(ctx, m->mid, path, etag, c, NULL);
 	if (ret != MAPISTORE_SUCCESS) {
 		OC_DEBUG(1, "DAV backend: index of mid 0x%"PRIx64" not updated (%s)\n", m->mid, mapistore_errstr(ret));
 	}
@@ -1050,4 +1570,5 @@ void dav_message_fill(struct mapistore_backend *backend)
 	backend->message.get_attachment_table = get_attachment_table;
 	backend->message.open_attachment = open_attachment;
 	backend->message.open_embedded_message = open_embedded_message;
+	backend->message.create_embedded_message = create_embedded_message;
 }

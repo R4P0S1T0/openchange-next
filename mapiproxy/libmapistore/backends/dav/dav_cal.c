@@ -991,3 +991,18 @@ _PUBLIC_ void dav_cal_props_to_fields(TALLOC_CTX *mem, struct SRow *props, const
 		}
 	}
 }
+
+_PUBLIC_ char *dav_cal_vtimezone(TALLOC_CTX *mem, struct SRow *props, const struct dav_cal_tags *t, const char **tzid)
+{
+	const struct SPropValue *p = dav_prop_find(props, t->tz_start_display);
+	struct TimeZoneDefinition *def;
+
+	if (!p) p = dav_prop_find(props, t->tz_recur);
+	def = p ? pull_tzdef(mem, &p->value.bin) : NULL;
+	return def ? dav_tz_to_vtimezone(mem, def, tzid) : NULL;
+}
+
+_PUBLIC_ bool dav_cal_unsupported(const struct dav_icomp *m)
+{
+	return m && series_of(m) == SER_UNSUPPORTED;
+}

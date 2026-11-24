@@ -742,7 +742,8 @@ time_t dav_etag_time(struct dav_context *ctx, const char *norm, const char *etag
 	return when;
 }
 
-enum mapistore_error dav_item_put(struct dav_context *ctx, uint64_t mid, const char *href, const char *etag, struct dav_card *card)
+enum mapistore_error dav_item_put(struct dav_context *ctx, uint64_t mid, const char *href, const char *etag, struct dav_card *card,
+				  struct dav_ical *ical)
 {
 	struct indexing_context	*ictx = ctx->ictx;
 	TALLOC_CTX		*tmp = talloc_new(NULL);
@@ -769,6 +770,7 @@ enum mapistore_error dav_item_put(struct dav_context *ctx, uint64_t mid, const c
 	if (ret == MAPISTORE_SUCCESS && (it = item_find(ctx, norm, NULL))) {
 		item_drop_card(ctx, it);
 		it->card = talloc_steal(ctx, card);
+		it->ical = talloc_steal(ctx, ical);
 		deleted_remove(ctx, mid);
 	}
 	talloc_free(tmp);
@@ -936,7 +938,7 @@ static enum mapistore_error open_folder(void *parent, TALLOC_CTX *mem_ctx, uint6
 	return MAPISTORE_SUCCESS;
 }
 
-/* A contacts folder Outlook creates under Contacts is a new address book (books are flat). */
+/* A folder Outlook creates under Contacts (Calendar) is a new address book (calendar); books are flat. */
 static enum mapistore_error create_folder(void *parent, TALLOC_CTX *mem_ctx, uint64_t fid, struct SRow *row, void **childp)
 {
 	struct dav_folder	*p = parent, *f;
@@ -951,8 +953,8 @@ static enum mapistore_error create_folder(void *parent, TALLOC_CTX *mem_ctx, uin
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
 	klass = row_string(row, PidTagContainerClass, PR_CONTAINER_CLASS);
-	/* shortcut: no calendar is made from Outlook yet; the calendar write path (M6 slice 2 Task 8) adds it */
-	if (!is_personal(p->ctx) || p->ctx->kind != DAV_KIND_CONTACTS || (klass && strcmp(klass, "IPF.Contact") != 0)) {
+	if (!is_personal(p->ctx) ||
+	    (klass && strcmp(klass, p->ctx->kind == DAV_KIND_CALENDAR ? "IPF.Appointment" : "IPF.Contact") != 0)) {
 		return MAPISTORE_ERR_DENIED;
 	}
 	name = row_string(row, PidTagDisplayName, PR_DISPLAY_NAME);
@@ -961,7 +963,7 @@ static enum mapistore_error create_folder(void *parent, TALLOC_CTX *mem_ctx, uin
 	}
 	ictx = p->ctx->ictx;
 	seg = GUID_string(mem_ctx, &g);
-	uri = seg ? talloc_asprintf(mem_ctx, DAV_CONTACTS_URI "%s/", seg) : NULL;
+	uri = seg ? talloc_asprintf(mem_ctx, "%s%s/", kind_uri(p->ctx->kind), seg) : NULL;
 	if (!uri) {
 		return MAPISTORE_ERR_NO_MEMORY;
 	}
@@ -970,7 +972,7 @@ static enum mapistore_error create_folder(void *parent, TALLOC_CTX *mem_ctx, uin
 	f = ret == MAPISTORE_SUCCESS ? book_folder(mem_ctx, p->ctx, seg, false) : NULL;
 	h = f ? dav_context_http(f->ctx, mem_ctx) : NULL;
 	ret = ret != MAPISTORE_SUCCESS ? ret : !f ? MAPISTORE_ERR_NO_MEMORY : !h ? MAPISTORE_ERR_CONN_REFUSED
-	      : dav_mkcol_book(h, DAV_KIND_CONTACTS, f->ctx->book_href, name);
+	      : dav_mkcol_book(h, p->ctx->kind, f->ctx->book_href, name);
 	talloc_free(h);
 	if (ret != MAPISTORE_SUCCESS) {
 		if (f && ictx->del_fmid) ictx->del_fmid(ictx, p->ctx->username, fid, MAPISTORE_PERMANENT_DELETE);
@@ -1096,7 +1098,8 @@ static enum mapistore_error remove_card(struct dav_folder *f, uint64_t mid, cons
 		ret = item_reissue(ctx, tmp, norm, mid);
 	} else if (ret == MAPISTORE_SUCCESS || ret == MAPISTORE_ERR_NOT_FOUND) {
 		/* a tombstone: every other client of the user learns the deletion too */
-		if (dav_fp_tombstone(ctx->fp, ctx->username, norm) != MAPISTORE_SUCCESS) {
+		if (dav_fp_tombstone(ctx->fp, ctx->username, norm) != MAPISTORE_SUCCESS ||
+		    dav_fp_delete_overrides(ctx->fp, ctx->username, norm) != MAPISTORE_SUCCESS) {
 			OC_DEBUG(1, "DAV backend: tombstone of %s not kept\n", norm);
 		}
 		dav_context_resync(ctx);

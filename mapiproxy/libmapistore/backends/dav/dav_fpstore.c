@@ -223,6 +223,39 @@ enum mapistore_error dav_fp_put(struct dav_fpstore *s, const char *user, const c
 	return ret;
 }
 
+static size_t override_base(const char *href);
+
+enum mapistore_error dav_fp_delete_overrides(struct dav_fpstore *s, const char *user, const char *href)
+{
+	TALLOC_CTX		*tmp;
+	const char		*eu, *eh;
+	char			*sql;
+	struct fp_row		*r, *next;
+	enum mapistore_error	ret;
+	size_t			n;
+
+	if (!s || !user || !href) return MAPISTORE_ERR_INVALID_PARAMETER;
+	if (!s->conn) {
+		n = strlen(href);
+		for (r = s->rows; r; r = next) {
+			next = r->next;
+			if (strcmp(r->user, user) || override_base(r->href) != n || strncmp(r->href, href, n)) continue;
+			DLIST_REMOVE(s->rows, r);
+			talloc_free(r);
+		}
+		return MAPISTORE_SUCCESS;
+	}
+	tmp = talloc_new(NULL);
+	eu = tmp ? _sql(tmp, user) : NULL;
+	eh = tmp ? _sql(tmp, href) : NULL;
+	/* exactly "<href>#YYYYMMDDTHHMMSSZ": an item named "<href>#..." is not one */
+	sql = eu && eh ? talloc_asprintf(tmp, "DELETE FROM " FP_TABLE " WHERE user = '%s' AND LEFT(href, CHAR_LENGTH('%s')) = '%s' "
+					 "AND SUBSTRING(href, CHAR_LENGTH('%s') + 1) REGEXP '^#[0-9]{8}T[0-9]{6}Z$'", eu, eh, eh, eh) : NULL;
+	ret = !sql ? MAPISTORE_ERR_NO_MEMORY : execute_query(s->conn, sql) == MYSQL_SUCCESS ? MAPISTORE_SUCCESS : MAPISTORE_ERR_DATABASE_OPS;
+	talloc_free(tmp);
+	return ret;
+}
+
 enum mapistore_error dav_fp_delete(struct dav_fpstore *s, const char *user, const char *href)
 {
 	TALLOC_CTX		*tmp;
@@ -245,7 +278,7 @@ enum mapistore_error dav_fp_delete(struct dav_fpstore *s, const char *user, cons
 			DLIST_REMOVE(s->versions, v);
 			talloc_free(v);
 		}
-		return MAPISTORE_SUCCESS;
+		return dav_fp_delete_overrides(s, user, href);
 	}
 	tmp = talloc_new(NULL);
 	eu = tmp ? _sql(tmp, user) : NULL;
@@ -257,7 +290,7 @@ enum mapistore_error dav_fp_delete(struct dav_fpstore *s, const char *user, cons
 		ret = !sql ? MAPISTORE_ERR_NO_MEMORY : execute_query(s->conn, sql) == MYSQL_SUCCESS ? MAPISTORE_SUCCESS : MAPISTORE_ERR_DATABASE_OPS;
 	}
 	talloc_free(tmp);
-	return ret;
+	return ret == MAPISTORE_SUCCESS ? dav_fp_delete_overrides(s, user, href) : ret;
 }
 
 enum { NOT_MEMBER, LIVE, GONE, PART_GONE };

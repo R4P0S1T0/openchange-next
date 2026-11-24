@@ -58,12 +58,25 @@ enum mapistore_error dav_cal_get_exception_prop(TALLOC_CTX *, const struct dav_i
 void dav_cal_props_to_fields(TALLOC_CTX *, struct SRow *, const struct dav_cal_tags *, const struct dav_ical *base,
 			     char *values[DAV_C_COUNT], bool present[DAV_C_COUNT]);
 
+/* "BEGIN:VTIMEZONE..END:VTIMEZONE\r\n" of the zone Outlook sent (*tzid its TZID); NULL when it sent none. */
+char *dav_cal_vtimezone(TALLOC_CTX *, struct SRow *, const struct dav_cal_tags *, const char **tzid);
+/* A series Outlook cannot show (its times and rule are not Outlook's to change). */
+bool dav_cal_unsupported(const struct dav_icomp *master);
+
 struct dav_cal_attendee {
 	char		*name, *email;
 	uint32_t	type;	/* MAPI_TO (required), MAPI_CC (optional) */
 };
 /* The ATTENDEE lines of the master, in order. */
 struct dav_cal_attendee *dav_cal_attendees(TALLOC_CTX *, const struct dav_ical *, size_t *n);
+
+/* An exception as Outlook's write has it: an entry of dav_cal_merge's list. */
+struct dav_cal_override {
+	int64_t	rid;			/* UTC FILETIME of the occurrence's original start: its RECURRENCE-ID */
+	bool	removed;		/* no longer an exception in Outlook's pattern */
+	char	*values[DAV_C_COUNT];	/* what its embedded message set (present), as dav_cal_props_to_fields gives them */
+	bool	present[DAV_C_COUNT];
+};
 
 /* UID <-> PidLidGlobalObjectId ([MS-OXOCAL] 2.2.1.27, vCal-Uid: [MS-OXCICAL] 2.1.3.1.1.20.26) */
 struct Binary_r *dav_cal_goid(TALLOC_CTX *, const char *uid);

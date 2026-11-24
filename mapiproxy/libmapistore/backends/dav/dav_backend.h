@@ -26,6 +26,7 @@
 #define DAV_CALENDAR_URI DAV_NAMESPACE "calendar/"
 
 struct dav_ical;
+struct dav_exc_write;
 
 enum dav_kind { DAV_KIND_CONTACTS, DAV_KIND_CALENDAR };
 
@@ -129,6 +130,14 @@ struct dav_message {
 	struct dav_icomp	**exc;		/* the override VEVENT of each ExceptionInfo, in its order */
 	bool			exc_read;
 	struct dav_icomp	*ovr;		/* an exception's embedded message: its override VEVENT (in ical) */
+	/* an exception's embedded message Outlook writes: its series, and the occurrence (attachment of a new one) */
+	struct dav_message	*series;
+	struct dav_attachment	*att;
+	int64_t			rid;
+	/* a series: the exceptions Outlook saved since its last save, and the attachments it created */
+	struct dav_exc_write	*exc_w;
+	size_t			nexc_w;
+	uint32_t		nnew_att;
 };
 
 struct dav_attachment {
@@ -167,8 +176,9 @@ char *dav_item_uri(TALLOC_CTX *, struct dav_context *, const char *norm);
 void *dav_change_value(TALLOC_CTX *, struct dav_context *, const char *uri, const char *state, enum MAPITAGS);
 /* When the card at norm reached this version: the first time this process saw its ETag. */
 time_t dav_etag_time(struct dav_context *, const char *norm, const char *etag);
-/* After a PUT of the card of mid at href: the item list and the indexing follow (a new href takes the MID). */
-enum mapistore_error dav_item_put(struct dav_context *, uint64_t mid, const char *href, const char *etag, struct dav_card *);
+/* After a PUT of the card (event) of mid at href: the item list and the indexing follow (a new href takes the MID). */
+enum mapistore_error dav_item_put(struct dav_context *, uint64_t mid, const char *href, const char *etag, struct dav_card *,
+				  struct dav_ical *);
 /* The state at uri is Outlook's change (its keys), or a merge of it (a server change whose PCL includes it).
    Without keys (a save of an opened message) Outlook's change gets a number of its own; *held: the change
    Outlook now holds when the stored state is a later merge, else 0. */
@@ -205,6 +215,23 @@ enum mapistore_error dav_merge(TALLOC_CTX *, struct dav_card *server, const char
 			       const bool outlook_present[DAV_F_COUNT], const uint64_t base[DAV_F_COUNT],
 			       time_t outlook_time, time_t server_time, const uint8_t *key, size_t key_len,
 			       const char *today);
+
+/* For a field whose values differ: -1 keep the server's, 1 take Outlook's, 2 / -2 both changed it and Outlook's /
+   the server's edit wins (the most recent; a tie keeps the stored one). No base: both changed. */
+int dav_merge_decide(uint64_t base, bool has_base, uint64_t outlook_fp, uint64_t server_fp, time_t outlook_time,
+		     time_t server_time);
+/* An override's fingerprint (the "#" rows): over "<field>=<value>\n" of each field it has; v NULL: no override. */
+uint64_t dav_cal_override_fp(const uint8_t *key, size_t key_len, char *const *v);
+/* Outlook's write into the server's event: master fields as dav_merge does (losers as "[today conflito] <label>: <value>"
+   lines in DESCRIPTION); each override is one field, ovr[i] against the server's at its RECURRENCE-ID, base_ovr_fp[i] its
+   "#" row (0: none); a rule change on one side and an occurrence change on the other are decided once by time.
+   SEQUENCE + 1 when the time or the rule changed; DTSTAMP and LAST-MODIFIED when anything did.
+   locked: fields (1 << enum dav_cfield) Outlook may not change: MAPISTORE_ERR_DENIED, nothing written. */
+enum mapistore_error dav_cal_merge(TALLOC_CTX *, struct dav_ical *server, const char *outlook[DAV_C_COUNT],
+				   const bool present[DAV_C_COUNT], const uint64_t base[DAV_C_COUNT],
+				   struct dav_cal_override *ovr, size_t n_ovr, const uint64_t *base_ovr_fp,
+				   time_t outlook_time, time_t server_time, const uint8_t *key, size_t key_len,
+				   const char *today, unsigned locked);
 
 /* dav_cred.c: per-user password, reference counted by sessions. The result of get is valid only until the
    next dav_cred_set or dav_cred_forget of that user: fetch it for each HTTP client, never keep it. */
