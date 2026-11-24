@@ -238,6 +238,15 @@ static char *local_tzid(TALLOC_CTX *mem, int64_t t_ft)
 	return talloc_asprintf(mem, "UTC%+03ld:%02ld", off / 3600, labs(off % 3600) / 60);
 }
 
+static char *local_day(TALLOC_CTX *mem, int64_t t_ft)
+{
+	time_t t = (time_t)(t_ft / FT_SEC - FT_EPOCH);
+	struct tm tm;
+
+	if (!localtime_r(&t, &tm)) return NULL;
+	return talloc_asprintf(mem, "%04d%02d%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+}
+
 static char *local_zone_text(TALLOC_CTX *mem, int64_t t_ft)
 {
 	time_t t = (time_t)(t_ft / FT_SEC - FT_EPOCH);
@@ -612,7 +621,7 @@ static void set_rule(struct dav_icomp *m, const char *value)
 {
 	TALLOC_CTX *tmp = talloc_new(NULL);
 	char *copy = value ? talloc_strdup(tmp, value) : NULL, *save = NULL, *line;
-	struct dav_line *want[3][32];	/* shortcut: 32 lines per name; EXDATE lists beyond that are ignored */
+	struct dav_line **want[3] = { NULL, NULL, NULL };
 	unsigned k, i, nwant[3] = { 0, 0, 0 };
 
 	for (line = copy ? strtok_r(copy, "\n", &save) : NULL; line; line = strtok_r(NULL, "\n", &save)) {
@@ -620,7 +629,11 @@ static void set_rule(struct dav_icomp *m, const char *value)
 		if (!l) continue;
 		dav_line_parse(tmp, l, line, strlen(line), line, strlen(line));
 		for (k = 0; k < 3 && strcasecmp(l->name, rule_names[k]) != 0; k++) ;
-		if (k < 3 && nwant[k] < 32) want[k][nwant[k]++] = l;
+		if (k < 3) {
+			want[k] = talloc_realloc(tmp, want[k], struct dav_line *, nwant[k] + 1);
+			if (!want[k]) { talloc_free(tmp); return; }	/* no memory: change nothing more */
+			want[k][nwant[k]++] = l;
+		}
 	}
 	for (k = 0; k < 3; k++) {
 		for (i = 0; i < nwant[k]; i++) {
@@ -925,11 +938,9 @@ _PUBLIC_ void dav_cal_props_to_fields(TALLOC_CTX *mem, struct SRow *props, const
 			} else if (have_b) {
 				sd = dav_tz_local(mem, base, NULL, st, true);
 				ed = dav_tz_local(mem, base, NULL, en, true);
-			} else {
-				sd = dav_tz_local(mem, NULL, NULL, st, false);
-				ed = dav_tz_local(mem, NULL, NULL, en, false);
-				if (sd) sd[8] = '\0';
-				if (ed) ed[8] = '\0';
+			} else {	/* a new item with no zone: the server's day, as dav_tz_utc reads a DATE */
+				sd = local_day(mem, st);
+				ed = local_day(mem, en);
 			}
 			if (sd && (!ed || strcmp(ed, sd) <= 0)) ed = date_add(mem, sd, 1);
 			if (sd && ed) values[DAV_C_WHEN] = talloc_asprintf(mem, "%s/%s//date", sd, ed);

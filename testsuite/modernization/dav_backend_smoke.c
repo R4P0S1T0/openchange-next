@@ -3529,6 +3529,45 @@ static int test_cal_fix_round1(void)
     return 0;
 }
 
+static int test_cal_fix_round2(void)
+{
+    char *text = talloc_strdup(root, "BEGIN:VEVENT\r\nUID:ex\r\nDTSTART;TZID=" SP ":20261101T090000\r\nRRULE:FREQ=DAILY\r\n"), *out, *rule, *v[DAV_C_COUNT];
+    struct dav_ical *ic;
+    struct SPropValue p[3] = { { .ulPropTag = cal_tags.start_whole }, { .ulPropTag = cal_tags.end_whole }, { .ulPropTag = cal_tags.sub_type } };
+    struct SRow r = { .cValues = 3, .lpProps = p };
+    bool pr[DAV_C_COUNT];
+    int i;
+    /* 40 EXDATE lines, one each as SOGo writes them; a write that changes only the RRULE keeps every one */
+    for (i = 0; i < 40; i++) text = talloc_asprintf_append(text, "EXDATE;TZID=" SP ":202611%02dT0\r\n 90000\r\n", i % 28 + 1);
+    text = talloc_asprintf_append(text, "END:VEVENT\r\n");
+    CHECK((ic = cal_ical(text)));
+    rule = dav_cfield_get(root, ic, dav_ical_master(ic), DAV_C_RULE);
+    CHECK(rule && !strncmp(rule, "RRULE:FREQ=DAILY\n", 17));
+    CHECK((rule = talloc_asprintf(root, "RRULE:FREQ=DAILY;COUNT=99%s", rule + 16)));
+    dav_cfield_set(ic, dav_ical_master(ic), DAV_C_RULE, rule);
+    out = talloc_asprintf(root, "%s", dav_ical_render(root, ic));
+    {
+        char *a;
+        CHECK(strstr(out, "COUNT=99") != NULL);
+        for (i = 0; i < 40; i++) {
+            char *l = talloc_asprintf(root, "EXDATE;TZID=" SP ":202611%02dT0\r\n 90000\r\n", i % 28 + 1);
+            CHECK(strstr(out, l));
+        }
+        i = 0;
+        for (a = out; (a = strstr(a, "EXDATE;")); a++) i++;
+        CHECK(i == 40);
+    }
+    /* a new all-day item (no base, no zone from Outlook): the server's day, also east of UTC */
+    set_tz("<+05>-5");
+    p[0].value.ft = *ft_new_for_test(ft_utc(2026, 12, 24, 19, 0));	/* 2026-12-25 00:00 at +05 */
+    p[1].value.ft = *ft_new_for_test(ft_utc(2026, 12, 25, 19, 0));
+    p[2].value.b = 1;
+    dav_cal_props_to_fields(root, &r, &cal_tags, NULL, v, pr);
+    CHECK(pr[DAV_C_WHEN] && !strcmp(v[DAV_C_WHEN], "20261225/20261226//date"));
+    set_tz(NULL);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -3572,7 +3611,7 @@ int main(int argc, char **argv)
         || test_cal_props_single() || test_cal_props_all_day_three_days() || test_cal_props_series()
         || test_cal_props_unsupported_series() || test_cal_props_invite() || test_cal_goid_roundtrip() || test_cal_is_user()
         || test_cal_busy_table() || test_cal_alarm_only_display_mapped() || test_cal_fields_roundtrip()
-        || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule() || test_cal_fix_round1()
+        || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule() || test_cal_fix_round1() || test_cal_fix_round2()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()) { fake_stop(); return 1; }
     printf("dav backend smoke: ok\n");
     talloc_free(root);
