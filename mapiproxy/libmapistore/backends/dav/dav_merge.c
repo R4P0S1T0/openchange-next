@@ -494,7 +494,7 @@ enum mapistore_error dav_cal_merge(TALLOC_CTX *mem_ctx, struct dav_ical *server,
 	struct dav_icomp		*m = dav_ical_master(server), **all, **match = NULL;
 	struct AppointmentRecurrencePattern *arp;
 	struct ovr_merge		*om;
-	char				*sv[DAV_C_COUNT], *notes = NULL, *before, *orig_rule, *orig_when, *label, now[20];
+	char				*sv[DAV_C_COUNT], *notes = NULL, *before, *orig_rule, *orig_when, *new_rule, *label, now[20];
 	int				d[DAV_C_COUNT], f;
 	bool				o_rule, s_rule, o_ovr = false, s_ovr = false, cross, rule_wins = false;
 	size_t				i, j, nall, nmatch = 0;
@@ -518,7 +518,11 @@ enum mapistore_error dav_cal_merge(TALLOC_CTX *mem_ctx, struct dav_ical *server,
 		if (!present[f] || same(sv[f], outlook[f])) continue;
 		d[f] = dav_merge_decide(base ? base[f] : 0, base != NULL, dav_fp(key, key_len, DAV_C_FP_ID(f), outlook[f]),
 					dav_fp(key, key_len, DAV_C_FP_ID(f), sv[f]), outlook_time, server_time);
-		if (by_outlook(d[f]) && (locked & (1u << f))) goto denied;
+		if (locked & (1u << f)) {
+			/* refused only when Outlook's value would be written; the server's winning anyway is no write */
+			if (d[f] == 1 || d[f] == 2) goto denied;
+			d[f] = -1;
+		}
 	}
 	for (i = 0; i < n_ovr; i++) {
 		struct ovr_merge	*o = &om[i];
@@ -549,7 +553,9 @@ enum mapistore_error dav_cal_merge(TALLOC_CTX *mem_ctx, struct dav_ical *server,
 			o->d = o->s ? dav_merge_decide(0, false, ofp, sfp, outlook_time, server_time) : 1;
 		}
 		for (f = 0; by_outlook(o->d) && f < DAV_C_COUNT; f++) {
-			if ((locked & (1u << f)) && !same(o->ov[f], o->s ? o->sv[f] : o->dv[f])) goto denied;
+			if (!(locked & (1u << f)) || same(o->ov[f], o->s ? o->sv[f] : o->dv[f])) continue;
+			if (o->d == -2) o->d = -1;	/* the server's wins: nothing of Outlook's written, no line */
+			else goto denied;
 		}
 	}
 
@@ -596,8 +602,11 @@ enum mapistore_error dav_cal_merge(TALLOC_CTX *mem_ctx, struct dav_ical *server,
 		}
 		stamp(o->s, now);
 	}
-	/* a new rule: occurrences it no longer has go (as Outlook drops them) */
-	if (!same(dav_cfield_get(tmp, server, m, DAV_C_RULE), orig_rule)) {
+	/* a rule other than the one Outlook was shown (changed now, or by the server since): occurrences it no longer has
+	   go, as Outlook drops them */
+	new_rule = dav_cfield_get(tmp, server, m, DAV_C_RULE);
+	if (!same(new_rule, orig_rule) || (cross && rule_wins) ||
+	    (base && present[DAV_C_RULE] && dav_fp(key, key_len, DAV_C_FP_ID(DAV_C_RULE), new_rule) != base[DAV_C_RULE])) {
 		enum mapistore_error rc = dav_recur_exceptions(tmp, server, &arp, &match);
 
 		if (rc == MAPISTORE_SUCCESS) nmatch = arp->ExceptionCount;
@@ -612,7 +621,7 @@ enum mapistore_error dav_cal_merge(TALLOC_CTX *mem_ctx, struct dav_ical *server,
 			if (j < nmatch) continue;
 			/* the losing side's own changes to it, as conflict lines */
 			for (j = 0; cross && rule_wins && j < n_ovr && ovr[j].rid != rid; j++);
-			if (cross && rule_wins && j < n_ovr && (o_rule ? by_server(om[j].d) : by_outlook(om[j].d)) &&
+			if (cross && rule_wins && j < n_ovr && om[j].d == (o_rule ? -1 : 1) &&
 			    !occurrence_notes(tmp, &notes, today, server, occurrence_label(tmp, server, m, rid),
 					      o_rule ? om[j].sv : om[j].ov, om[j].dv)) goto nomem;
 			dav_icomp_remove_child(server->root, all[i]);
