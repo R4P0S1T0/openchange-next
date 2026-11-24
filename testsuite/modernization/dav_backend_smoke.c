@@ -26,6 +26,7 @@
 #include "dav_vcard.h"
 #include "dav_ical.h"
 #include "dav_tz.h"
+#include "dav_recur.h"
 #include "dav_map.h"
 #include "dav_http.h"
 #include "dav_fpstore.h"
@@ -2625,6 +2626,341 @@ static int test_tz_all_day_no_shift(void)
     return 0;
 }
 
+/* Recurrence: series in Sao Paulo (no DST today) unless a fixture says otherwise */
+#define SP "America/Sao_Paulo"
+#define SPT ";TZID=America/Sao_Paulo:"
+
+static uint32_t mins(int y, int mo, int d, int h, int mi)
+{
+    return (uint32_t)(ft_utc(y, mo, d, h, mi) / 600000000LL);
+}
+
+static char *series_text(const char *master, const char *more)
+{
+    return talloc_asprintf(root, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:" SP "\r\n"
+                           "BEGIN:STANDARD\r\nTZOFFSETFROM:-0300\r\nTZOFFSETTO:-0300\r\nDTSTART:19700101T000000\r\n"
+                           "END:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:r1\r\nSUMMARY:Serie\r\n%s"
+                           "BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n%sEND:VCALENDAR\r\n",
+                           master, more ? more : "");
+}
+
+static struct AppointmentRecurrencePattern *arp_of(const struct dav_ical *ic, struct Binary_r **blob)
+{
+    struct AppointmentRecurrencePattern *arp;
+    if (dav_recur_to_mapi(root, ic, &arp) != MAPISTORE_SUCCESS) return NULL;
+    if (!(*blob = set_AppointmentRecurrencePattern(root, arp))) return NULL;
+    return get_AppointmentRecurrencePattern(root, *blob);
+}
+
+/* every RRULE and EXDATE value of the master, in order, ";"-joined */
+static char *rule_text(const struct dav_ical *ic)
+{
+    struct dav_icomp *m = dav_ical_master(ic);
+    char *out = talloc_strdup(root, "");
+    struct dav_line *l;
+    unsigned i;
+    if ((l = dav_icomp_find(m, "RRULE", 0))) out = talloc_asprintf_append(out, "%s|", l->value);
+    for (i = 0; (l = dav_icomp_find(m, "EXDATE", i)); i++) {
+        size_t k;
+        for (k = 0; k < l->nparams; k++) out = talloc_asprintf_append(out, "%s:", l->params[k]);
+        out = talloc_asprintf_append(out, "%s|", l->value);
+    }
+    return out;
+}
+
+/* ics → blob → ics (RRULE/EXDATE text equal) and blob → ics → blob (bytes equal) */
+static struct AppointmentRecurrencePattern *recur_roundtrip(const char *text, const char *tzid)
+{
+    struct dav_ical *ic = dav_ical_parse(root, text, strlen(text)), *copy = dav_ical_parse(root, text, strlen(text));
+    struct AppointmentRecurrencePattern *arp, *arp2;
+    struct Binary_r *b1, *b2;
+    int64_t *starts;
+    size_t n;
+    char *out;
+
+    if (!ic || !copy || !dav_recur_supported(dav_ical_master(ic)) || !(arp = arp_of(ic, &b1))) {
+        fprintf(stderr, "recur: no blob for\n%s", text);
+        return NULL;
+    }
+    /* the object's own blob back onto it: not one byte changes */
+    if (dav_recur_from_mapi(root, ic, arp, tzid, &starts, &n) != MAPISTORE_SUCCESS
+        || strcmp((out = dav_ical_render(root, ic)), text) != 0) {
+        fprintf(stderr, "recur: own blob changed the object\n");
+        return NULL;
+    }
+    while (dav_icomp_find(dav_ical_master(copy), "EXDATE", 0)) dav_icomp_remove(dav_ical_master(copy), "EXDATE", 0);
+    dav_icomp_remove(dav_ical_master(copy), "RRULE", 0);
+    if (dav_recur_from_mapi(root, copy, arp, tzid, &starts, &n) != MAPISTORE_SUCCESS
+        || strcmp(rule_text(copy), rule_text(ic)) != 0) {
+        fprintf(stderr, "recur: rule text\n want %s\n got  %s\n", rule_text(ic), rule_text(copy));
+        return NULL;
+    }
+    if (!(arp2 = arp_of(copy, &b2)) || b1->cb != b2->cb || memcmp(b1->lpb, b2->lpb, b1->cb) != 0) {
+        fprintf(stderr, "recur: blob bytes differ after blob → ics → blob\n");
+        return NULL;
+    }
+    return arp;
+}
+
+static struct AppointmentRecurrencePattern *recur_of(const char *master, const char *more)
+{
+    return recur_roundtrip(series_text(master, more), SP);
+}
+
+static int test_recur_daily_count(void)
+{
+    struct AppointmentRecurrencePattern *a = recur_of("DTSTART" SPT "20261102T090000\r\nDTEND" SPT "20261102T100000\r\n"
+                                                      "RRULE:FREQ=DAILY;COUNT=5\r\n", NULL);
+    struct RecurrencePattern *p;
+    CHECK(a);
+    p = &a->RecurrencePattern;
+    CHECK(p->RecurFrequency == RecurFrequency_Daily && p->PatternType == PatternType_Day && p->Period == 1440);
+    CHECK(p->EndType == END_AFTER_N_OCCURRENCES && p->OccurrenceCount == 5);
+    CHECK(p->StartDate == mins(2026, 11, 2, 0, 0) && p->EndDate == mins(2026, 11, 6, 0, 0));
+    CHECK(p->FirstDateTime == p->StartDate % 1440 && p->DeletedInstanceCount == 0 && p->ModifiedInstanceCount == 0);
+    CHECK(a->StartTimeOffset == 540 && a->EndTimeOffset == 600 && a->ExceptionCount == 0);
+    return 0;
+}
+
+static int test_recur_weekly_mo_we_fr_until(void)
+{
+    struct AppointmentRecurrencePattern *a = recur_of("DTSTART" SPT "20261102T090000\r\nDTEND" SPT "20261102T100000\r\n"
+                                                      "RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20261113T120000Z\r\n", NULL);
+    struct RecurrencePattern *p;
+    CHECK(a);
+    p = &a->RecurrencePattern;
+    CHECK(p->RecurFrequency == RecurFrequency_Weekly && p->PatternType == PatternType_Week && p->Period == 1);
+    CHECK(p->PatternTypeSpecific.WeekRecurrencePattern == (M | W | F));
+    CHECK(p->EndType == END_AFTER_DATE && p->OccurrenceCount == 6 && p->EndDate == mins(2026, 11, 13, 0, 0));
+    CHECK(p->FirstDOW == FirstDOW_Monday);
+    /* "every weekday" as SOGo writes it: Outlook's daily frequency with a week pattern */
+    CHECK((a = recur_of("DTSTART" SPT "20261102T090000\r\nDTEND" SPT "20261102T100000\r\n"
+                        "RRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;COUNT=10\r\n", NULL)));
+    p = &a->RecurrencePattern;
+    CHECK(p->RecurFrequency == RecurFrequency_Daily && p->PatternType == PatternType_Week && p->Period == 1
+          && p->PatternTypeSpecific.WeekRecurrencePattern == (M | Tu | W | Th | F) && p->EndDate == mins(2026, 11, 13, 0, 0));
+    return 0;
+}
+
+static int test_recur_monthly_day_15(void)
+{
+    struct AppointmentRecurrencePattern *a = recur_of("DTSTART" SPT "20261115T090000\r\nDTEND" SPT "20261115T100000\r\n"
+                                                      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;COUNT=3\r\n", NULL);
+    struct RecurrencePattern *p;
+    CHECK(a);
+    p = &a->RecurrencePattern;
+    CHECK(p->RecurFrequency == RecurFrequency_Monthly && p->PatternType == PatternType_Month && p->Period == 1);
+    CHECK(p->PatternTypeSpecific.Day == 15 && p->EndDate == mins(2027, 1, 15, 0, 0));
+    return 0;
+}
+
+static int test_recur_monthly_second_tuesday(void)
+{
+    struct AppointmentRecurrencePattern *a = recur_of("DTSTART" SPT "20261110T090000\r\nDTEND" SPT "20261110T100000\r\n"
+                                                      "RRULE:FREQ=MONTHLY;BYDAY=2TU;COUNT=3\r\n", NULL);
+    struct RecurrencePattern *p;
+    CHECK(a);
+    p = &a->RecurrencePattern;
+    CHECK(p->PatternType == PatternType_MonthNth && p->PatternTypeSpecific.MonthRecurrencePattern.WeekRecurrencePattern == Tu);
+    CHECK(p->PatternTypeSpecific.MonthRecurrencePattern.N == RecurrenceN_Second && p->EndDate == mins(2027, 1, 12, 0, 0));
+    /* the "every weekday" form with BYSETPOS */
+    CHECK((a = recur_of("DTSTART" SPT "20261130T090000\r\nDTEND" SPT "20261130T100000\r\n"
+                        "RRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=2\r\n", NULL)));
+    p = &a->RecurrencePattern;
+    CHECK(p->PatternTypeSpecific.MonthRecurrencePattern.WeekRecurrencePattern == (M | Tu | W | Th | F));
+    CHECK(p->PatternTypeSpecific.MonthRecurrencePattern.N == RecurrenceN_Last && p->EndDate == mins(2026, 12, 31, 0, 0));
+    return 0;
+}
+
+static int test_recur_monthly_last_friday(void)
+{
+    struct AppointmentRecurrencePattern *a = recur_of("DTSTART" SPT "20261127T090000\r\nDTEND" SPT "20261127T100000\r\n"
+                                                      "RRULE:FREQ=MONTHLY;INTERVAL=2;BYDAY=-1FR;COUNT=3\r\n", NULL);
+    struct RecurrencePattern *p;
+    CHECK(a);
+    p = &a->RecurrencePattern;
+    CHECK(p->PatternType == PatternType_MonthNth && p->Period == 2);
+    CHECK(p->PatternTypeSpecific.MonthRecurrencePattern.WeekRecurrencePattern == F);
+    CHECK(p->PatternTypeSpecific.MonthRecurrencePattern.N == RecurrenceN_Last && p->EndDate == mins(2027, 3, 26, 0, 0));
+    return 0;
+}
+
+static int test_recur_yearly(void)
+{
+    struct AppointmentRecurrencePattern *a = recur_of("DTSTART" SPT "20261125T090000\r\nDTEND" SPT "20261125T100000\r\n"
+                                                      "RRULE:FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=25;COUNT=3\r\n", NULL);
+    struct RecurrencePattern *p;
+    CHECK(a);
+    p = &a->RecurrencePattern;
+    CHECK(p->RecurFrequency == RecurFrequency_Yearly && p->PatternType == PatternType_Month && p->Period == 12);
+    CHECK(p->PatternTypeSpecific.Day == 25 && p->EndDate == mins(2028, 11, 25, 0, 0));
+    /* n-th weekday of a month, all day */
+    CHECK((a = recur_of("DTSTART;VALUE=DATE:20261126\r\nDTEND;VALUE=DATE:20261127\r\n"
+                        "RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=4TH;UNTIL=20281123\r\n", NULL)));
+    p = &a->RecurrencePattern;
+    CHECK(p->PatternType == PatternType_MonthNth && p->PatternTypeSpecific.MonthRecurrencePattern.N == RecurrenceN_Fourth);
+    CHECK(p->EndType == END_AFTER_DATE && p->OccurrenceCount == 3 && a->StartTimeOffset == 0 && a->EndTimeOffset == 1440);
+    return 0;
+}
+
+static int test_recur_no_end(void)
+{
+    struct AppointmentRecurrencePattern *a = recur_of("DTSTART" SPT "20261103T090000\r\nDTEND" SPT "20261103T093000\r\n"
+                                                      "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH;WKST=SU\r\n", NULL);
+    struct RecurrencePattern *p;
+    CHECK(a);
+    p = &a->RecurrencePattern;
+    CHECK(p->EndType == END_NEVER_END && p->OccurrenceCount == 10 && p->EndDate == 0x5AE980DF);
+    CHECK(p->Period == 2 && p->FirstDOW == FirstDOW_Sunday && a->EndTimeOffset == 570);
+    return 0;
+}
+
+static int test_recur_exdate_and_override(void)
+{
+    const char *ovr = "BEGIN:VEVENT\r\nUID:r1\r\nRECURRENCE-ID" SPT "20261104T090000\r\nSUMMARY:Movida\r\n"
+                      "DTSTART" SPT "20261105T140000\r\nDTEND" SPT "20261105T150000\r\nEND:VEVENT\r\n";
+    struct AppointmentRecurrencePattern *a = recur_of("DTSTART" SPT "20261102T090000\r\nDTEND" SPT "20261102T100000\r\n"
+                                                      "RRULE:FREQ=DAILY;COUNT=5\r\nEXDATE" SPT "20261103T090000\r\n", ovr);
+    char *t = series_text("DTSTART" SPT "20261102T090000\r\nDTEND" SPT "20261102T100000\r\nRRULE:FREQ=DAILY;COUNT=5\r\n"
+                          "EXDATE" SPT "20261103T090000\r\n", ovr);
+    struct dav_ical *ic = dav_ical_parse(root, t, strlen(t));
+    struct RecurrencePattern *p;
+    struct ExceptionInfo *e;
+    int64_t *starts;
+    size_t n;
+    CHECK(a);
+    p = &a->RecurrencePattern;
+    CHECK(p->DeletedInstanceCount == 2 && p->DeletedInstanceDates[0] == mins(2026, 11, 3, 0, 0)
+          && p->DeletedInstanceDates[1] == mins(2026, 11, 4, 0, 0));
+    CHECK(p->ModifiedInstanceCount == 1 && p->ModifiedInstanceDates[0] == mins(2026, 11, 5, 0, 0));
+    CHECK(a->ExceptionCount == 1);
+    e = &a->ExceptionInfo[0];
+    CHECK(e->StartDateTime == mins(2026, 11, 5, 14, 0) && e->EndDateTime == mins(2026, 11, 5, 15, 0)
+          && e->OriginalStartDate == mins(2026, 11, 4, 9, 0));
+    /* retitled; it has no VALARM where the master has one */
+    CHECK(e->OverrideFlags == (ARO_SUBJECT | ARO_REMINDER) && e->Subject.subjectMsg.msgLength2 == 6
+          && e->Subject.subjectMsg.msgLength == 7 && memcmp(e->Subject.subjectMsg.msg, "Movida", 6) == 0);
+    CHECK(strcmp(a->ExtendedException[0].Subject, "Movida") == 0 && a->ExtendedException[0].StartDateTime == e->StartDateTime);
+    /* the exception Task 8 must keep: its original start, UTC */
+    CHECK(ic && dav_recur_from_mapi(root, ic, a, SP, &starts, &n) == MAPISTORE_SUCCESS);
+    CHECK(n == 1 && starts[0] == ft_utc(2026, 11, 4, 12, 0));
+    CHECK(strcmp(rule_text(ic), "FREQ=DAILY;COUNT=5|TZID=" SP ":20261103T090000|") == 0);
+    return 0;
+}
+
+static int test_recur_override_fields(void)
+{
+    const char *ovr = "BEGIN:VEVENT\r\nUID:r1\r\nRECURRENCE-ID" SPT "20261103T090000\r\nSUMMARY:Serie\r\nLOCATION:Sala 9\r\n"
+                      "TRANSP:TRANSPARENT\r\nDESCRIPTION:outra\r\nDTSTART" SPT "20261103T090000\r\nDTEND" SPT "20261103T100000\r\n"
+                      "BEGIN:VALARM\r\nTRIGGER:-PT30M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+                      "BEGIN:VEVENT\r\nUID:r1\r\nRECURRENCE-ID" SPT "20261104T090000\r\nSUMMARY:Serie\r\n"
+                      "DTSTART" SPT "20261104T090000\r\nDTEND" SPT "20261104T100000\r\nEND:VEVENT\r\n";
+    struct AppointmentRecurrencePattern *a = recur_of("DTSTART" SPT "20261102T090000\r\nDTEND" SPT "20261102T100000\r\n"
+                                                      "RRULE:FREQ=DAILY;COUNT=5\r\n", ovr);
+    struct ExceptionInfo *e;
+    CHECK(a && a->ExceptionCount == 2);
+    e = &a->ExceptionInfo[0];
+    CHECK(e->OverrideFlags == (ARO_LOCATION | ARO_BUSYSTATUS | ARO_REMINDERDELTA | ARO_EXCEPTIONAL_BODY));
+    CHECK(e->Location.locationMsg.msgLength2 == 6 && e->BusyStatus.bStatus == olFree && e->ReminderDelta.rDelta == 30);
+    CHECK(strcmp(a->ExtendedException[0].Location, "Sala 9") == 0);
+    CHECK(a->ExceptionInfo[1].OverrideFlags == ARO_REMINDER && a->ExceptionInfo[1].ReminderSet.rSet == 0);
+    return 0;
+}
+
+static int test_recur_lisbon_dst_series(void)
+{
+    size_t len;
+    char *text = slurp("cal/tz_lisbon.ics", &len), *ovr;
+    struct AppointmentRecurrencePattern *a;
+    struct dav_ical *ic;
+    int k;
+    CHECK(text && (a = recur_roundtrip(text, "Europe/Lisbon")));
+    CHECK(a->StartTimeOffset == 540 && a->RecurrencePattern.StartDate == mins(2026, 3, 23, 0, 0)
+          && a->RecurrencePattern.EndDate == mins(2026, 4, 13, 0, 0));
+    /* each occurrence the blob describes is 09:00 Lisbon: 09:00Z before 2026-03-29, 08:00Z after */
+    for (k = 0; k < 4; k++) {
+        uint32_t m = a->RecurrencePattern.StartDate + k * 7 * 1440 + a->StartTimeOffset;
+        int64_t local_ft = (int64_t)m * 600000000LL;
+        time_t t = (time_t)(local_ft / 10000000LL - 11644473600LL);
+        struct tm tm;
+        char *v;
+        CHECK(gmtime_r(&t, &tm));
+        v = talloc_asprintf(root, "DTSTART;TZID=Europe/Lisbon:%04d%02d%02dT%02d%02d00", tm.tm_year + 1900, tm.tm_mon + 1,
+                            tm.tm_mday, tm.tm_hour, tm.tm_min);
+        CHECK(tm.tm_hour == 9 && utc_of(ical_file("cal/tz_lisbon.ics"), v) == ft_utc(2026, 3, 23 + 7 * k, k ? 8 : 9, 0));
+    }
+    /* an override after the change, its RECURRENCE-ID written in UTC by another client */
+    ovr = talloc_asprintf(root, "%.*sBEGIN:VEVENT\r\nUID:x\r\nRECURRENCE-ID:20260406T080000Z\r\nSUMMARY:Weekly Lisboa\r\n"
+                          "DTSTART;TZID=Europe/Lisbon:20260406T100000\r\nDTEND;TZID=Europe/Lisbon:20260406T110000\r\n"
+                          "END:VEVENT\r\nEND:VCALENDAR\r\n", (int)(len - strlen("END:VCALENDAR\r\n")), text);
+    CHECK((ic = dav_ical_parse(root, ovr, strlen(ovr))) && dav_recur_to_mapi(root, ic, &a) == MAPISTORE_SUCCESS);
+    CHECK(a->ExceptionCount == 1 && a->ExceptionInfo[0].OriginalStartDate == mins(2026, 4, 6, 9, 0)
+          && a->ExceptionInfo[0].StartDateTime == mins(2026, 4, 6, 10, 0) && a->ExceptionInfo[0].OverrideFlags == 0);
+    return 0;
+}
+
+static int test_recur_unsupported(void)
+{
+    static const char *const bad[] = {
+        "RRULE:FREQ=DAILY;COUNT=2\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\n",
+        "RRULE:FREQ=DAILY;COUNT=2\r\nRDATE" SPT "20261120T090000\r\n",
+        "RRULE:FREQ=DAILY;BYHOUR=9,15\r\n", "RRULE:FREQ=DAILY;BYMINUTE=0,30\r\n", "RRULE:FREQ=DAILY;BYSECOND=1\r\n",
+        "RRULE:FREQ=HOURLY\r\n", "RRULE:FREQ=MINUTELY\r\n", "RRULE:FREQ=SECONDLY\r\n",
+        "RRULE:FREQ=MONTHLY;BYDAY=TU;BYSETPOS=5\r\n", "RRULE:FREQ=MONTHLY;BYDAY=TU;BYSETPOS=1,3\r\n",
+        "RRULE:FREQ=MONTHLY;BYDAY=TU;BYSETPOS=-2\r\n", "RRULE:FREQ=MONTHLY;BYMONTHDAY=1;BYSETPOS=1\r\n",
+        "RRULE:FREQ=MONTHLY;BYMONTHDAY=1,15\r\n", "RRULE:FREQ=MONTHLY;BYDAY=1MO,3MO\r\n", "RRULE:FREQ=YEARLY;BYWEEKNO=20\r\n",
+        "RRULE:FREQ=YEARLY;BYMONTH=1,7\r\n", "RRULE:FREQ=MONTHLY;BYDAY=5FR\r\n", "RRULE:garbage\r\n", "",
+    };
+    struct dav_ical *ic;
+    size_t i;
+    for (i = 0; i < sizeof bad / sizeof *bad; i++) {
+        char *t = series_text(talloc_asprintf(root, "DTSTART" SPT "20261102T090000\r\n%s", bad[i]), NULL);
+        struct AppointmentRecurrencePattern *a;
+        CHECK((ic = dav_ical_parse(root, t, strlen(t))));
+        if (dav_recur_supported(dav_ical_master(ic)) || dav_recur_to_mapi(root, ic, &a) == MAPISTORE_SUCCESS) {
+            fprintf(stderr, "recur: accepted %s", bad[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int test_recur_orphan_override(void)
+{
+    const char *ovr = "BEGIN:VEVENT\r\nUID:r1\r\nRECURRENCE-ID" SPT "20261103T100000\r\nSUMMARY:Velha\r\n"
+                      "DTSTART" SPT "20261103T100000\r\nDTEND" SPT "20261103T110000\r\nEND:VEVENT\r\n"
+                      "BEGIN:VEVENT\r\nUID:r1\r\nRECURRENCE-ID" SPT "20261201T090000\r\nSUMMARY:Depois\r\n"
+                      "DTSTART" SPT "20261201T090000\r\nDTEND" SPT "20261201T100000\r\nEND:VEVENT\r\n";
+    char *t = series_text("DTSTART" SPT "20261102T090000\r\nDTEND" SPT "20261102T100000\r\nRRULE:FREQ=DAILY;COUNT=5\r\n", ovr);
+    struct dav_ical *ic = dav_ical_parse(root, t, strlen(t));
+    struct AppointmentRecurrencePattern *a;
+    CHECK(ic && dav_recur_to_mapi(root, ic, &a) == MAPISTORE_SUCCESS);
+    CHECK(a->ExceptionCount == 0 && a->RecurrencePattern.DeletedInstanceCount == 0
+          && a->RecurrencePattern.ModifiedInstanceCount == 0);
+    CHECK(strcmp(dav_ical_render(root, ic), t) == 0);
+    return 0;
+}
+
+static int test_recur_daily_since_2010_fast(void)
+{
+    const char *ovr = "BEGIN:VEVENT\r\nUID:r1\r\nRECURRENCE-ID" SPT "20261104T090000\r\nSUMMARY:Hoje nao\r\n"
+                      "DTSTART" SPT "20261104T110000\r\nDTEND" SPT "20261104T120000\r\nEND:VEVENT\r\n";
+    char *t = series_text("DTSTART" SPT "20100104T090000\r\nDTEND" SPT "20100104T100000\r\nRRULE:FREQ=DAILY\r\n", ovr);
+    struct dav_ical *ic = dav_ical_parse(root, t, strlen(t));
+    struct AppointmentRecurrencePattern *a;
+    struct timespec t0, t1;
+    long ms;
+    CHECK(ic);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    CHECK(dav_recur_to_mapi(root, ic, &a) == MAPISTORE_SUCCESS);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    CHECK(ms < 50);
+    CHECK(a->RecurrencePattern.EndType == END_NEVER_END && a->ExceptionCount == 1
+          && a->ExceptionInfo[0].OriginalStartDate == mins(2026, 11, 4, 9, 0));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -2660,6 +2996,11 @@ int main(int argc, char **argv)
         || test_ical_master_and_overrides() || test_ical_malformed()
         || test_tz_sao_paulo_now() || test_tz_sao_paulo_2018_dst() || test_tz_lisbon_both_sides() || test_tz_windows_map()
         || test_tz_definition_roundtrip() || test_tz_all_day_no_shift()
+        || test_recur_daily_count() || test_recur_weekly_mo_we_fr_until() || test_recur_monthly_day_15()
+        || test_recur_monthly_second_tuesday() || test_recur_monthly_last_friday() || test_recur_yearly()
+        || test_recur_no_end() || test_recur_exdate_and_override() || test_recur_override_fields()
+        || test_recur_lisbon_dst_series() || test_recur_unsupported() || test_recur_orphan_override()
+        || test_recur_daily_since_2010_fast()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()) { fake_stop(); return 1; }
     printf("dav backend smoke: ok\n");
     talloc_free(root);
