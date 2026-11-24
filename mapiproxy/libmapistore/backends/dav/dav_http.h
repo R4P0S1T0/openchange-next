@@ -14,6 +14,7 @@
 #include <stddef.h>
 
 #include "mapiproxy/libmapistore/mapistore.h"
+#include "dav_backend.h"
 
 struct dav_http;
 
@@ -37,8 +38,9 @@ char *dav_href_norm(TALLOC_CTX *, const char *href);
 
 struct dav_http *dav_http_new(TALLOC_CTX *, const char *base_url, const char *user, const char *password);
 
-/* PROPFIND base_url, Depth 1: the address books (read-only directories are left out). */
-enum mapistore_error dav_list_books(struct dav_http *, TALLOC_CTX *, struct dav_book **books, size_t *n);
+/* PROPFIND base_url, Depth 1: the address books (read-only directories are left out), or for DAV_KIND_CALENDAR the
+ * calendar collections that take VEVENT. */
+enum mapistore_error dav_list_books(struct dav_http *, TALLOC_CTX *, enum dav_kind, struct dav_book **books, size_t *n);
 
 /* token NULL = everything. An unusable token is retried as a full sync. *was_full is true
  * whenever the result is the full state (changes then lists only present members). */
@@ -46,7 +48,7 @@ enum mapistore_error dav_sync(struct dav_http *, TALLOC_CTX *, const char *book_
 			      struct dav_change **changes, size_t *n, char **new_token, bool *was_full);
 
 /* bodies[i]/etags[i] are NULL for a href the server does not have. */
-enum mapistore_error dav_multiget(struct dav_http *, TALLOC_CTX *, const char *book_href, char **hrefs, size_t n,
+enum mapistore_error dav_multiget(struct dav_http *, TALLOC_CTX *, enum dav_kind, const char *book_href, char **hrefs, size_t n,
 				  char ***bodies, char ***etags);
 enum mapistore_error dav_get(struct dav_http *, TALLOC_CTX *, const char *href, char **body, char **etag);
 
@@ -54,8 +56,10 @@ enum mapistore_error dav_get(struct dav_http *, TALLOC_CTX *, const char *href, 
 enum mapistore_error dav_put(struct dav_http *, TALLOC_CTX *, const char *href, const char *body, const char *content_type,
 			     const char *if_match, bool if_none_match, char **new_etag);
 enum mapistore_error dav_delete(struct dav_http *, const char *href, const char *if_match);
-enum mapistore_error dav_mkcol_book(struct dav_http *, const char *href, const char *displayname);
+enum mapistore_error dav_mkcol_book(struct dav_http *, enum dav_kind, const char *href, const char *displayname);
 enum mapistore_error dav_rename_book(struct dav_http *, const char *href, const char *displayname);
+/* The user's own addresses from the principal's calendar-user-address-set; any failure gives success with *n = 0. */
+enum mapistore_error dav_user_addresses(struct dav_http *, TALLOC_CTX *, char ***addrs, size_t *n);
 enum mapistore_error dav_delete_book(struct dav_http *, const char *href);
 
 #endif /* ! __DAV_HTTP_H__ */

@@ -169,7 +169,7 @@ static enum mapistore_error dav_list_contexts(const char *username, struct index
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
 	h = user_http(tmp, username, home_url(tmp, username));
-	ret = h ? dav_list_books(h, tmp, &books, &n) : MAPISTORE_ERR_CONN_REFUSED;
+	ret = h ? dav_list_books(h, tmp, DAV_KIND_CONTACTS, &books, &n) : MAPISTORE_ERR_CONN_REFUSED;
 	if (ret != MAPISTORE_SUCCESS) {
 		OC_DEBUG(1, "DAV backend: address books of %s unavailable (%s); contacts folders kept\n", username,
 			 h ? mapistore_errstr(ret) : "no password");
@@ -620,7 +620,7 @@ static enum mapistore_error context_books(struct dav_context *ctx, struct dav_bo
 
 	if (!fresh(ctx->books_at, ctx->books_gen)) {
 		h = dav_context_http(ctx, NULL);
-		ret = h ? dav_list_books(h, ctx, &list, &nb) : MAPISTORE_ERR_CONN_REFUSED;
+		ret = h ? dav_list_books(h, ctx, DAV_KIND_CONTACTS, &list, &nb) : MAPISTORE_ERR_CONN_REFUSED;
 		talloc_free(h);
 		if (ret != MAPISTORE_SUCCESS) return ret;
 		talloc_free(ctx->books);
@@ -656,7 +656,7 @@ enum mapistore_error dav_context_fetch(struct dav_context *ctx)
 			hrefs[k++] = ctx->items[i].href;
 		}
 		if (!k) break;
-		ret = dav_multiget(h, tmp, ctx->book_href, hrefs, k, &bodies, &etags);
+		ret = dav_multiget(h, tmp, DAV_KIND_CONTACTS, ctx->book_href, hrefs, k, &bodies, &etags);
 		for (; ret == MAPISTORE_SUCCESS && k > 0; k--) {
 			struct dav_item *it = &ctx->items[idx[k - 1]];
 
@@ -909,7 +909,7 @@ static enum mapistore_error create_folder(void *parent, TALLOC_CTX *mem_ctx, uin
 	f = ret == MAPISTORE_SUCCESS ? book_folder(mem_ctx, p->ctx, seg, false) : NULL;
 	h = f ? dav_context_http(f->ctx, mem_ctx) : NULL;
 	ret = ret != MAPISTORE_SUCCESS ? ret : !f ? MAPISTORE_ERR_NO_MEMORY : !h ? MAPISTORE_ERR_CONN_REFUSED
-	      : dav_mkcol_book(h, f->ctx->book_href, name);
+	      : dav_mkcol_book(h, DAV_KIND_CONTACTS, f->ctx->book_href, name);
 	talloc_free(h);
 	if (ret != MAPISTORE_SUCCESS) {
 		if (f && ictx->del_fmid) ictx->del_fmid(ictx, p->ctx->username, fid, MAPISTORE_PERMANENT_DELETE);
@@ -1611,7 +1611,7 @@ static enum mapistore_error dav_poll_changes(struct mapistore_connection_info *c
 	}
 	if (!(tmp = talloc_new(NULL))) return MAPISTORE_ERR_NO_MEMORY;
 	h = user_http(tmp, conn_info->username, home_url(tmp, conn_info->username));
-	ret = h ? dav_list_books(h, tmp, &books, &nb) : MAPISTORE_ERR_CONN_REFUSED;
+	ret = h ? dav_list_books(h, tmp, DAV_KIND_CONTACTS, &books, &nb) : MAPISTORE_ERR_CONN_REFUSED;
 	now = ret == MAPISTORE_SUCCESS ? talloc_zero_array(p, struct dav_poll_book, nb + 1) : NULL;
 	if (ret == MAPISTORE_SUCCESS && !now) ret = MAPISTORE_ERR_NO_MEMORY;
 	for (i = 0; ret == MAPISTORE_SUCCESS && i < nb; i++) {

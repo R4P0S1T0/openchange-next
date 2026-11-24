@@ -663,7 +663,7 @@ static void fake_stop(void)
     }
 }
 
-static int fake_start(void)
+static int fake_start_mode(const char *mode, const char *home)
 {
     char *portfile = talloc_asprintf(root, "%s/fake.port", fixture);
     char *state = talloc_asprintf(root, "%s/fake.state", fixture);
@@ -674,7 +674,8 @@ static int fake_start(void)
     fake_pid = fork();
     if (fake_pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
-        execl("/usr/bin/python3", "python3", "-I", carddav_fake, portfile, state, (char *)NULL);
+        if (mode) execl("/usr/bin/python3", "python3", "-I", carddav_fake, mode, portfile, state, (char *)NULL);
+        else execl("/usr/bin/python3", "python3", "-I", carddav_fake, portfile, state, (char *)NULL);
         _exit(127);
     }
     for (i = 0; i < 100 && !port; i++) {
@@ -685,8 +686,13 @@ static int fake_start(void)
         }
     }
     if (!port) return 1;
-    snprintf(fake_base, sizeof fake_base, "http://127.0.0.1:%d/dav/u/Contacts/", port);
+    snprintf(fake_base, sizeof fake_base, "http://127.0.0.1:%d%s", port, home);
     return 0;
+}
+
+static int fake_start(void)
+{
+    return fake_start_mode(NULL, "/dav/u/Contacts/");
 }
 
 /* POST to a test-control endpoint of the fake. */
@@ -723,15 +729,108 @@ static int test_http_list_books(void)
 
     CHECK(!fake_start());
     h = client("p");
-    CHECK(dav_list_books(h, root, &b, &n) == MAPISTORE_SUCCESS && n == 1);
+    CHECK(dav_list_books(h, root, DAV_KIND_CONTACTS, &b, &n) == MAPISTORE_SUCCESS && n == 1);
     CHECK(!strcmp(b[0].href, BOOK) && !strcmp(b[0].segment, "personal"));
     CHECK(!strcmp(b[0].displayname, "Personal") && b[0].sync_token);
-    CHECK(dav_mkcol_book(h, "/dav/u/Contacts/work/", "Trab & Co") == MAPISTORE_SUCCESS);
-    CHECK(dav_mkcol_book(h, "/dav/u/Contacts/work/", "x") == MAPISTORE_ERR_EXIST);
+    CHECK(dav_mkcol_book(h, DAV_KIND_CONTACTS, "/dav/u/Contacts/work/", "Trab & Co") == MAPISTORE_SUCCESS);
+    CHECK(dav_mkcol_book(h, DAV_KIND_CONTACTS, "/dav/u/Contacts/work/", "x") == MAPISTORE_ERR_EXIST);
     CHECK(dav_rename_book(h, "/dav/u/Contacts/work/", "Trabalho") == MAPISTORE_SUCCESS);
-    CHECK(dav_list_books(h, root, &b, &n) == MAPISTORE_SUCCESS && n == 2 && !strcmp(b[1].displayname, "Trabalho"));
+    CHECK(dav_list_books(h, root, DAV_KIND_CONTACTS, &b, &n) == MAPISTORE_SUCCESS && n == 2 && !strcmp(b[1].displayname, "Trabalho"));
     CHECK(dav_delete_book(h, "/dav/u/Contacts/work/") == MAPISTORE_SUCCESS);
-    CHECK(dav_list_books(h, root, &b, &n) == MAPISTORE_SUCCESS && n == 1);
+    CHECK(dav_list_books(h, root, DAV_KIND_CONTACTS, &b, &n) == MAPISTORE_SUCCESS && n == 1);
+    talloc_free(h);
+    fake_stop();
+    return 0;
+}
+
+#define CAL "/dav/u/Calendar/personal/"
+#define VE(n) "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:" n "\r\nSUMMARY:" n "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+static int test_http_list_calendars(void)
+{
+    struct dav_http *h;
+    struct dav_book *b;
+    size_t n;
+
+    CHECK(!fake_start_mode("--caldav", "/dav/u/Calendar/"));
+    h = client("p");
+    /* personal (VEVENT+VTODO) and a VTODO-only calendar: one */
+    CHECK(dav_list_books(h, root, DAV_KIND_CALENDAR, &b, &n) == MAPISTORE_SUCCESS && n == 1);
+    CHECK(!strcmp(b[0].href, CAL) && !strcmp(b[0].segment, "personal") && b[0].sync_token);
+    CHECK(dav_mkcol_book(h, DAV_KIND_CALENDAR, "/dav/u/Calendar/work/", "Trabalho") == MAPISTORE_SUCCESS);
+    CHECK(dav_list_books(h, root, DAV_KIND_CALENDAR, &b, &n) == MAPISTORE_SUCCESS && n == 2);	/* no component set = all */
+    CHECK(!strcmp(b[1].segment, "work") && !strcmp(b[1].displayname, "Trabalho"));
+    talloc_free(h);
+    fake_stop();
+    return 0;
+}
+
+static int test_http_mkcalendar(void)
+{
+    struct dav_http *h;
+
+    CHECK(!fake_start_mode("--caldav", "/dav/u/Calendar/"));
+    h = client("p");
+    CHECK(dav_mkcol_book(h, DAV_KIND_CALENDAR, "/dav/u/Calendar/x/", "Trab & Co") == MAPISTORE_SUCCESS);
+    CHECK(dav_mkcol_book(h, DAV_KIND_CALENDAR, "/dav/u/Calendar/x/", "again") == MAPISTORE_ERR_EXIST);
+    talloc_free(h);
+    fake_stop();
+    return 0;
+}
+
+static int test_http_calendar_multiget(void)
+{
+    struct dav_http *h;
+    char *hrefs[2] = { CAL "a.ics", CAL "zz.ics" }, **bodies, **etags, *et;
+
+    CHECK(!fake_start_mode("--caldav", "/dav/u/Calendar/"));
+    h = client("p");
+    CHECK(dav_put(h, root, CAL "a.ics", VE("a"), "text/calendar; charset=utf-8", NULL, true, &et) == MAPISTORE_SUCCESS && et);
+    CHECK(dav_multiget(h, root, DAV_KIND_CALENDAR, CAL, hrefs, 2, &bodies, &etags) == MAPISTORE_SUCCESS);
+    CHECK(bodies[0] && strstr(bodies[0], "UID:a") && etags[0] && !strcmp(etags[0], et) && !bodies[1] && !etags[1]);
+    talloc_free(h);
+    fake_stop();
+    return 0;
+}
+
+static int test_http_calendar_sync_token(void)
+{
+    struct dav_http *h;
+    struct dav_change *ch;
+    char *tok, *tok2, *tok3;
+    size_t n;
+    bool full;
+
+    CHECK(!fake_start_mode("--caldav", "/dav/u/Calendar/"));
+    h = client("p");
+    CHECK(dav_put(h, root, CAL "a.ics", VE("a"), "text/calendar", NULL, true, NULL) == MAPISTORE_SUCCESS);
+    CHECK(dav_put(h, root, CAL "b.ics", VE("b"), "text/calendar", NULL, true, NULL) == MAPISTORE_SUCCESS);
+    CHECK(dav_sync(h, root, CAL, NULL, &ch, &n, &tok, &full) == MAPISTORE_SUCCESS && n == 2 && full && tok);
+    CHECK(!ctl("edit?path=" CAL "a.ics"));
+    CHECK(dav_sync(h, root, CAL, tok, &ch, &n, &tok2, &full) == MAPISTORE_SUCCESS);
+    CHECK(n == 1 && !full && !strcmp(ch[0].href, CAL "a.ics") && ch[0].etag && strcmp(tok, tok2));
+    CHECK(!ctl("delete?path=" CAL "b.ics"));
+    CHECK(dav_sync(h, root, CAL, tok2, &ch, &n, &tok3, &full) == MAPISTORE_SUCCESS);
+    CHECK(n == 1 && !strcmp(ch[0].href, CAL "b.ics") && !ch[0].etag);
+    /* SOGo ignores If-Match on DELETE; the client checks the ETag itself */
+    CHECK(dav_delete(h, CAL "a.ics", "\"stale\"") == MAPISTORE_ERR_CONFLICT);
+    talloc_free(h);
+    fake_stop();
+    return 0;
+}
+
+static int test_http_user_addresses(void)
+{
+    struct dav_http *h;
+    char **a;
+    size_t n;
+
+    CHECK(!fake_start_mode("--caldav", "/dav/u/Calendar/"));
+    h = client("p");
+    CHECK(dav_user_addresses(h, root, &a, &n) == MAPISTORE_SUCCESS && n == 2);
+    CHECK(!strcmp(a[0], "mailto:u@example.com") && !strcmp(a[1], "mailto:u.alias@example.com"));
+    CHECK(!ctl("noprincipal"));
+    CHECK(dav_user_addresses(h, root, &a, &n) == MAPISTORE_SUCCESS && n == 0);
     talloc_free(h);
     fake_stop();
     return 0;
@@ -764,7 +863,7 @@ static int test_http_sync_incremental(void)
     {
         char *hrefs[2] = { BOOK "a.vcf", BOOK "zz.vcf" };
         char **bodies, **etags;
-        CHECK(dav_multiget(h, root, BOOK, hrefs, 2, &bodies, &etags) == MAPISTORE_SUCCESS);
+        CHECK(dav_multiget(h, root, DAV_KIND_CONTACTS, BOOK, hrefs, 2, &bodies, &etags) == MAPISTORE_SUCCESS);
         CHECK(bodies[0] && strstr(bodies[0], "UID:a") && etags[0] && !strcmp(etags[0], e2) && !bodies[1] && !etags[1]);
     }
     CHECK(dav_get(h, root, BOOK "b.vcf", &body, NULL) == MAPISTORE_ERR_NOT_FOUND);
@@ -844,7 +943,7 @@ static int test_http_sogo_fixtures(void)
     h = dav_http_new(root, q, "u", "p");
     snprintf(q, sizeof q, "serve?file=%s/propfind_books.xml", vcf_dir);
     CHECK(!ctl(q));
-    CHECK(dav_list_books(h, root, &b, &n) == MAPISTORE_SUCCESS && n == 1);	/* the GAL directory is left out */
+    CHECK(dav_list_books(h, root, DAV_KIND_CONTACTS, &b, &n) == MAPISTORE_SUCCESS && n == 1);	/* the GAL directory is left out */
     CHECK(!strcmp(b[0].segment, "personal") && !strcmp(b[0].displayname, "Personal") && !strcmp(b[0].sync_token, "1794920267"));
     snprintf(q, sizeof q, "serve?file=%s/sync_incr.xml", vcf_dir);
     CHECK(!ctl(q));
@@ -853,7 +952,7 @@ static int test_http_sogo_fixtures(void)
     CHECK(!strcmp(ch[0].etag, "\"gcs00000002\"") && ch[1].etag == NULL);
     snprintf(q, sizeof q, "serve?file=%s/multiget.xml", vcf_dir);
     CHECK(!ctl(q));
-    CHECK(dav_multiget(h, root, "/SOGo/dav/u/Contacts/personal/", hrefs, 2, &bodies, &etags) == MAPISTORE_SUCCESS);
+    CHECK(dav_multiget(h, root, DAV_KIND_CONTACTS, "/SOGo/dav/u/Contacts/personal/", hrefs, 2, &bodies, &etags) == MAPISTORE_SUCCESS);
     CHECK(strstr(bodies[0], "UID:c1") && strstr(bodies[0], "END:VCARD") && !strcmp(etags[0], "\"gcs00000002\"") && !bodies[1]);
     talloc_free(h);
     fake_stop();
@@ -902,7 +1001,7 @@ static int test_http_hrefs_under_book(void)
     CHECK(!ctl(q));
     CHECK(dav_sync(h, root, BOOK, "1", &ch, &n, &tok, &full) == MAPISTORE_SUCCESS);
     CHECK(n == 2 && !strcmp(ch[0].href, BOOK "personal") && !strcmp(ch[1].href, BOOK "a%20b.vcf"));
-    CHECK(dav_multiget(h, root, BOOK, want, 2, &bodies, &etags) == MAPISTORE_SUCCESS);
+    CHECK(dav_multiget(h, root, DAV_KIND_CONTACTS, BOOK, want, 2, &bodies, &etags) == MAPISTORE_SUCCESS);
     CHECK(bodies[0] && !strcmp(etags[0], "\"4\"") && !bodies[1]);
     talloc_free(h);
     fake_stop();
@@ -917,7 +1016,7 @@ static int test_http_401_denied(void)
 
     CHECK(!fake_start());
     h = client("wrong");
-    CHECK(dav_list_books(h, root, &b, &n) == MAPISTORE_ERR_DENIED);
+    CHECK(dav_list_books(h, root, DAV_KIND_CONTACTS, &b, &n) == MAPISTORE_ERR_DENIED);
     CHECK(!dav_http_new(root, "ftp://127.0.0.1/", "u", "p"));
     talloc_free(h);
     fake_stop();
@@ -934,10 +1033,10 @@ static int test_http_timeout_conn_refused(void)
     CHECK(!fake_start());
     h = client("p");
     CHECK(!ctl("fail?code=503"));
-    CHECK(dav_list_books(h, root, &b, &n) == MAPISTORE_ERR_CONN_REFUSED);
+    CHECK(dav_list_books(h, root, DAV_KIND_CONTACTS, &b, &n) == MAPISTORE_ERR_CONN_REFUSED);
     CHECK(!ctl("fail?code=0") && !ctl("slow?secs=20"));
     t0 = time(NULL);
-    CHECK(dav_list_books(h, root, &b, &n) == MAPISTORE_ERR_CONN_REFUSED);
+    CHECK(dav_list_books(h, root, DAV_KIND_CONTACTS, &b, &n) == MAPISTORE_ERR_CONN_REFUSED);
     CHECK(time(NULL) - t0 <= 17);
     talloc_free(h);
     fake_stop();
@@ -1121,8 +1220,8 @@ static int test_list_contexts_books(void)
     CHECK(!backend_up());
     CHECK(dav_backend_settings()->cal_template == NULL); /* dav_calendar_url unset: nothing of the calendar side */
     h = client("p");
-    CHECK(dav_mkcol_book(h, "/dav/u/Contacts/work/", "Trabalho") == MAPISTORE_SUCCESS);
-    CHECK(dav_mkcol_book(h, "/dav/u/Contacts/fam/", "Fam\xc3\xadlia") == MAPISTORE_SUCCESS);
+    CHECK(dav_mkcol_book(h, DAV_KIND_CONTACTS, "/dav/u/Contacts/work/", "Trabalho") == MAPISTORE_SUCCESS);
+    CHECK(dav_mkcol_book(h, DAV_KIND_CONTACTS, "/dav/u/Contacts/fam/", "Fam\xc3\xadlia") == MAPISTORE_SUCCESS);
     /* only personal: the other books are its subfolders (test_books_are_subfolders) */
     CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_SUCCESS);
     for (e = l; e; e = e->next) {
@@ -2013,7 +2112,7 @@ static bool book_named(const char *displayname)
     struct dav_book *b;
     size_t n, i;
     bool found = false;
-    if (dav_list_books(h, root, &b, &n) == MAPISTORE_SUCCESS) {
+    if (dav_list_books(h, root, DAV_KIND_CONTACTS, &b, &n) == MAPISTORE_SUCCESS) {
         for (i = 0; i < n; i++) if (b[i].displayname && !strcmp(b[i].displayname, displayname)) found = true;
     }
     talloc_free(h);
@@ -2128,7 +2227,7 @@ static int test_books_are_subfolders(void)
 
     CHECK(!backend_up());
     h = client("p");
-    CHECK(dav_mkcol_book(h, "/dav/u/Contacts/work/", "Trabalho") == MAPISTORE_SUCCESS);
+    CHECK(dav_mkcol_book(h, DAV_KIND_CONTACTS, "/dav/u/Contacts/work/", "Trabalho") == MAPISTORE_SUCCESS);
     CHECK((f = book("personal")) != NULL);
     CHECK(B.folder.get_child_count(f, MAPISTORE_FOLDER_TABLE, &n) == MAPISTORE_SUCCESS && n == 1);
     CHECK(B.properties.get_properties(f, root, 1, sub, sd) == MAPISTORE_SUCCESS && sd[0].error == 0 && *(uint8_t *)sd[0].data);
@@ -2283,7 +2382,7 @@ static int test_poll_reports_contents_and_books(void)
     /* webmail edits a card and creates a book */
     CHECK(!ctl("edit?path=" BOOK "pa.vcf"));
     h = client("p");
-    CHECK(dav_mkcol_book(h, "/dav/u/Contacts/work/", "Trabalho") == MAPISTORE_SUCCESS);
+    CHECK(dav_mkcol_book(h, DAV_KIND_CONTACTS, "/dav/u/Contacts/work/", "Trabalho") == MAPISTORE_SUCCESS);
     if (poll_has(s1, 2, "dav://contacts/personal/", MAPISTORE_CHANGE_CONTENTS) ||
         poll_has(s2, 2, "dav://contacts/personal/", MAPISTORE_CHANGE_FOLDER_ADDED) || poll_has(s1, 0, NULL, 0)) return 1;
     /* a card in the new book, a rename, then the book goes */
@@ -3584,7 +3683,8 @@ int main(int argc, char **argv)
         || test_vcard_set_keeps_unknown() || test_vlist_parse()
         || test_vcard_trailing_data_rejected() || test_map_contact_full() || test_map_props_to_fields_roundtrip()
         || test_field_set_no_line_injection() || test_map_list_members() || test_map_list_empty() || test_photo_cap()
-        || test_http_list_books() || test_http_sync_incremental() || test_http_sync_invalid_token_full()
+        || test_http_list_books() || test_http_list_calendars() || test_http_mkcalendar()
+        || test_http_calendar_multiget() || test_http_calendar_sync_token() || test_http_user_addresses() || test_http_sync_incremental() || test_http_sync_invalid_token_full()
         || test_http_put_if_match_412() || test_http_put_if_none_match_exists() || test_http_sogo_fixtures() || test_href_norm()
         || test_http_hrefs_under_book() || test_http_401_denied()
         || test_http_timeout_conn_refused() || test_fpstore_memory() || test_list_contexts_books()

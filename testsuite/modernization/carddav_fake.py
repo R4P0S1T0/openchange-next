@@ -1,8 +1,11 @@
 #!/usr/bin/python3
 """A fake CardDAV server for the dav backend tests, shaped like SOGo (fixtures/dav/*.xml).
 
-Usage: carddav_fake.py <port-file> <state-dir>
+Usage: carddav_fake.py [--caldav] <port-file> <state-dir>
 Serves http://127.0.0.1:<port>/dav/u/Contacts/ with Basic auth u/p, one book "personal".
+With --caldav it serves /dav/u/Calendar/ instead: calendars "personal" (VEVENT+VTODO) and "tarefas" (VTODO only),
+*.ics items, calendar-multiget, MKCALENDAR (a new calendar has no component set), and the principal /dav/u/ with
+calendar-user-address-set (two mailto: addresses; /_ctl/noprincipal makes the principal answer 404).
 The port goes to <port-file> once listening; <state-dir>/requests.log gets "METHOD path status".
 Test controls (no auth): POST /_ctl/edit?path=P[&set=LINE], /_ctl/delete?path=P (act as another client;
 set replaces the lines with LINE's name and parameters, or adds LINE),
@@ -26,8 +29,17 @@ from xml.sax.saxutils import escape
 HOME = "/dav/u/Contacts/"
 AUTH = "Basic dTpw"  # u:p
 lock = threading.Lock()
-S = {"fail": 0, "slow": 0.0, "invalidate": False, "serve": "", "version": 0, "conflict": 0}
+CAL = False
+PRINCIPAL = "/dav/u/"
+S = {"noprincipal": False, "fail": 0, "slow": 0.0, "invalidate": False, "serve": "", "version": 0, "conflict": 0}
 books = {"personal": {"name": "Personal", "items": {}, "counter": 1794920000, "changes": []}}
+
+
+def setup_caldav():
+    global HOME, CAL
+    HOME, CAL = "/dav/u/Calendar/", True
+    books["personal"]["set"] = ["VEVENT", "VTODO"]
+    books["tarefas"] = {"name": "Tarefas", "items": {}, "counter": 1794920000, "changes": [], "set": ["VTODO"]}
 
 
 def bump(book, name, removed):
@@ -52,7 +64,8 @@ def ms(inner, extra_ns=""):
 def item_resp(book_key, name, etag, data=None):
     prop = ""
     if data is not None:
-        prop += "<C:address-data>%s</C:address-data>" % escape(data)
+        tag = "calendar-data" if CAL else "address-data"
+        prop += "<C:%s>%s</C:%s>" % (tag, escape(data), tag)
     prop += "<D:getetag>&quot;%s&quot;</D:getetag>" % etag[1:-1]
     return ("<D:response><D:href>%s%s/%s</D:href><D:propstat><D:prop>%s</D:prop>"
             "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>" % (HOME, book_key, name, prop))
@@ -108,7 +121,7 @@ class H(BaseHTTPRequestHandler):
         with lock:
             self.dispatch(u.path, data)
 
-    do_GET = do_PUT = do_DELETE = do_PROPFIND = do_REPORT = do_MKCOL = do_PROPPATCH = handle_any
+    do_GET = do_PUT = do_DELETE = do_PROPFIND = do_REPORT = do_MKCOL = do_MKCALENDAR = do_PROPPATCH = handle_any
     do_POST = handle_any
 
     def ctl(self, u, q):
@@ -139,6 +152,8 @@ class H(BaseHTTPRequestHandler):
                 S["slow"] = float(q["secs"][0])
             elif op == "serve":
                 S["serve"] = q.get("file", [""])[0]
+            elif op == "noprincipal":
+                S["noprincipal"] = True
             elif op == "invalidate_token":
                 S["invalidate"] = True
             else:
@@ -154,10 +169,12 @@ class H(BaseHTTPRequestHandler):
             return self.send(400)  # RFC 6578: sync-collection is Depth 0
         key, name = split(path)
         book = books.get(key) if key else None
+        if CAL and m == "PROPFIND" and path == PRINCIPAL:
+            return self.principal()
         if m == "PROPFIND" and path == HOME:
-            return self.propfind()
+            return self.propfind(data)
         if not book:
-            if m == "MKCOL" and key and name is None:
+            if m in ("MKCOL", "MKCALENDAR") and key and name is None:
                 return self.mkcol(key, data)
             return self.send(404)
         if name is None:
@@ -176,7 +193,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(405)
         item = book["items"].get(name)
         if m == "GET":
-            return self.send(200, item[0], "text/x-vcard; charset=utf-8", item[1]) if item else self.send(404)
+            return self.send(200, item[0], "text/calendar; charset=utf-8" if CAL else "text/x-vcard; charset=utf-8", item[1]) if item else self.send(404)
         if m == "DELETE":
             if not item:
                 return self.send(404)
@@ -197,16 +214,31 @@ class H(BaseHTTPRequestHandler):
             return self.send(204 if item else 201, b"", "text/plain", etag)
         self.send(405)
 
-    def propfind(self):
+    def principal(self):
+        if S["noprincipal"]:
+            return self.send(404)
+        self.xml(207, ms("<D:response><D:href>%s</D:href><D:propstat><D:prop><C:calendar-user-address-set>"
+                         "<D:href>mailto:u@example.com</D:href><D:href>mailto:u.alias@example.com</D:href>"
+                         "</C:calendar-user-address-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
+                         "</D:response>" % PRINCIPAL, ' xmlns:C="urn:ietf:params:xml:ns:caldav"'))
+
+    def propfind(self, data=b""):
+        if CAL and b"current-user-principal" in data:
+            return self.xml(207, ms("<D:response><D:href>%s</D:href><D:propstat><D:prop><D:current-user-principal>"
+                                    "<D:href>%s</D:href></D:current-user-principal></D:prop>"
+                                    "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>" % (HOME, PRINCIPAL)))
         out = ("<D:response><D:href>%s</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop>"
                "<D:resourcetype><D:collection/></D:resourcetype><D:displayname>Contacts</D:displayname></D:prop>"
                "</D:propstat></D:response>" % HOME)
         for k, b in books.items():
+            kind = "<C:calendar/>" if CAL else '<addressbook xmlns="urn:ietf:params:xml:ns:carddav"/>'
+            comps = ("<C:supported-calendar-component-set>%s</C:supported-calendar-component-set>"
+                     % "".join('<C:comp name="%s"/>' % c for c in b["set"])) if b.get("set") else ""
             out += ('<D:response><D:href>%s%s/</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop>'
-                    '<D:resourcetype><D:collection/><addressbook xmlns="urn:ietf:params:xml:ns:carddav"/>'
-                    '</D:resourcetype><D:displayname>%s</D:displayname><D:sync-token>%d</D:sync-token></D:prop>'
-                    '</D:propstat></D:response>' % (HOME, k, escape(b["name"]), b["counter"]))
-        self.xml(207, ms(out))
+                    '<D:resourcetype><D:collection/>%s'
+                    '</D:resourcetype><D:displayname>%s</D:displayname><D:sync-token>%d</D:sync-token>%s</D:prop>'
+                    '</D:propstat></D:response>' % (HOME, k, kind, escape(b["name"]), b["counter"], comps))
+        self.xml(207, ms(out, ' xmlns:C="urn:ietf:params:xml:ns:caldav"' if CAL else ""))
 
     def mkcol(self, key, data):
         mt = re.search(rb"<[^>]*displayname[^>]*>([^<]*)<", data)
@@ -240,18 +272,22 @@ class H(BaseHTTPRequestHandler):
                 else:
                     out += item_resp(key, n, book["items"][n][1])
             return self.xml(207, ms(out + "<D:sync-token>%d</D:sync-token>" % book["counter"]))
-        if b"addressbook-multiget" in data:
+        if b"addressbook-multiget" in data or b"calendar-multiget" in data:
             out = ""
             for h in re.findall(rb"<[^>]*href>([^<]*)<", data):
                 _, n = split(h.decode())
                 it = book["items"].get(n)
                 out += item_resp(key, n, it[1], it[0]) if it else gone_resp(key, n)
-            return self.xml(207, ms(out, ' xmlns:C="urn:ietf:params:xml:ns:carddav"'))
+            return self.xml(207, ms(out, ' xmlns:C="urn:ietf:params:xml:ns:%s"' % ("caldav" if CAL else "carddav")))
         self.send(501)
 
 
 def main():
-    port_file, state_dir = sys.argv[1:3]
+    args = sys.argv[1:]
+    if args[0] == "--caldav":
+        setup_caldav()
+        args = args[1:]
+    port_file, state_dir = args[:2]
     os.makedirs(state_dir, exist_ok=True)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     srv.daemon_threads = True
