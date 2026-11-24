@@ -2449,7 +2449,16 @@ static int test_tz_sao_paulo_now(void)
 {
     struct dav_ical *ic = ical_file("cal/tz_sao_paulo.ics");
     char *old = getenv("TZ") ? talloc_strdup(root, getenv("TZ")) : NULL, *v;
-    CHECK(ic);
+    struct dav_ical *sogo = ical_file("cal/sogo_event.ics");
+    struct TimeZoneDefinition *def;
+    struct TimeZoneStruct *ts;
+    CHECK(ic && sogo);
+    /* SOGo 5.12's own VTIMEZONE (one STANDARD, no DST) */
+    CHECK(dav_tz_utc(sogo, dav_icomp_find(dav_ical_master(sogo), "DTSTART", 0)) == ft_utc(2026, 11, 25, 12, 0));
+    CHECK(dav_tz_from_vtimezone(root, dav_ical_child(sogo->root, "VTIMEZONE", 0), &def, &ts) == MAPISTORE_SUCCESS);
+    CHECK(def->cRules == 1 && def->TZRules[0].flags == TZRULE_FLAG_EFFECTIVE_TZREG && ts->lBias == 180
+          && ts->lDaylightBias == 0 && ts->stDaylightDate.wMonth == 0 && ts->stStandardDate.wMonth == 0);
+    /* tz_sao_paulo.ics: an older client's VTIMEZONE carrying the DST history */
     CHECK(utc_of(ic, "DTSTART;TZID=America/Sao_Paulo:20261123T090000") == ft_utc(2026, 11, 23, 12, 0));
     CHECK(utc_of(ic, "DTSTART;TZID=\"America/Sao_Paulo\":20261123T090000") == ft_utc(2026, 11, 23, 12, 0));
     CHECK(utc_of(ic, "DTSTART:20261123T090000Z") == ft_utc(2026, 11, 23, 9, 0));
@@ -2558,7 +2567,32 @@ static int test_tz_definition_roundtrip(void)
     struct TimeZoneDefinition *def;
     struct TimeZoneStruct *ts;
     if (roundtrip_zone("cal/tz_sao_paulo.ics", "America/Sao_Paulo", "E. South America Standard Time", 180, 9)
-        || roundtrip_zone("cal/tz_lisbon.ics", "Europe/Lisbon", "GMT Standard Time", 0, 1)) return 1;
+        || roundtrip_zone("cal/tz_lisbon.ics", "Europe/Lisbon", "GMT Standard Time", 0, 1)
+        /* RRULE ending by COUNT (2008..2017/2018): no DST rule may outlive it */
+        || roundtrip_zone("cal/tz_count.ics", "America/Sao_Paulo", "E. South America Standard Time", 180, 4)) return 1;
+    {
+        /* every counted transition holds: Dec 1 is daylight 2008..2017, Feb 1 is daylight 2009..2018 */
+        struct dav_ical *cnt = ical_file("cal/tz_count.ics"), *back;
+        const char *tzid2;
+        char *cal;
+        int y;
+        CHECK(cnt && dav_tz_from_vtimezone(root, dav_ical_child(cnt->root, "VTIMEZONE", 0), &def, &ts) == MAPISTORE_SUCCESS);
+        CHECK((def = def_via_blob(def)) != NULL);
+        CHECK((cal = dav_tz_to_vtimezone(root, def, &tzid2)) != NULL);
+        cal = talloc_asprintf(root, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n%sEND:VCALENDAR\r\n", cal);
+        CHECK((back = dav_ical_parse(root, cal, strlen(cal))) != NULL);
+        for (y = 2008; y <= 2020; y++) {	/* from the first DTSTART: earlier instants are undefined by the zone */
+            char *dec = talloc_asprintf(root, "DTSTART;TZID=America/Sao_Paulo:%04d1201T090000", y);
+            char *feb = talloc_asprintf(root, "DTSTART;TZID=America/Sao_Paulo:%04d0201T090000", y);
+            int64_t want_dec = ft_utc(y, 12, 1, y >= 2008 && y <= 2017 ? 11 : 12, 0);
+            int64_t want_feb = ft_utc(y, 2, 1, y >= 2009 && y <= 2018 ? 11 : 12, 0);
+            if (utc_of(cnt, dec) != want_dec || utc_of(back, dec) != want_dec
+                || utc_of(cnt, feb) != want_feb || utc_of(back, feb) != want_feb) {
+                fprintf(stderr, "tz COUNT year %d\n%s", y, cal);
+                return 1;
+            }
+        }
+    }
     CHECK(dav_tz_from_vtimezone(root, dav_ical_child(ic->root, "VTIMEZONE", 0), &def, &ts) == MAPISTORE_SUCCESS);
     CHECK(ts->lDaylightBias == (uint32_t)-60 && def->TZRules[0].wYear == 1970);
     CHECK(ts->stDaylightDate.wMonth == 3 && ts->stDaylightDate.wDay == 5 && ts->stDaylightDate.wDayOfWeek == 0 && ts->stDaylightDate.wHour == 1);

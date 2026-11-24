@@ -400,7 +400,21 @@ enum mapistore_error dav_tz_from_vtimezone(TALLOC_CTX *mem, const struct dav_ico
 		}
 		if ((l = dav_icomp_find(o, "RRULE", 0))) {
 			struct icalrecurrencetype r = icalrecurrencetype_from_string(l->value);
+			struct icaltimetype start, tt;
+			bool utc;
+
 			if (!icaltime_is_null_time(r.until) && r.until.year > last_year) last_year = r.until.year;
+			/* COUNT ends the rule too: its last occurrence's year (bounded walk) */
+			if (r.count > 0 && parse_dt(line_value(o, "DTSTART"), &start, &utc) && !start.is_date) {
+				icalrecur_iterator *it = icalrecur_iterator_new(r, start);
+				int c = 0;
+
+				for (tt = it ? icalrecur_iterator_next(it) : icaltime_null_time();
+				     !icaltime_is_null_time(tt) && tt.year <= MAX_YEAR && ++c <= MAX_TRANSITIONS;
+				     tt = icalrecur_iterator_next(it))
+					if (tt.year > last_year) last_year = tt.year;
+				if (it) icalrecur_iterator_free(it);
+			}
 		}
 	}
 	last_year = (last_year > MAX_YEAR - 1 ? MAX_YEAR - 1 : last_year) + 1;
