@@ -346,12 +346,14 @@ static void year_rule(const struct transition *t, size_t n, int year, struct TZR
 		std = s->to; dst = d->to;
 		r->stStandardDate = systime(s);
 		r->stDaylightDate = systime(d);
-	} else if (s && s->from != s->to) {
-		std = s->to; dst = s->from;	/* the year starts in daylight time */
+	} else if (s && s->to != prev) {
+		/* against the running offset, not s->from: a STANDARD RRULE that outlives its DAYLIGHT keeps
+		   saying TZOFFSETFROM:-0200 every year */
+		std = s->to; dst = prev;	/* the year starts in daylight time */
 		r->stStandardDate = systime(s);
 		r->stDaylightDate = jan1(year);
-	} else if (d && d->from != d->to) {
-		std = d->from; dst = d->to;	/* daylight time starts and lasts into next year */
+	} else if (d && d->to != prev) {
+		std = prev; dst = d->to;	/* daylight time starts and lasts into next year */
 		r->stStandardDate = jan1(year);
 		r->stDaylightDate = systime(d);
 	} else {
@@ -417,7 +419,8 @@ enum mapistore_error dav_tz_from_vtimezone(TALLOC_CTX *mem, const struct dav_ico
 			}
 		}
 	}
-	last_year = (last_year > MAX_YEAR - 1 ? MAX_YEAR - 1 : last_year) + 1;
+	/* + 2: a daylight period begun in the last year ends in the next; the year after it is the settled one */
+	last_year = (last_year > MAX_YEAR - 2 ? MAX_YEAR - 2 : last_year) + 2;
 	for (i = 0; i < vtz->nchildren; i++) {
 		const struct dav_icomp *o = vtz->children[i];
 		if ((strcmp(o->name, "STANDARD") == 0 || strcmp(o->name, "DAYLIGHT") == 0)

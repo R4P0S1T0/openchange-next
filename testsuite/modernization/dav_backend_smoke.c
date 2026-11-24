@@ -2718,6 +2718,33 @@ static int test_tz_definition_roundtrip(void)
     return 0;
 }
 
+/* I5: DAYLIGHT ends by UNTIL, STANDARD's RRULE stays open (TZOFFSETFROM still -0200): no phantom DST for ever */
+static int test_tz_daylight_until_no_phantom(void)
+{
+    struct dav_ical *ic = ical_file("cal/tz_daylight_until.ics"), *back;
+    struct TimeZoneDefinition *def;
+    struct TimeZoneStruct *ts;
+    const struct TZRule *last;
+    const char *tzid2;
+    char *cal;
+    int d;
+    CHECK(ic && dav_tz_from_vtimezone(root, dav_ical_child(ic->root, "VTIMEZONE", 0), &def, &ts) == MAPISTORE_SUCCESS);
+    last = &def->TZRules[def->cRules - 1];
+    CHECK(last->wYear >= 2018 && last->stDaylightDate.wMonth == 0 && last->stStandardDate.wMonth == 0 && last->lDaylightBias == 0 && last->lBias == 180);
+    CHECK(ts->stDaylightDate.wMonth == 0 && ts->lDaylightBias == 0 && ts->lBias == 180);
+    CHECK((cal = dav_tz_to_vtimezone(root, def, &tzid2)) != NULL);
+    cal = talloc_asprintf(root, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n%sEND:VCALENDAR\r\n", cal);
+    CHECK((back = dav_ical_parse(root, cal, strlen(cal))) != NULL);
+    for (d = 1; d <= 50; d += 7) {	/* Jan 1 .. Feb 19 2026 at 09:00 is -03 */
+        char *a = talloc_asprintf(root, "DTSTART;TZID=%s:2026%02d%02dT090000", tzid2, d <= 31 ? 1 : 2, d <= 31 ? d : d - 31);
+        if (utc_of(back, a) != ft_utc(2026, d <= 31 ? 1 : 2, d <= 31 ? d : d - 31, 12, 0)) {
+            fprintf(stderr, "tz phantom DST %s\n%s", a, cal);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int test_tz_all_day_no_shift(void)
 {
     struct dav_ical *ic = ical_file("cal/allday.ics"), *sp = ical_file("cal/tz_sao_paulo.ics");
@@ -5135,7 +5162,7 @@ int main(int argc, char **argv)
         || test_ical_roundtrip_identical() || test_ical_set_only_touched() || test_ical_long_value_folded_utf8()
         || test_ical_master_and_overrides() || test_ical_malformed()
         || test_tz_sao_paulo_now() || test_tz_sao_paulo_2018_dst() || test_tz_lisbon_both_sides() || test_tz_windows_map()
-        || test_tz_definition_roundtrip() || test_tz_all_day_no_shift()
+        || test_tz_definition_roundtrip() || test_tz_daylight_until_no_phantom() || test_tz_all_day_no_shift()
         || test_recur_daily_count() || test_recur_weekly_mo_we_fr_until() || test_recur_monthly_day_15()
         || test_recur_monthly_second_tuesday() || test_recur_monthly_last_friday() || test_recur_yearly()
         || test_recur_no_end() || test_recur_exdate_and_override() || test_recur_override_fields()
