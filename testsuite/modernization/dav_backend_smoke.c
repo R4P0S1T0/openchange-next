@@ -4291,6 +4291,17 @@ static int test_cal_save_new_put(void)
     CHECK((name = cal_stored_with("SUMMARY:Nova serie\r\n", NULL)) && (body = cal_stored(name)));
     CHECK(strstr(body, talloc_asprintf(root, "UID:%.36s\r\n", name)) && strstr(body, "RRULE:FREQ=WEEKLY;COUNT=4"));
     CHECK(strstr(body, "DTSTART;TZID=" SP ":20261126T090000\r\n"));
+    /* I4: a vCal-Uid GOID with CR/LF (from someone else's meeting request) never reaches the UID line */
+    CHECK((goid = dav_cal_goid(root, "evil\r\nX-EVIL:1")) && dav_cal_uid(root, goid) == NULL);
+    CHECK(B.folder.create_message(f, root, 0x99990003, 0, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, props(5, PidTagMessageClass, "IPM.Appointment", PidTagSubject, "Injetado",
+                                                 t->start_whole, ft_at(ft_utc(2026, 11, 27, 12, 0)), t->end_whole, ft_at(ft_utc(2026, 11, 27, 13, 0)),
+                                                 t->global_object_id, goid)) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    CHECK((name = cal_stored_with("SUMMARY:Injetado\r\n", NULL)) && (body = cal_stored(name)));
+    CHECK(strstr(body, talloc_asprintf(root, "UID:%.36s\r\n", name)) && !strstr(body, "X-EVIL") && !strstr(body, "evil"));
+    CHECK((goid = dav_cal_goid(root, "tab\there")) && dav_cal_uid(root, goid) == NULL);
+    CHECK((goid = dav_cal_goid(root, "del\x7f")) && dav_cal_uid(root, goid) == NULL);
     backend_down();
     return 0;
 }

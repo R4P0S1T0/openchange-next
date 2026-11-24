@@ -428,8 +428,13 @@ _PUBLIC_ char *dav_cal_uid(TALLOC_CTX *mem, const struct Binary_r *g)
 	uint32_t i;
 
 	if (!g || !g->lpb) return NULL;
-	if (g->cb >= GOID_HEAD + 12 && memcmp(g->lpb + GOID_HEAD, VCAL_UID, 12) == 0)
-		return talloc_strndup(mem, (const char *)g->lpb + GOID_HEAD + 12, strnlen((const char *)g->lpb + GOID_HEAD + 12, g->cb - GOID_HEAD - 12));
+	if (g->cb >= GOID_HEAD + 12 && memcmp(g->lpb + GOID_HEAD, VCAL_UID, 12) == 0) {
+		/* sender-controlled bytes: a control character would inject lines into the UID; NULL = a new UID */
+		out = talloc_strndup(mem, (const char *)g->lpb + GOID_HEAD + 12, strnlen((const char *)g->lpb + GOID_HEAD + 12, g->cb - GOID_HEAD - 12));
+		for (i = 0; out && out[i]; i++)
+			if ((unsigned char)out[i] < 0x20 || out[i] == 0x7f) { talloc_free(out); return NULL; }
+		return out;
+	}
 	out = talloc_array(mem, char, 2 * g->cb + 1);
 	for (i = 0; out && i < g->cb; i++) sprintf(out + 2 * i, "%02X", g->lpb[i]);
 	return out;
