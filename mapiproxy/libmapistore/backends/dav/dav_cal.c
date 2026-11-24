@@ -891,7 +891,9 @@ static char *store_tzid(TALLOC_CTX *mem, const struct TimeZoneDefinition *def, c
 {
 	const char *w;
 
-	if (b && b->tzid[0] && def->keyName && (w = dav_tz_windows(b->tzid)) && strcmp(w, def->keyName) == 0) return b->tzid;
+	/* the key the read side gave Outlook for b->tzid: its Windows zone, or the TZID itself (a Windows or custom name) */
+	if (b && b->tzid[0] && def->keyName && (w = dav_tz_windows(b->tzid) ? dav_tz_windows(b->tzid) : b->tzid)
+	    && strcasecmp(w, def->keyName) == 0) return b->tzid;
 	if (def->keyName && strcmp(def->keyName, "UTC") == 0) return talloc_strdup(mem, "");
 	if (b && b->floating && def->keyName) {	/* the server's zone: a floating time stays floating */
 		char *lz = local_tzid(mem, b->start);

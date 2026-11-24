@@ -4368,6 +4368,45 @@ static int test_cal_save_patch_only_touched(void)
     return 0;
 }
 
+/* I1: a Windows-name TZID (Exchange/M365 invites) is the zone Outlook sends back: an unchanged time stays byte for byte. */
+static int test_cal_windows_tzid_kept(void)
+{
+    static const char *const stamps[] = { "DTSTAMP:", "LAST-MODIFIED:", "TRIGGER", NULL };
+    struct dav_folder *f;
+    struct SRow *row;
+    uint32_t ten = 10;
+    uint64_t mid;
+    size_t len;
+    char *inv = slurp("cal/invite_windows_tz.ics", &len), *own, *body;
+
+    CHECK(!cal_up() && inv);
+    /* someone else's invite, only the reminder changed: allowed, only the VALARM and the stamps differ */
+    if (cal_put(WCAL "win.ics", inv)) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Planejamento M365")));
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, f->ctx->cal_tags.reminder_delta, &ten);
+    if (upload(f, mid, row, MAPISTORE_SUCCESS)) return 1;
+    body = cal_stored("win.ics");
+    CHECK(strstr(body, "TRIGGER;RELATED=START:-PT10M\r\n") && strstr(body, "SEQUENCE:0\r\n"));
+    CHECK(!strcmp(without(body, stamps, false), without(unfold(talloc_strdup(root, inv)), stamps, false)));
+    /* the user's own event with that TZID, a new title: no TZID, VTIMEZONE or SEQUENCE change */
+    own = unfold(talloc_strdup(root, inv));
+    own = talloc_asprintf(root, "%.*sUID:own-%s", (int)(strstr(own, "ORGANIZER") - own), own, strstr(own, "UID:") + 4);
+    memcpy(strstr(own, "Planejamento M365"), "Evento proprio 01", 17);	/* same length */
+    if (cal_put(WCAL "winown.ics", own)) return 1;
+    CHECK((mid = cal_mid(f, "Evento proprio 01")));
+    CHECK((row = outlook_has(f, mid)) != NULL);
+    row_put(row, PidTagSubject, "Evento proprio 02");
+    if (upload(f, mid, row, MAPISTORE_SUCCESS)) return 1;
+    body = cal_stored("winown.ics");
+    CHECK(strstr(body, "SUMMARY;LANGUAGE=pt-BR:Evento proprio 02\r\n") && strstr(body, "SEQUENCE:0\r\n"));
+    CHECK(strstr(body, "DTSTART;TZID=E. South America Standard Time:20261202T100000\r\n")
+          && strstr(body, "DTEND;TZID=E. South America Standard Time:20261202T110000\r\n"));
+    CHECK(!strstr(body, "America/Sao_Paulo") && !strstr(strstr(body, "BEGIN:VTIMEZONE") + 1, "BEGIN:VTIMEZONE"));
+    backend_down();
+    return 0;
+}
+
 /* Someone else's meeting: its time, subject and place are the organizer's. */
 static int test_cal_invite_time_change_denied(void)
 {
@@ -5208,7 +5247,7 @@ int main(int argc, char **argv)
         || test_cal_save_new_put() || test_cal_save_patch_only_touched() || test_cal_merge_move_vs_rename()
         || test_cal_merge_both_move_newer_wins_line() || test_cal_merge_rule_vs_override_rule_newer()
         || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_save_exception_from_outlook()
-        || test_cal_invite_time_change_denied() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
+        || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
         || test_cal_dismiss_not_written() || test_cal_reminder_off_before_fire_written()
         || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()
         || test_cal_merge_server_rule_newer() || test_cal_merge_outlook_override_newer() || test_cal_merge_locked_server_wins_silent()
