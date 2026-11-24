@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -27,6 +28,7 @@
 #include "dav_ical.h"
 #include "dav_tz.h"
 #include "dav_recur.h"
+#include "dav_cal.h"
 #include "dav_map.h"
 #include "dav_http.h"
 #include "dav_fpstore.h"
@@ -3035,6 +3037,395 @@ static int test_recur_stale_exdate_kept(void)
     return 0;
 }
 
+/* ---- appointments: dav_cal ---- */
+
+static const struct dav_cal_tags cal_tags = {
+    .start_whole = 0x82000000 | PT_SYSTIME, .end_whole = 0x82010000 | PT_SYSTIME, .duration = 0x82020000 | PT_LONG,
+    .sub_type = 0x82030000 | PT_BOOLEAN, .recur = 0x82040000 | PT_BINARY, .state_flags = 0x82050000 | PT_LONG,
+    .recurring = 0x82060000 | PT_BOOLEAN, .recurrence_type = 0x82070000 | PT_LONG,
+    .recurrence_pattern = 0x82080000 | PT_UNICODE, .clip_start = 0x82090000 | PT_SYSTIME,
+    .clip_end = 0x820A0000 | PT_SYSTIME, .tz_struct = 0x820B0000 | PT_BINARY, .tz_description = 0x820C0000 | PT_UNICODE,
+    .tz_start_display = 0x820D0000 | PT_BINARY, .tz_end_display = 0x820E0000 | PT_BINARY,
+    .tz_recur = 0x820F0000 | PT_BINARY, .busy_status = 0x82100000 | PT_LONG, .location = 0x82110000 | PT_UNICODE,
+    .reminder_set = 0x82120000 | PT_BOOLEAN, .reminder_delta = 0x82130000 | PT_LONG,
+    .reminder_time = 0x82140000 | PT_SYSTIME, .reminder_signal_time = 0x82150000 | PT_SYSTIME,
+    .keywords = 0x82160000 | PT_MV_UNICODE, .global_object_id = 0x82170000 | PT_BINARY,
+    .clean_global_object_id = 0x82180000 | PT_BINARY, .sequence = 0x82190000 | PT_LONG,
+};
+
+static const char *const me[] = { "renan@example.test", "renan.alias@example.test", NULL };
+
+static struct dav_ical *cal_ical(const char *vevents)
+{
+    char *t = talloc_asprintf(root, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:" SP "\r\n"
+                              "BEGIN:STANDARD\r\nTZOFFSETFROM:-0300\r\nTZOFFSETTO:-0300\r\nDTSTART:19700101T000000\r\n"
+                              "END:STANDARD\r\nEND:VTIMEZONE\r\n%sEND:VCALENDAR\r\n", vevents);
+    return dav_ical_parse(root, t, strlen(t));
+}
+
+static void *cprop(const struct dav_ical *ic, uint32_t tag)
+{
+    void *v = NULL;
+    return dav_cal_get_prop(root, ic, &cal_tags, me, tag, &v) == MAPISTORE_SUCCESS ? v : NULL;
+}
+
+static int64_t ftv(void *v)
+{
+    struct FILETIME *f = v;
+    return f ? ((int64_t)f->dwHighDateTime << 32) | f->dwLowDateTime : -1;
+}
+
+static long lv(void *v) { return v ? (long)*(uint32_t *)v : -1; }
+static long bv(void *v) { return v ? (long)*(uint8_t *)v : -1; }
+
+static const char *const single_event =
+    "BEGIN:VEVENT\r\nUID:aaaa-1\r\nSUMMARY:Reuni\xc3\xa3o\r\nLOCATION:Sala 2\r\nDESCRIPTION:linha1\\nlinha2\r\n"
+    "DTSTART;TZID=" SP ":20261125T090000\r\nDTEND;TZID=" SP ":20261125T100000\r\nCLASS:PRIVATE\r\n"
+    "CATEGORIES:Azul,Verde\r\nX-MICROSOFT-CDO-BUSYSTATUS:TENTATIVE\r\nX-KEEP:yes\r\nSEQUENCE:3\r\n"
+    "BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nDESCRIPTION:Lembrete\r\nEND:VALARM\r\nEND:VEVENT\r\n";
+
+static int test_cal_props_single(void)
+{
+    struct dav_ical *ic = cal_ical(single_event);
+    struct dav_ical *tzic = ical_file("cal/tz_sao_paulo.ics");
+    struct TimeZoneDefinition *def;
+    struct TimeZoneStruct *ts;
+    struct Binary_r *b, *bs;
+    struct StringArrayW_r *kw;
+    int64_t st = ft_utc(2026, 11, 25, 12, 0);
+    CHECK(ic && tzic);
+    CHECK(!strcmp(cprop(ic, PidTagMessageClass), "IPM.Appointment"));
+    CHECK(!strcmp(cprop(ic, PidTagSubject), "Reuni\xc3\xa3o") && !strcmp(cprop(ic, PidTagNormalizedSubject), "Reuni\xc3\xa3o"));
+    CHECK(!strcmp(cprop(ic, cal_tags.location), "Sala 2") && !strcmp(cprop(ic, PidTagBody), "linha1\nlinha2"));
+    CHECK(ftv(cprop(ic, cal_tags.start_whole)) == st && ftv(cprop(ic, PidTagStartDate)) == st);
+    CHECK(ftv(cprop(ic, cal_tags.end_whole)) == st + 3600 * 10000000LL && ftv(cprop(ic, PidTagEndDate)) == st + 3600 * 10000000LL);
+    CHECK(lv(cprop(ic, cal_tags.duration)) == 60 && bv(cprop(ic, cal_tags.sub_type)) == 0);
+    CHECK(lv(cprop(ic, PidTagSensitivity)) == 2 && lv(cprop(ic, cal_tags.busy_status)) == 1 && lv(cprop(ic, cal_tags.sequence)) == 3);
+    CHECK((kw = cprop(ic, cal_tags.keywords)) && kw->cValues == 2 && !strcmp(kw->lppszW[0], "Azul") && !strcmp(kw->lppszW[1], "Verde"));
+    CHECK(bv(cprop(ic, cal_tags.reminder_set)) == 1 && lv(cprop(ic, cal_tags.reminder_delta)) == 15);
+    CHECK(ftv(cprop(ic, cal_tags.reminder_time)) == st && ftv(cprop(ic, cal_tags.reminder_signal_time)) == st - 15 * 60 * 10000000LL);
+    CHECK(lv(cprop(ic, cal_tags.state_flags)) == 0 && bv(cprop(ic, cal_tags.recurring)) == 0);
+    CHECK(cprop(ic, cal_tags.recur) == NULL && cprop(ic, PidTagSentRepresentingName) == NULL);
+    /* zone blobs: the object's own rules, in Outlook's windows name; the series variant flags the current rule */
+    CHECK(dav_tz_from_vtimezone(root, dav_ical_child(ic->root, "VTIMEZONE", 0), &def, &ts) == MAPISTORE_SUCCESS);
+    CHECK((b = cprop(ic, cal_tags.tz_start_display)) && (bs = set_TimeZoneDefinition(root, def)) && b->cb == bs->cb
+          && !memcmp(b->lpb, bs->lpb, b->cb));
+    CHECK((b = cprop(ic, cal_tags.tz_end_display)) && b->cb == bs->cb && !memcmp(b->lpb, bs->lpb, b->cb));
+    CHECK((b = cprop(ic, cal_tags.tz_recur)) && b->cb == bs->cb && memcmp(b->lpb, bs->lpb, b->cb) != 0);
+    CHECK((b = cprop(ic, cal_tags.tz_struct)) && (ts = get_TimeZoneStruct(root, b)) && ts->lBias == 180 && ts->lDaylightBias == 0);
+    CHECK(!strcmp(cprop(ic, cal_tags.tz_description), "E. South America Standard Time"));
+    /* identity: the UID, stable; the clean one has no date/creation parts */
+    CHECK((b = cprop(ic, cal_tags.global_object_id)) && !strcmp(dav_cal_uid(root, b), "aaaa-1"));
+    CHECK((b = cprop(ic, cal_tags.clean_global_object_id)) && !strcmp(dav_cal_uid(root, b), "aaaa-1"));
+    return 0;
+}
+
+static int test_cal_props_all_day_three_days(void)
+{
+    const char *ev = "BEGIN:VEVENT\r\nUID:d3\r\nSUMMARY:Feriado\r\nDTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261228\r\n"
+                     "TRANSP:TRANSPARENT\r\nEND:VEVENT\r\n";
+    struct dav_ical *ic = cal_ical(ev), *noz;
+    char *t = talloc_asprintf(root, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n%sEND:VCALENDAR\r\n", ev);
+    int64_t day = 86400 * 10000000LL;
+    CHECK(ic && (noz = dav_ical_parse(root, t, strlen(t))));
+    /* with the object's zone: local midnights (-03:00) */
+    CHECK(bv(cprop(ic, cal_tags.sub_type)) == 1 && lv(cprop(ic, cal_tags.busy_status)) == 0);
+    CHECK(ftv(cprop(ic, cal_tags.start_whole)) == ft_utc(2026, 12, 25, 3, 0));
+    CHECK(ftv(cprop(ic, cal_tags.end_whole)) == ftv(cprop(ic, cal_tags.start_whole)) + 3 * day);
+    CHECK(lv(cprop(ic, cal_tags.duration)) == 3 * 1440);
+    /* SOGo sends all-day events without a VTIMEZONE: UTC midnights and a UTC zone, so Outlook shows the same days */
+    CHECK(bv(cprop(noz, cal_tags.sub_type)) == 1 && ftv(cprop(noz, cal_tags.start_whole)) == ft_utc(2026, 12, 25, 0, 0));
+    CHECK(ftv(cprop(noz, cal_tags.end_whole)) == ft_utc(2026, 12, 28, 0, 0));
+    CHECK(!strcmp(cprop(noz, cal_tags.tz_description), "UTC") && bv(cprop(noz, cal_tags.reminder_set)) == 0);
+    /* a day-long event with no DTEND ends the next midnight */
+    ic = cal_ical("BEGIN:VEVENT\r\nUID:d1\r\nDTSTART;VALUE=DATE:20261225\r\nEND:VEVENT\r\n");
+    CHECK(ic && ftv(cprop(ic, cal_tags.end_whole)) - ftv(cprop(ic, cal_tags.start_whole)) == day);
+    return 0;
+}
+
+static int test_cal_props_series(void)
+{
+    struct dav_ical *ic = cal_ical("BEGIN:VEVENT\r\nUID:s1\r\nSUMMARY:Semanal\r\nDTSTART;TZID=" SP ":20261123T090000\r\n"
+                                   "DTEND;TZID=" SP ":20261123T100000\r\nRRULE:FREQ=WEEKLY;COUNT=4;BYDAY=MO\r\nEND:VEVENT\r\n");
+    struct AppointmentRecurrencePattern *arp;
+    struct Binary_r *b;
+    CHECK(ic && bv(cprop(ic, cal_tags.recurring)) == 1 && lv(cprop(ic, cal_tags.recurrence_type)) == 2);
+    CHECK((b = cprop(ic, cal_tags.recur)) && (arp = get_AppointmentRecurrencePattern(root, b)));
+    CHECK(arp->RecurrencePattern.RecurFrequency == RecurFrequency_Weekly && arp->RecurrencePattern.OccurrenceCount == 4);
+    CHECK(ftv(cprop(ic, cal_tags.clip_start)) == (int64_t)arp->RecurrencePattern.StartDate * 600000000LL);
+    CHECK(ftv(cprop(ic, cal_tags.clip_start)) == ft_utc(2026, 11, 23, 0, 0));
+    CHECK(ftv(cprop(ic, cal_tags.clip_end)) == ft_utc(2026, 12, 14, 0, 0));
+    CHECK(cprop(ic, cal_tags.recurrence_pattern) != NULL && ftv(cprop(ic, cal_tags.start_whole)) == ft_utc(2026, 11, 23, 12, 0));
+    /* no end: Outlook's "never" date */
+    ic = cal_ical("BEGIN:VEVENT\r\nUID:s2\r\nDTSTART;TZID=" SP ":20100104T090000\r\nDTEND;TZID=" SP ":20100104T100000\r\n"
+                  "RRULE:FREQ=DAILY\r\nEND:VEVENT\r\n");
+    CHECK(ic && (b = cprop(ic, cal_tags.recur)) && ftv(cprop(ic, cal_tags.clip_end)) == 0x5AE980DFLL * 600000000LL);
+    return 0;
+}
+
+static int test_cal_props_unsupported_series(void)
+{
+    struct dav_ical *ic = cal_ical("BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Estranha\r\nDESCRIPTION:texto\r\nDTSTART;TZID=" SP ":20261123T090000\r\n"
+                                   "DTEND;TZID=" SP ":20261123T100000\r\nRRULE:FREQ=DAILY;BYHOUR=9,10\r\nEND:VEVENT\r\n");
+    CHECK(ic && bv(cprop(ic, cal_tags.recurring)) == 0 && cprop(ic, cal_tags.recur) == NULL && cprop(ic, cal_tags.clip_start) == NULL);
+    CHECK(!strcmp(cprop(ic, PidTagBody), "[s\xc3\xa9rie n\xc3\xa3o suportada pelo Outlook: FREQ=DAILY;BYHOUR=9,10]\r\ntexto"));
+    CHECK(ftv(cprop(ic, cal_tags.start_whole)) == ft_utc(2026, 11, 23, 12, 0) && !strcmp(cprop(ic, PidTagSubject), "Estranha"));
+    /* the line is alone when there is no description */
+    ic = cal_ical("BEGIN:VEVENT\r\nUID:u2\r\nDTSTART;TZID=" SP ":20261123T090000\r\nRRULE:FREQ=DAILY;BYHOUR=9\r\nEND:VEVENT\r\n");
+    CHECK(ic && !strcmp(cprop(ic, PidTagBody), "[s\xc3\xa9rie n\xc3\xa3o suportada pelo Outlook: FREQ=DAILY;BYHOUR=9]\r\n"));
+    return 0;
+}
+
+static int test_cal_props_invite(void)
+{
+    struct dav_ical *ic = ical_file("cal/invite_12_attendees.ics");
+    const char *const other[] = { "ana@example.invalid", NULL };
+    struct dav_cal_attendee *a;
+    void *v = NULL;
+    size_t n;
+    CHECK(ic && lv(cprop(ic, cal_tags.state_flags)) == 3);	/* asfMeeting | asfReceived */
+    CHECK(!strcmp(cprop(ic, PidTagSentRepresentingName), "Ana Exemplo") && !strcmp(cprop(ic, PidTagSentRepresentingEmailAddress), "ana@example.invalid"));
+    CHECK(!strcmp(cprop(ic, PidTagSentRepresentingAddressType), "SMTP") && !strcmp(cprop(ic, PidTagSenderEmailAddress), "ana@example.invalid"));
+    CHECK((a = dav_cal_attendees(root, ic, &n)) && n == 12 && !strcmp(a[0].email, "pessoa00@example.invalid"));
+    CHECK(!strcmp(a[11].name, "Pessoa Numero 11") && a[0].type == MAPI_TO);
+    /* the organizer is the user: a meeting, not a received one, nothing "from" anybody else */
+    CHECK(dav_cal_get_prop(root, ic, &cal_tags, other, cal_tags.state_flags, &v) == MAPISTORE_SUCCESS && *(uint32_t *)v == 1);
+    CHECK(dav_cal_get_prop(root, ic, &cal_tags, other, PidTagSentRepresentingName, &v) == MAPISTORE_ERR_NOT_FOUND);
+    return 0;
+}
+
+static int test_cal_goid_roundtrip(void)
+{
+    const char *outlook = "040000008200E00074C5B7101A82E0080000000010AB4C1F0E55D701000000000000000005000000" "12345678AB";
+    struct Binary_r *g = dav_cal_goid(root, outlook), *s;
+    const char *sogo = "11111111-aaaa-bbbb-cccc-000000000001";
+    CHECK(g && g->cb == 45 && g->lpb[0] == 0x04 && g->lpb[16] == 0x00 && g->lpb[40] == 0x12 && g->lpb[44] == 0xAB);
+    CHECK(!strcmp(dav_cal_uid(root, g), outlook));
+    CHECK((s = dav_cal_goid(root, sogo)) && !memcmp(s->lpb, g->lpb, 16));
+    CHECK(!memcmp(s->lpb + 40, "vCal-Uid\x01\x00\x00\x00", 12) && !strcmp((char *)s->lpb + 52, sogo));
+    CHECK(!strcmp(dav_cal_uid(root, s), sogo));
+    CHECK(dav_cal_goid(root, "") != NULL && dav_cal_uid(root, NULL) == NULL);
+    return 0;
+}
+
+static int test_cal_is_user(void)
+{
+    CHECK(dav_cal_is_user("mailto:Renan@example.test", "renan@example.test", NULL) && dav_cal_is_user("renan@example.test", "renan@example.test", NULL));
+    CHECK(dav_cal_is_user("MAILTO:renan.alias@example.test", "renan@example.test", me));
+    CHECK(dav_cal_is_user("mailto:alias2@example.test", "renan@example.test", (const char *const[]){ "mailto:ALIAS2@example.test", NULL }));
+    CHECK(!dav_cal_is_user("mailto:ana@example.invalid", "renan@example.test", me));
+    CHECK(!dav_cal_is_user("mailto:renan@example.test.evil", "renan@example.test", NULL));
+    CHECK(dav_cal_is_user(NULL, "renan@example.test", NULL) && dav_cal_is_user("", NULL, NULL));	/* no ORGANIZER: the user's own */
+    return 0;
+}
+
+static char *busy_of(struct dav_ical *ic) { return dav_cfield_get(root, ic, dav_ical_master(ic), DAV_C_BUSY); }
+
+static int test_cal_busy_table(void)
+{
+    static const char *const xs[] = { "FREE", "TENTATIVE", "BUSY", "OOF", "WORKINGELSEWHERE" };
+    struct dav_ical *ic;
+    struct dav_line *l;
+    char *out;
+    int i;
+    for (i = 0; i < 5; i++) {	/* read */
+        char *t = talloc_asprintf(root, "BEGIN:VEVENT\r\nUID:b\r\nDTSTART:20261125T120000Z\r\nTRANSP:OPAQUE\r\n"
+                                  "X-MICROSOFT-CDO-BUSYSTATUS:%s\r\nEND:VEVENT\r\n", xs[i]);
+        CHECK((ic = cal_ical(t)));
+        CHECK(!strcmp(busy_of(ic), talloc_asprintf(root, "%d", i)));
+    }
+    CHECK((ic = cal_ical("BEGIN:VEVENT\r\nUID:b\r\nDTSTART:20261125T120000Z\r\nTRANSP:TRANSPARENT\r\nX-MICROSOFT-CDO-BUSYSTATUS:OOF\r\nEND:VEVENT\r\n")));
+    CHECK(!strcmp(busy_of(ic), "0"));	/* TRANSPARENT wins */
+    CHECK((ic = cal_ical("BEGIN:VEVENT\r\nUID:b\r\nDTSTART:20261125T120000Z\r\nEND:VEVENT\r\n")) && !strcmp(busy_of(ic), "2"));
+    for (i = 0; i < 5; i++) {	/* write, from every state */
+        char *t = talloc_asprintf(root, "BEGIN:VEVENT\r\nUID:b\r\nDTSTART:20261125T120000Z\r\nTRANSP:OPAQUE\r\n"
+                                  "X-MICROSOFT-CDO-BUSYSTATUS:%s\r\nX-KEEP:1\r\nEND:VEVENT\r\n", xs[(i + 2) % 5]);
+        CHECK((ic = cal_ical(t)));
+        dav_cfield_set(ic, dav_ical_master(ic), DAV_C_BUSY, talloc_asprintf(root, "%d", i));
+        CHECK(!strcmp(busy_of(ic), talloc_asprintf(root, "%d", i)));
+        l = dav_icomp_find(dav_ical_master(ic), "X-KEEP", 0);
+        CHECK(l && !l->touched);
+        l = dav_icomp_find(dav_ical_master(ic), "X-MICROSOFT-CDO-BUSYSTATUS", 0);
+        if (i == 1 || i == 3 || i == 4) CHECK(l && !strcasecmp(l->value, xs[i]));
+        if (i == 2) CHECK(!l || !strcasecmp(l->value, "BUSY"));
+        CHECK(!strcasecmp(dav_icomp_find(dav_ical_master(ic), "TRANSP", 0)->value, i == 0 ? "TRANSPARENT" : "OPAQUE"));
+    }
+    /* busy over an event that says BUSY already, and a no-op set: not one byte changes */
+    CHECK((ic = cal_ical("BEGIN:VEVENT\r\nUID:b\r\nDTSTART:20261125T120000Z\r\nTRANSP:OPAQUE\r\nX-MICROSOFT-CDO-BUSYSTATUS:BUSY\r\nEND:VEVENT\r\n")));
+    out = dav_ical_render(root, ic);
+    dav_cfield_set(ic, dav_ical_master(ic), DAV_C_BUSY, "2");
+    CHECK(!strcmp(out, dav_ical_render(root, ic)));
+    return 0;
+}
+
+static int test_cal_alarm_only_display_mapped(void)
+{
+    const char *email = "BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT5M\r\nSUMMARY:x\r\nEND:VALARM\r\n";
+    char *t = talloc_asprintf(root, "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261125T120000Z\r\n%sBEGIN:VALARM\r\nTRIGGER:-PT30M\r\n"
+                              "ACTION:DISPLAY\r\nDESCRIPTION:Lembrete\r\nEND:VALARM\r\nEND:VEVENT\r\n", email);
+    struct dav_ical *ic = cal_ical(t);
+    struct dav_icomp *m;
+    char *out;
+    CHECK(ic && (m = dav_ical_master(ic)) && !strcmp(dav_cfield_get(root, ic, m, DAV_C_ALARM), "30"));
+    CHECK(bv(cprop(ic, cal_tags.reminder_set)) == 1 && lv(cprop(ic, cal_tags.reminder_delta)) == 30);
+    dav_cfield_set(ic, m, DAV_C_ALARM, "10");
+    out = dav_ical_render(root, ic);
+    CHECK(strstr(out, email) != NULL && strstr(out, "TRIGGER:-PT10M\r\n") && !strstr(out, "-PT30M"));
+    CHECK(strstr(out, "DESCRIPTION:Lembrete\r\n") != NULL);
+    dav_cfield_set(ic, m, DAV_C_ALARM, NULL);	/* off: the display one goes, the e-mail one stays */
+    out = dav_ical_render(root, ic);
+    CHECK(strstr(out, email) && !strstr(out, "DISPLAY") && dav_cfield_get(root, ic, m, DAV_C_ALARM) == NULL);
+    dav_cfield_set(ic, m, DAV_C_ALARM, "15");	/* on again: a new display alarm, the e-mail one untouched */
+    out = dav_ical_render(root, ic);
+    CHECK(strstr(out, email) && strstr(out, "TRIGGER:-PT15M\r\n") && strstr(out, "ACTION:DISPLAY\r\n"));
+    /* only an e-mail alarm: no reminder in Outlook */
+    ic = cal_ical(talloc_asprintf(root, "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261125T120000Z\r\n%sEND:VEVENT\r\n", email));
+    CHECK(ic && dav_cfield_get(root, ic, dav_ical_master(ic), DAV_C_ALARM) == NULL && bv(cprop(ic, cal_tags.reminder_set)) == 0);
+    /* an alarm after the start or at an absolute time is not Outlook's reminder */
+    ic = cal_ical("BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261125T120000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:-PT5M\r\n"
+                  "END:VALARM\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;VALUE=DATE-TIME:20261125T110000Z\r\nEND:VALARM\r\nEND:VEVENT\r\n");
+    CHECK(ic && dav_cfield_get(root, ic, dav_ical_master(ic), DAV_C_ALARM) == NULL);
+    return 0;
+}
+
+static struct SRow *cal_row_of(const uint32_t *tags, size_t n, const struct dav_ical *ic)
+{
+    struct SRow *r = talloc_zero(root, struct SRow);
+    size_t i;
+    r->lpProps = talloc_zero_array(r, struct SPropValue, n);
+    for (i = 0; i < n; i++) {
+        void *v = cprop(ic, tags[i]);
+        if (!v) continue;
+        r->lpProps[r->cValues].ulPropTag = tags[i];
+        switch (tags[i] & 0xFFFF) {
+        case PT_UNICODE: r->lpProps[r->cValues].value.lpszW = v; break;
+        case PT_LONG: r->lpProps[r->cValues].value.l = *(uint32_t *)v; break;
+        case PT_BOOLEAN: r->lpProps[r->cValues].value.b = *(uint8_t *)v; break;
+        case PT_SYSTIME: r->lpProps[r->cValues].value.ft = *(struct FILETIME *)v; break;
+        case PT_BINARY: r->lpProps[r->cValues].value.bin = *(struct Binary_r *)v; break;
+        case PT_MV_UNICODE: r->lpProps[r->cValues].value.MVszW = *(struct StringArrayW_r *)v; break;
+        }
+        r->cValues++;
+    }
+    return r;
+}
+
+static const uint32_t outlook_tags[] = {
+    PidTagSubject, PidTagBody, PidTagSensitivity, 0x82110000 | PT_UNICODE /* location */, 0x82000000 | PT_SYSTIME,
+    0x82010000 | PT_SYSTIME, 0x82030000 | PT_BOOLEAN, 0x82040000 | PT_BINARY, 0x82060000 | PT_BOOLEAN,
+    0x820D0000 | PT_BINARY, 0x820E0000 | PT_BINARY, 0x820F0000 | PT_BINARY, 0x82100000 | PT_LONG,
+    0x82120000 | PT_BOOLEAN, 0x82130000 | PT_LONG, 0x82160000 | PT_MV_UNICODE,
+};
+
+/* what get_prop gives Outlook, Outlook sends back: every field of the object comes out as it is stored */
+static int fields_equal(struct dav_ical *ic)
+{
+    char *v[DAV_C_COUNT];
+    bool p[DAV_C_COUNT];
+    struct SRow *r = cal_row_of(outlook_tags, sizeof outlook_tags / sizeof *outlook_tags, ic);
+    int f;
+    dav_cal_props_to_fields(root, r, &cal_tags, ic, v, p);
+    for (f = 0; f < DAV_C_COUNT; f++) {
+        char *want = dav_cfield_get(root, ic, dav_ical_master(ic), f);
+        if (!p[f] && !want) continue;	/* nothing stored, nothing sent */
+        if (f == DAV_C_RULE && !p[f] && dav_icomp_find(dav_ical_master(ic), "RRULE", 0) && !dav_recur_supported(dav_ical_master(ic))) continue;
+        if (!p[f] || (want ? !v[f] || strcmp(want, v[f]) : v[f] != NULL)) {
+            fprintf(stderr, "cal field %d: present %d want [%s] got [%s]\n", f, p[f], want ? want : "(null)", v[f] ? v[f] : "(null)");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int test_cal_fields_roundtrip(void)
+{
+    struct dav_ical *ic;
+    CHECK((ic = cal_ical(single_event)) && fields_equal(ic));
+    CHECK((ic = cal_ical("BEGIN:VEVENT\r\nUID:d3\r\nSUMMARY:Feriado\r\nDTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261228\r\n"
+                         "TRANSP:TRANSPARENT\r\nEND:VEVENT\r\n")) && fields_equal(ic));
+    CHECK((ic = cal_ical("BEGIN:VEVENT\r\nUID:s1\r\nSUMMARY:Semanal\r\nDTSTART;TZID=" SP ":20261123T090000\r\n"
+                         "DTEND;TZID=" SP ":20261123T100000\r\nRRULE:FREQ=WEEKLY;COUNT=4;BYDAY=MO\r\nEXDATE;TZID=" SP ":20261130T090000\r\n"
+                         "END:VEVENT\r\n")) && fields_equal(ic));
+    CHECK((ic = cal_ical("BEGIN:VEVENT\r\nUID:u1\r\nDESCRIPTION:texto\r\nDTSTART:20261123T090000Z\r\nDTEND:20261123T100000Z\r\n"
+                         "RRULE:FREQ=DAILY;BYHOUR=9,10\r\nEND:VEVENT\r\n")) && fields_equal(ic));
+    return 0;
+}
+
+static int test_cal_fields_strip_body_line(void)
+{
+    struct dav_ical *ic = cal_ical("BEGIN:VEVENT\r\nUID:u1\r\nDESCRIPTION:texto\r\nDTSTART:20261123T090000Z\r\n"
+                                   "RRULE:FREQ=DAILY;BYHOUR=9,10\r\nEND:VEVENT\r\n");
+    struct SPropValue p[3] = { { .ulPropTag = PidTagBody }, { .ulPropTag = PidTagSubject }, { .ulPropTag = PidTagSensitivity } };
+    struct SRow r = { .cValues = 1, .lpProps = p };
+    char *v[DAV_C_COUNT];
+    bool pr[DAV_C_COUNT];
+    CHECK(ic);
+    p[0].value.lpszW = "[s\xc3\xa9rie n\xc3\xa3o suportada pelo Outlook: FREQ=DAILY;BYHOUR=9,10]\r\ntexto";
+    dav_cal_props_to_fields(root, &r, &cal_tags, ic, v, pr);
+    CHECK(pr[DAV_C_DESCRIPTION] && !strcmp(v[DAV_C_DESCRIPTION], "texto") && !pr[DAV_C_SUMMARY] && !pr[DAV_C_WHEN] && !pr[DAV_C_RULE]);
+    p[0].value.lpszW = "[s\xc3\xa9rie n\xc3\xa3o suportada pelo Outlook: FREQ=DAILY;BYHOUR=9,10]\r\n";	/* only the line: no description */
+    dav_cal_props_to_fields(root, &r, &cal_tags, ic, v, pr);
+    CHECK(pr[DAV_C_DESCRIPTION] && v[DAV_C_DESCRIPTION] == NULL);
+    p[0].value.lpszW = "primeira\r\nsegunda [s\xc3\xa9rie n\xc3\xa3o suportada pelo Outlook: x]";	/* only a first line is ours */
+    dav_cal_props_to_fields(root, &r, &cal_tags, ic, v, pr);
+    CHECK(!strcmp(v[DAV_C_DESCRIPTION], "primeira\nsegunda [s\xc3\xa9rie n\xc3\xa3o suportada pelo Outlook: x]"));
+    /* the unsupported series' rule is never rewritten from Outlook, whatever Recurring says */
+    p[0].ulPropTag = cal_tags.recurring | 0;
+    p[0].value.b = 0;
+    dav_cal_props_to_fields(root, &r, &cal_tags, ic, v, pr);
+    CHECK(!pr[DAV_C_RULE]);
+    /* private flag, subject */
+    p[1].value.lpszW = "Novo t\xc3\xadtulo";
+    p[2].value.l = 3;
+    r.cValues = 3;
+    dav_cal_props_to_fields(root, &r, &cal_tags, ic, v, pr);
+    CHECK(!strcmp(v[DAV_C_SUMMARY], "Novo t\xc3\xadtulo") && !strcmp(v[DAV_C_CLASS], "CONFIDENTIAL") && pr[DAV_C_CLASS]);
+    return 0;
+}
+
+static int test_cal_fields_set_when_and_rule(void)
+{
+    struct dav_ical *ic = cal_ical(single_event);
+    struct dav_icomp *m = dav_ical_master(ic);
+    char *w, *out;
+    CHECK(!strcmp(w = dav_cfield_get(root, ic, m, DAV_C_WHEN), "20261125T120000Z/20261125T130000Z/" SP "/time"));
+    out = dav_ical_render(root, ic);
+    dav_cfield_set(ic, m, DAV_C_WHEN, w);
+    CHECK(!strcmp(out, dav_ical_render(root, ic)));	/* the same value: untouched */
+    dav_cfield_set(ic, m, DAV_C_WHEN, "20261125T130000Z/20261125T150000Z/" SP "/time");
+    out = dav_ical_render(root, ic);
+    CHECK(strstr(out, "DTSTART;TZID=" SP ":20261125T100000\r\n") && strstr(out, "DTEND;TZID=" SP ":20261125T120000\r\n"));
+    dav_cfield_set(ic, m, DAV_C_WHEN, "20261225/20261227//date");
+    out = dav_ical_render(root, ic);
+    CHECK(strstr(out, "DTSTART;VALUE=DATE:20261225\r\n") && strstr(out, "DTEND;VALUE=DATE:20261227\r\n") && strstr(out, "X-KEEP:yes\r\n"));
+    CHECK(!strcmp(dav_cfield_get(root, ic, m, DAV_C_WHEN), "20261225/20261227//date"));
+    ic = cal_ical("BEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261125T120000Z\r\nDURATION:PT1H\r\nEND:VEVENT\r\n");
+    m = dav_ical_master(ic);
+    CHECK(!strcmp(dav_cfield_get(root, ic, m, DAV_C_WHEN), "20261125T120000Z/20261125T130000Z//time"));
+    dav_cfield_set(ic, m, DAV_C_WHEN, "20261125T120000Z/20261125T140000Z//time");
+    out = dav_ical_render(root, ic);
+    CHECK(strstr(out, "DTEND:20261125T140000Z\r\n") && !strstr(out, "DURATION"));
+    /* rule lines */
+    dav_cfield_set(ic, m, DAV_C_RULE, "RRULE:FREQ=DAILY;COUNT=3\nEXDATE:20261126T120000Z");
+    CHECK(!strcmp(dav_cfield_get(root, ic, m, DAV_C_RULE), "RRULE:FREQ=DAILY;COUNT=3\nEXDATE:20261126T120000Z"));
+    dav_cfield_set(ic, m, DAV_C_RULE, NULL);
+    CHECK(dav_cfield_get(root, ic, m, DAV_C_RULE) == NULL && !strstr(dav_ical_render(root, ic), "RRULE"));
+    /* text, categories, class */
+    dav_cfield_set(ic, m, DAV_C_SUMMARY, "a, b; c\nd");
+    CHECK(strstr(dav_ical_render(root, ic), "SUMMARY:a\\, b\\; c\\nd\r\n") && !strcmp(dav_cfield_get(root, ic, m, DAV_C_SUMMARY), "a, b; c\nd"));
+    dav_cfield_set(ic, m, DAV_C_CATEGORIES, "Azul,Verde");
+    dav_cfield_set(ic, m, DAV_C_CLASS, "PRIVATE");
+    CHECK(strstr(dav_ical_render(root, ic), "CATEGORIES:Azul,Verde\r\n") && !strcmp(dav_cfield_get(root, ic, m, DAV_C_CLASS), "PRIVATE"));
+    dav_cfield_set(ic, m, DAV_C_CLASS, NULL);
+    CHECK(dav_cfield_get(root, ic, m, DAV_C_CLASS) == NULL);
+    /* calendar fingerprints: their own ids, contacts ones unchanged */
+    CHECK(dav_fp(test_key, sizeof test_key, DAV_C_FP_ID(DAV_C_SUMMARY), "x") != dav_fp(test_key, sizeof test_key, DAV_C_FP_ID(DAV_C_LOCATION), "x"));
+    CHECK(dav_fp(test_key, sizeof test_key, DAV_C_FP_ID(DAV_C_SUMMARY), "x") != dav_fp(test_key, sizeof test_key, DAV_F_FN, "x"));
+    CHECK(dav_fp(test_key, sizeof test_key, DAV_C_FP_ID(DAV_C_SUMMARY), "x") != dav_fp(test_key, sizeof test_key, DAV_C_FP_ID(DAV_C_SUMMARY), NULL));
+    return 0;
+}
+
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -3075,6 +3466,10 @@ int main(int argc, char **argv)
         || test_recur_no_end() || test_recur_exdate_and_override() || test_recur_override_fields()
         || test_recur_lisbon_dst_series() || test_recur_unsupported() || test_recur_orphan_override()
         || test_recur_daily_since_2010_fast() || test_recur_far_orphan_override() || test_recur_stale_exdate_kept()
+        || test_cal_props_single() || test_cal_props_all_day_three_days() || test_cal_props_series()
+        || test_cal_props_unsupported_series() || test_cal_props_invite() || test_cal_goid_roundtrip() || test_cal_is_user()
+        || test_cal_busy_table() || test_cal_alarm_only_display_mapped() || test_cal_fields_roundtrip()
+        || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()) { fake_stop(); return 1; }
     printf("dav backend smoke: ok\n");
     talloc_free(root);

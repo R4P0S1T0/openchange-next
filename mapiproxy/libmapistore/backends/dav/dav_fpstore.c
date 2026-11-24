@@ -47,21 +47,28 @@ struct dav_fpstore {
 	struct fp_version	*versions;
 };
 
-uint64_t dav_fp(const uint8_t *key, size_t key_len, enum dav_field f, const char *value)
+uint64_t dav_fp(const uint8_t *key, size_t key_len, unsigned field_id, const char *value)
 {
-	size_t		len = value ? strlen(value) : 0;
-	uint8_t		*msg = malloc(len + 2), digest[32];
+	size_t		len = value ? strlen(value) : 0, hl = field_id > 0xFF ? 3 : 1;
+	uint8_t		*msg = malloc(len + hl + 1), digest[32];
 	uint64_t	fp = 0;
 	int		i;
 
 	if (!msg) return 0;
-	msg[0] = (uint8_t) f;
-	msg[1] = value ? 0x00 : 0x01;
-	if (len) memcpy(msg + 2, value, len);
-	if (gnutls_hmac_fast(GNUTLS_MAC_SHA256, key, key_len, msg, len + 2, digest) == 0) {
+	/* contacts ids (< 0x100) are one byte, as always; calendar ids (0x100 + field) get an 0xFF marker */
+	if (hl == 1) {
+		msg[0] = (uint8_t) field_id;
+	} else {
+		msg[0] = 0xFF;
+		msg[1] = (uint8_t)(field_id >> 8);
+		msg[2] = (uint8_t) field_id;
+	}
+	msg[hl] = value ? 0x00 : 0x01;
+	if (len) memcpy(msg + hl + 1, value, len);
+	if (gnutls_hmac_fast(GNUTLS_MAC_SHA256, key, key_len, msg, len + hl + 1, digest) == 0) {
 		for (i = 0; i < 8; i++) fp = (fp << 8) | digest[i];
 	}
-	explicit_bzero(msg, len + 2);
+	explicit_bzero(msg, len + hl + 1);
 	free(msg);
 	return fp;
 }

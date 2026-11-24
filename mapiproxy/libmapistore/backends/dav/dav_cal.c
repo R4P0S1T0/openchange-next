@@ -1,0 +1,885 @@
+/*
+   CalDAV mapistore backend: iCalendar appointment <-> merge fields <-> MAPI appointment
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 3 of the License, or
+   (at your option) any later version.
+
+   Reads the master VEVENT only (overrides are Task 5). Times: DATE values are midnights of the object's first
+   VTIMEZONE, or of UTC when it has none (SOGo sends all-day events without one), and the zone blobs say the
+   same zone, so Outlook shows the same days. A value Outlook sends back is compared as text (dav_cfield_*),
+   so an unchanged appointment gives the very text it was read as.
+   shortcut: floating times are read in the server's zone but shown with a UTC zone definition; upgrade when
+   a client that writes floating times is found.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+#include <ctype.h>
+#include <libical/ical.h>
+
+#include "libmapi/libmapi.h"
+#include "libmapi/libmapi_private.h"
+#include "libmapi/oc_log.h"
+#include "gen_ndr/ndr_property.h"
+#include "dav_tz.h"
+#include "dav_recur.h"
+#include "dav_cal.h"
+
+_Static_assert((int)DAV_C_COUNT <= (int)DAV_F_COUNT, "the fingerprint store's arrays are shared with contacts");
+
+#define FT_EPOCH	11644473600LL
+#define FT_SEC		10000000LL
+#define FT_DAY		(86400 * FT_SEC)
+#define GOID_HEAD	40
+#define VCAL_UID	"vCal-Uid\x01\x00\x00\x00"	/* 12 bytes */
+#define GOID_PREFIX	"040000008200E00074C5B7101A82E008"
+#define UNSUP_PREFIX	"[s\xc3\xa9rie n\xc3\xa3o suportada pelo Outlook:"
+#define BUSY_X		"X-MICROSOFT-CDO-BUSYSTATUS"
+#define UTC_ZONE	"BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:UTC\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:+0000\r\n" \
+			"TZOFFSETTO:+0000\r\nDTSTART:19700101T000000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n"
+
+/* ---- named properties ---- */
+
+static enum mapistore_error map_id(struct namedprops_context *np, const char *guid, uint32_t lid, uint16_t type, uint32_t *tag)
+{
+	struct MAPINAMEID nameid;
+
+	memset(&nameid, 0, sizeof nameid);
+	nameid.ulKind = MNID_ID;
+	GUID_from_string(guid, &nameid.lpguid);
+	nameid.kind.lid = lid;
+	return dav_map_nameid(np, nameid, type, tag);
+}
+
+_PUBLIC_ enum mapistore_error dav_cal_tags_resolve(struct namedprops_context *np, struct dav_cal_tags *t)
+{
+	const struct { const char *guid; uint32_t lid; uint16_t type; uint32_t *tag; } lids[] = {
+		{ PSETID_Appointment, 0x820D, PT_SYSTIME, &t->start_whole }, { PSETID_Appointment, 0x820E, PT_SYSTIME, &t->end_whole },
+		{ PSETID_Appointment, 0x8213, PT_LONG, &t->duration }, { PSETID_Appointment, 0x8215, PT_BOOLEAN, &t->sub_type },
+		{ PSETID_Appointment, 0x8216, PT_BINARY, &t->recur }, { PSETID_Appointment, 0x8217, PT_LONG, &t->state_flags },
+		{ PSETID_Appointment, 0x8223, PT_BOOLEAN, &t->recurring }, { PSETID_Appointment, 0x8231, PT_LONG, &t->recurrence_type },
+		{ PSETID_Appointment, 0x8232, PT_UNICODE, &t->recurrence_pattern }, { PSETID_Appointment, 0x8235, PT_SYSTIME, &t->clip_start },
+		{ PSETID_Appointment, 0x8236, PT_SYSTIME, &t->clip_end }, { PSETID_Appointment, 0x8233, PT_BINARY, &t->tz_struct },
+		{ PSETID_Appointment, 0x8234, PT_UNICODE, &t->tz_description }, { PSETID_Appointment, 0x825E, PT_BINARY, &t->tz_start_display },
+		{ PSETID_Appointment, 0x825F, PT_BINARY, &t->tz_end_display }, { PSETID_Appointment, 0x8260, PT_BINARY, &t->tz_recur },
+		{ PSETID_Appointment, 0x8205, PT_LONG, &t->busy_status }, { PSETID_Appointment, 0x8208, PT_UNICODE, &t->location },
+		{ PSETID_Appointment, 0x8201, PT_LONG, &t->sequence },
+		{ PSETID_Common, 0x8503, PT_BOOLEAN, &t->reminder_set }, { PSETID_Common, 0x8501, PT_LONG, &t->reminder_delta },
+		{ PSETID_Common, 0x8502, PT_SYSTIME, &t->reminder_time }, { PSETID_Common, 0x8560, PT_SYSTIME, &t->reminder_signal_time },
+		{ PSETID_Meeting, 0x0003, PT_BINARY, &t->global_object_id }, { PSETID_Meeting, 0x0023, PT_BINARY, &t->clean_global_object_id },
+	};
+	struct MAPINAMEID nameid;
+	enum mapistore_error ret;
+	size_t i;
+
+	for (i = 0; i < sizeof lids / sizeof lids[0]; i++) {
+		ret = map_id(np, lids[i].guid, lids[i].lid, lids[i].type, lids[i].tag);
+		if (ret != MAPISTORE_SUCCESS) return ret;
+	}
+	memset(&nameid, 0, sizeof nameid);	/* Keywords: a public string */
+	nameid.ulKind = MNID_STRING;
+	GUID_from_string(PS_PUBLIC_STRINGS, &nameid.lpguid);
+	nameid.kind.lpwstr.Name = "Keywords";
+	nameid.kind.lpwstr.NameSize = (strlen("Keywords") + 1) * 2;
+	return dav_map_nameid(np, nameid, PT_MV_UNICODE, &t->keywords);
+}
+
+/* ---- small helpers ---- */
+
+static char *ltext(TALLOC_CTX *mem, const struct dav_icomp *m, const char *name)
+{
+	struct dav_line *l = dav_icomp_find(m, name, 0);
+	char *u = l ? dav_text_unescape(mem, l->value) : NULL;
+
+	return u ? dav_text_clean(mem, u) : NULL;
+}
+
+static const char *strip_mailto(const char *s)
+{
+	return strncasecmp(s, "mailto:", 7) == 0 ? s + 7 : s;
+}
+
+static bool is_date(const struct dav_line *l)
+{
+	return l && strlen(l->value) == 8;
+}
+
+static bool ends_z(const struct dav_line *l)
+{
+	size_t n = strlen(l->value);
+
+	return n && (l->value[n - 1] == 'Z' || l->value[n - 1] == 'z');
+}
+
+static struct dav_icomp *vtz_find(const struct dav_ical *ic, const char *tzid)
+{
+	unsigned i;
+	struct dav_icomp *z;
+
+	for (i = 0; (z = dav_ical_child(ic->root, "VTIMEZONE", i)); i++) {
+		struct dav_line *l = dav_icomp_find(z, "TZID", 0);
+		if (!tzid || (l && strcmp(l->value, tzid) == 0)) return z;
+	}
+	return NULL;
+}
+
+static int64_t gm_ft(int y, int mo, int d, int h, int mi, int s)
+{
+	struct tm tm = { .tm_year = y - 1900, .tm_mon = mo - 1, .tm_mday = d, .tm_hour = h, .tm_min = mi, .tm_sec = s };
+
+	return ((int64_t)timegm(&tm) + FT_EPOCH) * FT_SEC;
+}
+
+/* "YYYYMMDDTHHMMSSZ" → FILETIME, 0 when malformed */
+static int64_t str_ft(const char *s)
+{
+	int y, mo, d, h, mi, sec;
+
+	if (!s || strlen(s) != 16 || sscanf(s, "%4d%2d%2dT%2d%2d%2dZ", &y, &mo, &d, &h, &mi, &sec) != 6) return 0;
+	return gm_ft(y, mo, d, h, mi, sec);
+}
+
+static int64_t date_ft_utc(const char *s)
+{
+	int y, mo, d;
+
+	if (!s || strlen(s) != 8 || sscanf(s, "%4d%2d%2d", &y, &mo, &d) != 3) return 0;
+	return gm_ft(y, mo, d, 0, 0, 0);
+}
+
+static char *date_add(TALLOC_CTX *mem, const char *d, int days)
+{
+	struct tm tm = { 0 };
+	int y, mo, dd;
+	time_t t;
+
+	if (sscanf(d, "%4d%2d%2d", &y, &mo, &dd) != 3) return NULL;
+	tm.tm_year = y - 1900; tm.tm_mon = mo - 1; tm.tm_mday = dd + days;
+	t = timegm(&tm);
+	if (!gmtime_r(&t, &tm)) return NULL;
+	return talloc_asprintf(mem, "%04d%02d%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+}
+
+static struct FILETIME *ft_new(TALLOC_CTX *mem, int64_t v)
+{
+	struct FILETIME *f = talloc(mem, struct FILETIME);
+
+	if (f) {
+		f->dwLowDateTime = (uint32_t)v;
+		f->dwHighDateTime = (uint32_t)(v >> 32);
+	}
+	return f;
+}
+
+static int64_t ft_of(const struct FILETIME *f)
+{
+	return ((int64_t)f->dwHighDateTime << 32) | f->dwLowDateTime;
+}
+
+static void *ulong_new(TALLOC_CTX *mem, uint32_t v)
+{
+	uint32_t *p = talloc(mem, uint32_t);
+
+	if (p) *p = v;
+	return p;
+}
+
+static void *bool_new(TALLOC_CTX *mem, bool v)
+{
+	uint8_t *p = talloc(mem, uint8_t);
+
+	if (p) *p = v ? 1 : 0;
+	return p;
+}
+
+/* ---- when: start, end, zone ---- */
+
+struct when {
+	int64_t		start, end;
+	char		*tzid;	/* "" for DATE, UTC and floating */
+	bool		date;
+};
+
+/* an instant of a DTSTART-like line; DATE values with no VTIMEZONE anywhere are UTC midnights */
+static int64_t line_ft(const struct dav_ical *ic, const struct dav_line *l)
+{
+	if (is_date(l) && !vtz_find(ic, NULL)) return date_ft_utc(l->value);
+	return dav_tz_utc(ic, l);
+}
+
+static bool when_of(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_icomp *m, struct when *w)
+{
+	struct dav_line *s = dav_icomp_find(m, "DTSTART", 0), *e = dav_icomp_find(m, "DTEND", 0), *d;
+	char *tz;
+
+	memset(w, 0, sizeof *w);
+	if (!s || !(w->start = line_ft(ic, s))) return false;
+	w->date = is_date(s);
+	tz = w->date || ends_z(s) ? NULL : dav_line_param(mem, s, "TZID");
+	w->tzid = tz ? tz : talloc_strdup(mem, "");
+	if (e && (w->end = line_ft(ic, e))) {
+	} else if ((d = dav_icomp_find(m, "DURATION", 0)) && !icaldurationtype_is_bad_duration(icaldurationtype_from_string(d->value))) {
+		w->end = w->start + (int64_t)icaldurationtype_as_int(icaldurationtype_from_string(d->value)) * FT_SEC;
+	} else {
+		w->end = w->date ? w->start + FT_DAY : w->start;
+	}
+	if (w->end < w->start) w->end = w->start;
+	return w->tzid != NULL;
+}
+
+/* The zone Outlook shows the event in: its TZID's VTIMEZONE; for a DATE the object's first one; else UTC. */
+static struct dav_icomp *zone_of(TALLOC_CTX *mem, const struct dav_ical *ic, const struct when *w)
+{
+	struct dav_icomp *z = w->tzid[0] ? vtz_find(ic, w->tzid) : w->date ? vtz_find(ic, NULL) : NULL;
+	struct dav_ical *utc;
+
+	if (z) return z;
+	utc = dav_ical_parse(mem, UTC_ZONE, strlen(UTC_ZONE));
+	return utc ? dav_ical_child(utc->root, "VTIMEZONE", 0) : NULL;
+}
+
+static struct TimeZoneDefinition *pull_tzdef(TALLOC_CTX *mem, const struct Binary_r *b)
+{
+	struct TimeZoneDefinition *d;
+	DATA_BLOB blob;
+
+	if (!b || !b->cb) return NULL;
+	d = talloc_zero(mem, struct TimeZoneDefinition);
+	blob.data = b->lpb;
+	blob.length = b->cb;
+	if (d && ndr_pull_struct_blob(&blob, d, d, (ndr_pull_flags_fn_t)ndr_pull_TimeZoneDefinition) != NDR_ERR_SUCCESS) {
+		talloc_free(d);
+		return NULL;
+	}
+	return d;
+}
+
+/* ---- series and the unsupported-series line ---- */
+
+enum series { SER_NONE, SER_OK, SER_UNSUPPORTED };
+
+static enum series series_of(const struct dav_icomp *m)
+{
+	if (!dav_icomp_find(m, "RRULE", 0)) return SER_NONE;
+	return dav_recur_supported(m) ? SER_OK : SER_UNSUPPORTED;
+}
+
+/* body without the first line when it is ours */
+static const char *strip_series_line(const char *body)
+{
+	const char *e;
+
+	if (strncmp(body, UNSUP_PREFIX, strlen(UNSUP_PREFIX)) != 0) return body;
+	e = body + strcspn(body, "\n");
+	return *e ? e + 1 : e;
+}
+
+/* ---- busy, alarm ---- */
+
+static const char *const busy_x[] = { "FREE", "TENTATIVE", "BUSY", "OOF", "WORKINGELSEWHERE" };
+
+static int busy_of(const struct dav_icomp *m)
+{
+	struct dav_line *t = dav_icomp_find(m, "TRANSP", 0), *x = dav_icomp_find(m, BUSY_X, 0);
+	int i;
+
+	if (t && strcasecmp(t->value, "TRANSPARENT") == 0) return 0;
+	for (i = 0; x && i < 5; i++) if (strcasecmp(x->value, busy_x[i]) == 0) return i;
+	return 2;
+}
+
+/* The first display alarm that is a plain "before start" trigger: Outlook's reminder. */
+static struct dav_icomp *display_alarm(const struct dav_icomp *m, long *minutes)
+{
+	struct dav_icomp *a;
+	unsigned i;
+
+	for (i = 0; (a = dav_ical_child(m, "VALARM", i)); i++) {
+		struct dav_line *act = dav_icomp_find(a, "ACTION", 0), *trg = dav_icomp_find(a, "TRIGGER", 0);
+		struct icaldurationtype d;
+		size_t k;
+		bool odd = false;
+
+		if (!act || strcasecmp(act->value, "DISPLAY") != 0 || !trg) continue;
+		for (k = 0; k < trg->nparams; k++)
+			if (strcasecmp(trg->params[k], "VALUE=DATE-TIME") == 0 || strcasecmp(trg->params[k], "RELATED=END") == 0) odd = true;
+		d = icaldurationtype_from_string(trg->value);
+		if (odd || icaldurationtype_is_bad_duration(d) || icaldurationtype_as_int(d) > 0) continue;
+		if (minutes) *minutes = -(long)(icaldurationtype_as_int(d) / 60);
+		return a;
+	}
+	return NULL;
+}
+
+/* ---- identity ---- */
+
+_PUBLIC_ bool dav_cal_is_user(const char *mailto, const char *username, const char *const *user_addrs)
+{
+	size_t i;
+
+	if (!mailto || !*mailto) return true;
+	mailto = strip_mailto(mailto);
+	if (username && strcasecmp(mailto, strip_mailto(username)) == 0) return true;
+	for (i = 0; user_addrs && user_addrs[i]; i++)
+		if (strcasecmp(mailto, strip_mailto(user_addrs[i])) == 0) return true;
+	return false;
+}
+
+static int hexval(int c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+_PUBLIC_ struct Binary_r *dav_cal_goid(TALLOC_CTX *mem, const char *uid)
+{
+	struct Binary_r *g = talloc_zero(mem, struct Binary_r);
+	size_t n = strlen(uid), i;
+	bool hex = n >= 2 * GOID_HEAD && n % 2 == 0 && strncasecmp(uid, GOID_PREFIX, 32) == 0;
+
+	for (i = 0; hex && i < n; i++) hex = hexval(uid[i]) >= 0;
+	if (!g) return NULL;
+	if (hex) {
+		g->cb = n / 2;
+		g->lpb = talloc_array(g, uint8_t, g->cb);
+		for (i = 0; g->lpb && i < g->cb; i++) g->lpb[i] = hexval(uid[2 * i]) << 4 | hexval(uid[2 * i + 1]);
+	} else {
+		static const uint8_t array_id[16] = { 0x04, 0x00, 0x00, 0x00, 0x82, 0x00, 0xE0, 0x00, 0x74, 0xC5, 0xB7, 0x10, 0x1A, 0x82, 0xE0, 0x08 };
+		uint32_t size = 12 + n + 1;
+
+		g->cb = GOID_HEAD + size;
+		g->lpb = talloc_zero_array(g, uint8_t, g->cb);
+		if (g->lpb) {
+			memcpy(g->lpb, array_id, 16);
+			for (i = 0; i < 4; i++) g->lpb[36 + i] = size >> (8 * i);
+			memcpy(g->lpb + GOID_HEAD, VCAL_UID, 12);
+			memcpy(g->lpb + GOID_HEAD + 12, uid, n);
+		}
+	}
+	if (!g->lpb) { talloc_free(g); return NULL; }
+	return g;
+}
+
+_PUBLIC_ char *dav_cal_uid(TALLOC_CTX *mem, const struct Binary_r *g)
+{
+	char *out;
+	uint32_t i;
+
+	if (!g || !g->lpb) return NULL;
+	if (g->cb >= GOID_HEAD + 12 && memcmp(g->lpb + GOID_HEAD, VCAL_UID, 12) == 0)
+		return talloc_strndup(mem, (const char *)g->lpb + GOID_HEAD + 12, strnlen((const char *)g->lpb + GOID_HEAD + 12, g->cb - GOID_HEAD - 12));
+	out = talloc_array(mem, char, 2 * g->cb + 1);
+	for (i = 0; out && i < g->cb; i++) sprintf(out + 2 * i, "%02X", g->lpb[i]);
+	return out;
+}
+
+/* [MS-OXOCAL]: the clean one has the year/month/day bytes zeroed */
+static struct Binary_r *clean_goid(TALLOC_CTX *mem, const char *uid)
+{
+	struct Binary_r *g = dav_cal_goid(mem, uid);
+
+	if (g && g->cb >= GOID_HEAD) memset(g->lpb + 16, 0, 4);
+	return g;
+}
+
+_PUBLIC_ struct dav_cal_attendee *dav_cal_attendees(TALLOC_CTX *mem, const struct dav_ical *ic, size_t *n)
+{
+	struct dav_icomp *m = dav_ical_master(ic);
+	struct dav_cal_attendee *a = NULL;
+	struct dav_line *l;
+	unsigned i;
+
+	*n = 0;
+	for (i = 0; m && (l = dav_icomp_find(m, "ATTENDEE", i)); i++) {
+		char *role = dav_line_param(mem, l, "ROLE"), *cn = dav_line_param(mem, l, "CN");
+		a = talloc_realloc(mem, a, struct dav_cal_attendee, i + 1);
+		if (!a) { *n = 0; return NULL; }
+		a[i].email = talloc_strdup(a, strip_mailto(l->value));
+		a[i].name = cn ? talloc_strdup(a, cn) : a[i].email;
+		a[i].type = role && strcasecmp(role, "OPT-PARTICIPANT") == 0 ? MAPI_CC : MAPI_TO;
+		*n = i + 1;
+	}
+	return a;
+}
+
+/* ---- fields ---- */
+
+static char *categories_get(TALLOC_CTX *mem, const struct dav_icomp *m)
+{
+	char *out = NULL;
+	struct dav_line *l;
+	unsigned i;
+
+	for (i = 0; (l = dav_icomp_find(m, "CATEGORIES", i)); i++)
+		if (*l->value) out = out ? talloc_asprintf(mem, "%s,%s", out, l->value) : talloc_strdup(mem, l->value);
+	return out;
+}
+
+static char *rule_get(TALLOC_CTX *mem, const struct dav_icomp *m)
+{
+	static const char *const names[] = { "RRULE", "EXDATE", "RDATE" };
+	char *out = NULL;
+	struct dav_line *l;
+	unsigned i, k;
+	size_t p;
+
+	for (k = 0; k < 3; k++) {
+		for (i = 0; (l = dav_icomp_find(m, names[k], i)); i++) {
+			char *line = talloc_strdup(mem, names[k]);
+			for (p = 0; p < l->nparams; p++) line = talloc_asprintf_append(line, ";%s", l->params[p]);
+			line = talloc_asprintf_append(line, ":%s", l->value);
+			out = out ? talloc_asprintf(mem, "%s\n%s", out, line) : line;
+		}
+	}
+	return out;
+}
+
+_PUBLIC_ char *dav_cfield_get(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_icomp *m, enum dav_cfield f)
+{
+	struct dav_line *l;
+	struct when w;
+	long min;
+
+	switch (f) {
+	case DAV_C_SUMMARY: return ltext(mem, m, "SUMMARY");
+	case DAV_C_LOCATION: return ltext(mem, m, "LOCATION");
+	case DAV_C_DESCRIPTION: return ltext(mem, m, "DESCRIPTION");
+	case DAV_C_CLASS:
+		l = dav_icomp_find(m, "CLASS", 0);
+		if (l && strcasecmp(l->value, "PRIVATE") == 0) return talloc_strdup(mem, "PRIVATE");
+		if (l && strcasecmp(l->value, "CONFIDENTIAL") == 0) return talloc_strdup(mem, "CONFIDENTIAL");
+		return NULL;
+	case DAV_C_BUSY: return talloc_asprintf(mem, "%d", busy_of(m));
+	case DAV_C_CATEGORIES: return categories_get(mem, m);
+	case DAV_C_ALARM: return display_alarm(m, &min) ? talloc_asprintf(mem, "%ld", min) : NULL;
+	case DAV_C_RULE: return rule_get(mem, m);
+	case DAV_C_WHEN:
+		if (!when_of(mem, ic, m, &w)) return NULL;
+		if (w.date) {
+			struct dav_line *e = dav_icomp_find(m, "DTEND", 0), *s = dav_icomp_find(m, "DTSTART", 0);
+			char *end;
+			if (e && is_date(e)) end = talloc_strdup(mem, e->value);
+			else end = date_add(mem, s->value, (int)((w.end - w.start) / FT_DAY) ? (int)((w.end - w.start) / FT_DAY) : 1);
+			return end ? talloc_asprintf(mem, "%s/%s//date", s->value, end) : NULL;
+		}
+		return talloc_asprintf(mem, "%s/%s/%s/time", dav_tz_local(mem, NULL, NULL, w.start, false),
+				       dav_tz_local(mem, NULL, NULL, w.end, false), w.tzid);
+	default: return NULL;
+	}
+}
+
+static void set_text(struct dav_icomp *m, const char *name, const char *value)
+{
+	TALLOC_CTX *tmp = talloc_new(NULL);
+
+	if (!value) dav_icomp_remove(m, name, 0);
+	else if (tmp) dav_icomp_set(m, name, 0, dav_text_escape(tmp, value), NULL);
+	talloc_free(tmp);
+}
+
+static void set_when(struct dav_ical *ic, struct dav_icomp *m, const char *text)
+{
+	static const char *const none[] = { NULL };
+	static const char *const date_p[] = { "VALUE=DATE", NULL };
+	const char *s = text, *e = strchr(s, '/'), *tz = e ? strchr(e + 1, '/') : NULL, *kind = strrchr(text, '/');
+	TALLOC_CTX *tmp = talloc_new(NULL);
+	char *sv, *ev, *tzid;
+	bool date;
+
+	if (!tmp || !tz || kind <= tz) { talloc_free(tmp); return; }
+	sv = talloc_strndup(tmp, s, e - s);
+	ev = talloc_strndup(tmp, e + 1, tz - e - 1);
+	tzid = talloc_strndup(tmp, tz + 1, kind - tz - 1);
+	kind++;
+	date = strcmp(kind, "date") == 0;
+	if (date) {
+		dav_icomp_set(m, "DTSTART", 0, sv, date_p);
+		dav_icomp_set(m, "DTEND", 0, ev, date_p);
+	} else if (*tzid) {
+		const char *params[] = { talloc_asprintf(tmp, "TZID=%s", tzid), NULL };
+		char *ls = dav_tz_local(tmp, ic, tzid, str_ft(sv), false), *le = dav_tz_local(tmp, ic, tzid, str_ft(ev), false);
+		if (!ls || !le) { talloc_free(tmp); return; }
+		dav_icomp_set(m, "DTSTART", 0, ls, params);
+		dav_icomp_set(m, "DTEND", 0, le, params);
+	} else {
+		dav_icomp_set(m, "DTSTART", 0, sv, none);
+		dav_icomp_set(m, "DTEND", 0, ev, none);
+	}
+	dav_icomp_remove(m, "DURATION", 0);
+	talloc_free(tmp);
+}
+
+static void set_busy(struct dav_icomp *m, int n)
+{
+	struct dav_line *t = dav_icomp_find(m, "TRANSP", 0), *x = dav_icomp_find(m, BUSY_X, 0);
+
+	if (n == 0) {
+		if (!t || strcasecmp(t->value, "TRANSPARENT") != 0) dav_icomp_set(m, "TRANSP", 0, "TRANSPARENT", NULL);
+		return;
+	}
+	if (!t || strcasecmp(t->value, "OPAQUE") != 0) dav_icomp_set(m, "TRANSP", 0, "OPAQUE", NULL);
+	if (n == 2) {
+		if (x && strcasecmp(x->value, "BUSY") != 0) dav_icomp_remove(m, BUSY_X, 0);
+	} else if (!x || strcasecmp(x->value, busy_x[n]) != 0) {
+		dav_icomp_set(m, BUSY_X, 0, busy_x[n], NULL);
+	}
+}
+
+static void set_alarm(struct dav_icomp *m, const char *value)
+{
+	struct dav_icomp *a = display_alarm(m, NULL);
+	long min = value ? atol(value) : 0;
+	char trig[32];
+
+	if (!value) {
+		if (a) dav_icomp_remove_child(m, a);
+		return;
+	}
+	snprintf(trig, sizeof trig, min ? "-PT%ldM" : "PT0M", min);
+	if (a) {
+		dav_icomp_set(a, "TRIGGER", 0, trig, NULL);
+	} else if ((a = dav_icomp_add_child(m, "VALARM"))) {
+		dav_icomp_set(a, "TRIGGER", 0, trig, NULL);
+		dav_icomp_set(a, "ACTION", 0, "DISPLAY", NULL);
+		dav_icomp_set(a, "DESCRIPTION", 0, "Reminder", NULL);
+	}
+}
+
+static void set_rule(struct dav_icomp *m, const char *value)
+{
+	static const char *const names[] = { "RRULE", "EXDATE", "RDATE" };
+	TALLOC_CTX *tmp = talloc_new(NULL);
+	char *copy = value ? talloc_strdup(tmp, value) : NULL, *save = NULL, *line;
+	unsigned k, seen[3] = { 0, 0, 0 };
+
+	for (k = 0; k < 3; k++) while (dav_icomp_find(m, names[k], 0)) dav_icomp_remove(m, names[k], 0);
+	for (line = copy ? strtok_r(copy, "\n", &save) : NULL; line; line = strtok_r(NULL, "\n", &save)) {
+		struct dav_line l;
+		const char **params;
+		size_t i;
+
+		dav_line_parse(tmp, &l, line, strlen(line), line, strlen(line));
+		for (k = 0; k < 3 && strcasecmp(l.name, names[k]) != 0; k++) ;
+		if (k == 3) continue;
+		params = talloc_zero_array(tmp, const char *, l.nparams + 1);
+		for (i = 0; params && i < l.nparams; i++) params[i] = l.params[i];
+		if (params) dav_icomp_set(m, names[k], seen[k]++, l.value, params);
+	}
+	talloc_free(tmp);
+}
+
+_PUBLIC_ void dav_cfield_set(struct dav_ical *ic, struct dav_icomp *m, enum dav_cfield f, const char *value)
+{
+	TALLOC_CTX *tmp = talloc_new(NULL);
+	char *cur;
+	struct dav_line *l;
+
+	if (value && !*value) value = NULL;
+	cur = tmp ? dav_cfield_get(tmp, ic, m, f) : NULL;
+	if (!tmp || (cur ? value && strcmp(cur, value) == 0 : !value)) goto out;	/* nothing to change: not one byte touched */
+	switch (f) {
+	case DAV_C_SUMMARY: set_text(m, "SUMMARY", value); break;
+	case DAV_C_LOCATION: set_text(m, "LOCATION", value); break;
+	case DAV_C_DESCRIPTION: set_text(m, "DESCRIPTION", value); break;
+	case DAV_C_WHEN: if (value) set_when(ic, m, value); break;
+	case DAV_C_BUSY: if (value && atoi(value) >= 0 && atoi(value) <= 4) set_busy(m, atoi(value)); break;
+	case DAV_C_CLASS:
+		if (!value) {
+			if (cur) dav_icomp_remove(m, "CLASS", 0);
+		} else if (!strcmp(value, "PRIVATE") || !strcmp(value, "CONFIDENTIAL")) {
+			dav_icomp_set(m, "CLASS", 0, value, NULL);
+		}
+		break;
+	case DAV_C_CATEGORIES:
+		if (value) dav_icomp_set(m, "CATEGORIES", 0, value, NULL);
+		else dav_icomp_remove(m, "CATEGORIES", 0);
+		while ((l = dav_icomp_find(m, "CATEGORIES", 1))) dav_icomp_remove(m, "CATEGORIES", 1);
+		break;
+	case DAV_C_ALARM: set_alarm(m, value); break;
+	case DAV_C_RULE: set_rule(m, value); break;
+	default: break;
+	}
+out:
+	talloc_free(tmp);
+}
+
+/* ---- MAPI view ---- */
+
+static struct Binary_r *tzdef_blob(TALLOC_CTX *mem, struct TimeZoneDefinition *def, bool recur)
+{
+	uint16_t i;
+
+	if (recur) for (i = 0; i < def->cRules; i++) if (def->TZRules[i].flags & TZRULE_FLAG_EFFECTIVE_TZREG) def->TZRules[i].flags |= TZRULE_FLAG_RECUR_CURRENT_TZREG;
+	return set_TimeZoneDefinition(mem, def);
+}
+
+static uint32_t recur_type(const struct AppointmentRecurrencePattern *a)
+{
+	switch (a->RecurrencePattern.RecurFrequency) {
+	case RecurFrequency_Daily: return 1;
+	case RecurFrequency_Weekly: return 2;
+	case RecurFrequency_Monthly: return 3;
+	case RecurFrequency_Yearly: return 4;
+	default: return 0;
+	}
+}
+
+static enum mapistore_error organizer_props(TALLOC_CTX *mem, const struct dav_icomp *m, const char *const *user_addrs, uint32_t tg, void **v)
+{
+	struct dav_line *org = dav_icomp_find(m, "ORGANIZER", 0);
+	char *cn;
+
+	if (!org || dav_cal_is_user(org->value, NULL, user_addrs)) return MAPISTORE_ERR_NOT_FOUND;
+	cn = dav_line_param(mem, org, "CN");
+	if (tg == PidTagSentRepresentingName || tg == PidTagSenderName) *v = cn ? cn : talloc_strdup(mem, strip_mailto(org->value));
+	else if (tg == PidTagSentRepresentingAddressType || tg == PidTagSenderAddressType) *v = talloc_strdup(mem, "SMTP");
+	else *v = talloc_strdup(mem, strip_mailto(org->value));
+	return *v ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+}
+
+_PUBLIC_ enum mapistore_error dav_cal_get_prop(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_cal_tags *t,
+					       const char *const *user_addrs, enum MAPITAGS tag, void **value)
+{
+	struct dav_icomp *m = dav_ical_master(ic);
+	uint32_t tg = tag;
+	enum series ser;
+	struct AppointmentRecurrencePattern *arp = NULL;
+	struct TimeZoneDefinition *def = NULL;
+	struct TimeZoneStruct *ts = NULL;
+	struct when w;
+	struct dav_line *l;
+	void *v = NULL;
+	char *s;
+	long min;
+	TALLOC_CTX *tmp;
+	enum mapistore_error ret = MAPISTORE_SUCCESS;
+
+	*value = NULL;
+	if (!m) return MAPISTORE_ERR_NOT_FOUND;
+	ser = series_of(m);
+	tmp = talloc_new(mem);
+	if (!tmp) return MAPISTORE_ERR_NO_MEMORY;
+
+	if (tag == PidTagMessageClass) {
+		v = talloc_strdup(mem, "IPM.Appointment");
+	} else if (tag == PidTagSubject || tag == PidTagNormalizedSubject) {
+		v = ltext(mem, m, "SUMMARY");
+	} else if (tg == t->location) {
+		v = ltext(mem, m, "LOCATION");
+	} else if (tag == PidTagBody) {
+		s = ltext(mem, m, "DESCRIPTION");
+		if (ser == SER_UNSUPPORTED) {
+			l = dav_icomp_find(m, "RRULE", 0);
+			v = talloc_asprintf(mem, UNSUP_PREFIX " %s]\r\n%s", l->value, s ? s : "");
+		} else {
+			v = s;
+		}
+	} else if (tag == PidTagSensitivity) {
+		s = dav_cfield_get(tmp, ic, m, DAV_C_CLASS);
+		v = ulong_new(mem, s ? (strcmp(s, "PRIVATE") == 0 ? 2 : 3) : 0);
+	} else if (tg == t->busy_status) {
+		v = ulong_new(mem, busy_of(m));
+	} else if (tg == t->sequence) {
+		l = dav_icomp_find(m, "SEQUENCE", 0);
+		v = ulong_new(mem, l ? (uint32_t)atol(l->value) : 0);
+	} else if (tg == t->keywords) {
+		struct StringArrayW_r *a = talloc_zero(mem, struct StringArrayW_r);
+		unsigned i, n = 0;
+		for (i = 0; a && (l = dav_icomp_find(m, "CATEGORIES", i)); i++) {
+			char *dup = talloc_strdup(tmp, l->value), *save = NULL, *it;
+			for (it = strtok_r(dup, ",", &save); it; it = strtok_r(NULL, ",", &save)) {
+				const char **arr = talloc_realloc(a, a->lppszW, const char *, n + 1);
+				if (!arr) break;
+				a->lppszW = arr;
+				a->lppszW[n++] = dav_text_unescape(a, it);
+			}
+		}
+		if (a && n) { a->cValues = n; v = a; }
+	} else if (tg == t->global_object_id || tg == t->clean_global_object_id) {
+		l = dav_icomp_find(m, "UID", 0);
+		v = l ? (tg == t->global_object_id ? dav_cal_goid(mem, l->value) : clean_goid(mem, l->value)) : NULL;
+	} else if (tg == t->state_flags || tag == PidTagSentRepresentingName || tag == PidTagSentRepresentingEmailAddress ||
+		   tag == PidTagSentRepresentingAddressType || tag == PidTagSenderName || tag == PidTagSenderEmailAddress ||
+		   tag == PidTagSenderAddressType) {
+		l = dav_icomp_find(m, "ORGANIZER", 0);
+		if (tg == t->state_flags) {
+			bool other = l && !dav_cal_is_user(l->value, NULL, user_addrs);
+			v = ulong_new(mem, other ? 3 : dav_icomp_find(m, "ATTENDEE", 0) ? 1 : 0);	/* asfMeeting | asfReceived */
+		} else {
+			ret = organizer_props(mem, m, user_addrs, tg, &v);
+		}
+	} else if (tg == t->reminder_set) {
+		v = bool_new(mem, display_alarm(m, NULL) != NULL);
+	} else if (tg == t->reminder_delta || tg == t->reminder_time || tg == t->reminder_signal_time) {
+		if (display_alarm(m, &min) && when_of(tmp, ic, m, &w)) {
+			if (tg == t->reminder_delta) v = ulong_new(mem, (uint32_t)min);
+			else v = ft_new(mem, tg == t->reminder_time ? w.start : w.start - min * 60 * FT_SEC);
+		}
+	} else if (tg == t->recurring) {
+		v = bool_new(mem, ser == SER_OK);
+	} else if (tg == t->recur || tg == t->recurrence_type || tg == t->recurrence_pattern || tg == t->clip_start || tg == t->clip_end) {
+		if (ser != SER_OK) goto done;
+		ret = dav_recur_to_mapi(tmp, ic, &arp);
+		if (ret != MAPISTORE_SUCCESS) goto done;
+		if (tg == t->recur) {
+			v = set_AppointmentRecurrencePattern(mem, arp);
+		} else if (tg == t->recurrence_type) {
+			v = ulong_new(mem, recur_type(arp));
+		} else if (tg == t->recurrence_pattern) {
+			/* shortcut: Outlook words the pattern itself; this is only its kind */
+			static const char *const kinds[] = { "", "Daily", "Weekly", "Monthly", "Yearly" };
+			v = talloc_strdup(mem, kinds[recur_type(arp)]);
+		} else {
+			v = ft_new(mem, (int64_t)(tg == t->clip_start ? arp->RecurrencePattern.StartDate : arp->RecurrencePattern.EndDate) * 600000000LL);
+		}
+	} else if (tag == PidTagStartDate || tag == PidTagEndDate || tg == t->start_whole || tg == t->end_whole ||
+		   tg == t->duration || tg == t->sub_type) {
+		if (!when_of(tmp, ic, m, &w)) goto done;
+		if (tg == t->duration) v = ulong_new(mem, (uint32_t)((w.end - w.start) / (60 * FT_SEC)));
+		else if (tg == t->sub_type) v = bool_new(mem, w.date);
+		else v = ft_new(mem, tag == PidTagStartDate || tg == t->start_whole ? w.start : w.end);
+	} else if (tg == t->tz_struct || tg == t->tz_description || tg == t->tz_start_display || tg == t->tz_end_display || tg == t->tz_recur) {
+		struct dav_icomp *z;
+		if (!when_of(tmp, ic, m, &w) || !(z = zone_of(tmp, ic, &w)) || dav_tz_from_vtimezone(tmp, z, &def, &ts) != MAPISTORE_SUCCESS) goto done;
+		if (tg == t->tz_struct) v = set_TimeZoneStruct(mem, ts);
+		else if (tg == t->tz_description) v = talloc_strdup(mem, def->keyName);
+		else v = tzdef_blob(mem, def, tg == t->tz_recur);
+	}
+done:
+	talloc_free(tmp);
+	if (ret != MAPISTORE_SUCCESS) return ret;
+	if (!v) return MAPISTORE_ERR_NOT_FOUND;
+	*value = v;
+	return MAPISTORE_SUCCESS;
+}
+
+/* ---- Outlook's properties → field values ---- */
+
+/* The TZID to store for Outlook's zone: "" for UTC; the object's own TZID when it is the same Windows zone
+   (several IANA names share one). iana: what dav_tz_to_vtimezone names it. */
+static char *store_tzid(TALLOC_CTX *mem, const struct TimeZoneDefinition *def, const char *iana, const struct when *b)
+{
+	const char *w;
+
+	if (b && b->tzid[0] && def->keyName && (w = dav_tz_windows(b->tzid)) && strcmp(w, def->keyName) == 0) return b->tzid;
+	if (def->keyName && strcmp(def->keyName, "UTC") == 0) return talloc_strdup(mem, "");
+	return iana ? talloc_strdup(mem, iana) : NULL;
+}
+
+_PUBLIC_ void dav_cal_props_to_fields(TALLOC_CTX *mem, struct SRow *props, const struct dav_cal_tags *t, const struct dav_ical *base,
+				      char *values[DAV_C_COUNT], bool present[DAV_C_COUNT])
+{
+	struct dav_icomp *bm = base ? dav_ical_master(base) : NULL;
+	const struct SPropValue *p, *p2, *pstart, *pend, *psub, *pdef;
+	struct when b;
+	bool have_b = bm && when_of(mem, base, bm, &b);
+	uint32_t i, tag;
+	const char *s;
+	int f;
+
+	for (f = 0; f < DAV_C_COUNT; f++) {
+		values[f] = NULL;
+		present[f] = false;
+	}
+	for (i = 0; i < props->cValues; i++) {
+		s = dav_prop_string(&props->lpProps[i], &tag);
+		if (!s) continue;
+		if (tag == PidTagSubject) { values[DAV_C_SUMMARY] = dav_text_clean(mem, s); present[DAV_C_SUMMARY] = true; }
+		else if (tag == t->location) { values[DAV_C_LOCATION] = dav_text_clean(mem, s); present[DAV_C_LOCATION] = true; }
+		else if (tag == PidTagBody) { values[DAV_C_DESCRIPTION] = dav_text_clean(mem, strip_series_line(s)); present[DAV_C_DESCRIPTION] = true; }
+	}
+	if ((p = dav_prop_find(props, PidTagSensitivity))) {
+		values[DAV_C_CLASS] = p->value.l == 2 ? talloc_strdup(mem, "PRIVATE") : p->value.l == 3 ? talloc_strdup(mem, "CONFIDENTIAL") : NULL;
+		present[DAV_C_CLASS] = true;
+	}
+	if ((p = dav_prop_find(props, t->busy_status)) && p->value.l <= 4) {
+		values[DAV_C_BUSY] = talloc_asprintf(mem, "%u", (unsigned)p->value.l);
+		present[DAV_C_BUSY] = true;
+	}
+	if ((p = dav_prop_find(props, t->keywords))) {
+		char *out = NULL;
+		for (i = 0; i < p->value.MVszW.cValues; i++) {
+			char *e = p->value.MVszW.lppszW[i] ? dav_text_escape(mem, p->value.MVszW.lppszW[i]) : NULL;
+			if (e && *e) out = out ? talloc_asprintf(mem, "%s,%s", out, e) : e;
+		}
+		values[DAV_C_CATEGORIES] = out;
+		present[DAV_C_CATEGORIES] = true;
+	}
+	p = dav_prop_find(props, t->reminder_set);
+	p2 = dav_prop_find(props, t->reminder_delta);
+	if (p || p2) {
+		long bmin = 15;
+		bool had = bm && display_alarm(bm, &bmin), on = p ? p->value.b : had;
+		present[DAV_C_ALARM] = true;
+		if (on) values[DAV_C_ALARM] = talloc_asprintf(mem, "%ld", p2 ? (long)p2->value.l : bmin);
+	}
+
+	/* when: the start, the end and the zone are one decision */
+	pstart = dav_prop_find(props, t->start_whole);
+	pend = dav_prop_find(props, t->end_whole);
+	psub = dav_prop_find(props, t->sub_type);
+	pdef = dav_prop_find(props, t->tz_start_display);
+	if (!pdef) pdef = dav_prop_find(props, t->tz_recur);
+	if ((pstart || pend || psub || pdef) && (have_b || pstart)) {
+		struct TimeZoneDefinition *def = pdef ? pull_tzdef(mem, &pdef->value.bin) : NULL;
+		struct dav_ical *zic = NULL;
+		const char *iana = NULL;
+		char *vtz = def ? dav_tz_to_vtimezone(mem, def, &iana) : NULL, *zt;
+		bool date = psub ? psub->value.b : have_b ? b.date : false;
+		int64_t st = pstart ? ft_of(&pstart->value.ft) : b.start;
+		int64_t en = pend ? ft_of(&pend->value.ft) : have_b ? b.end - b.start + st : st;
+		char *tzid = have_b ? b.tzid : talloc_strdup(mem, "");
+
+		if (def) tzid = store_tzid(mem, def, iana, have_b ? &b : NULL);
+		zt = vtz ? talloc_asprintf(mem, "BEGIN:VCALENDAR\r\n%sEND:VCALENDAR\r\n", vtz) : NULL;
+		if (zt) zic = dav_ical_parse(mem, zt, strlen(zt));
+		if (date) {
+			/* the day of each instant in Outlook's zone (UTC when it sent none and the object has no VTIMEZONE) */
+			char *sd, *ed;
+			if (zic) {
+				sd = dav_tz_local(mem, zic, iana, st, false);
+				ed = dav_tz_local(mem, zic, iana, en, false);
+				if (sd && strlen(sd) > 8) sd[8] = '\0';
+				if (ed && strlen(ed) > 8) ed[8] = '\0';
+			} else if (have_b && vtz_find(base, NULL)) {
+				sd = dav_tz_local(mem, base, NULL, st, true);
+				ed = dav_tz_local(mem, base, NULL, en, true);
+			} else {
+				sd = dav_tz_local(mem, NULL, NULL, st, false);
+				ed = dav_tz_local(mem, NULL, NULL, en, false);
+				if (sd) sd[8] = '\0';
+				if (ed) ed[8] = '\0';
+			}
+			if (sd && (!ed || strcmp(ed, sd) <= 0)) ed = date_add(mem, sd, 1);
+			if (sd && ed) values[DAV_C_WHEN] = talloc_asprintf(mem, "%s/%s//date", sd, ed);
+		} else if (tzid) {
+			values[DAV_C_WHEN] = talloc_asprintf(mem, "%s/%s/%s/time", dav_tz_local(mem, NULL, NULL, st, false),
+							     dav_tz_local(mem, NULL, NULL, en, false), tzid);
+		}
+		present[DAV_C_WHEN] = values[DAV_C_WHEN] != NULL;
+	}
+
+	/* rule: the blob onto a copy of the stored object; a series Outlook cannot show is never rewritten */
+	p = dav_prop_find(props, t->recur);
+	p2 = dav_prop_find(props, t->recurring);
+	if ((p || p2) && !(bm && series_of(bm) == SER_UNSUPPORTED)) {
+		if (p && (!p2 || p2->value.b) && bm) {
+			struct AppointmentRecurrencePattern *arp = get_AppointmentRecurrencePattern(mem, (struct Binary_r *)&p->value.bin);
+			char *text = dav_ical_render(mem, base);
+			struct dav_ical *copy = text ? dav_ical_parse(mem, text, strlen(text)) : NULL;
+			int64_t *starts;
+			size_t n;
+			/* shortcut: without a stored object there is nothing to patch; the caller applies the blob with dav_recur_from_mapi */
+			if (arp && copy && dav_recur_from_mapi(mem, copy, arp, have_b && b.tzid[0] ? b.tzid : NULL, &starts, &n) == MAPISTORE_SUCCESS) {
+				values[DAV_C_RULE] = dav_cfield_get(mem, copy, dav_ical_master(copy), DAV_C_RULE);
+				present[DAV_C_RULE] = true;
+			}
+		} else if (!p || (p2 && !p2->value.b)) {
+			present[DAV_C_RULE] = true;
+		}
+	}
+}

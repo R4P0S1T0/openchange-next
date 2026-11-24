@@ -18,8 +18,9 @@
 
 struct dav_fpstore;
 
-/* HMAC-SHA-256 over field_id || 0x00 || value (absent: field_id || 0x01), first 8 bytes big-endian. */
-uint64_t dav_fp(const uint8_t *key, size_t key_len, enum dav_field, const char *value);
+/* field_id: an enum dav_field (contacts) or 0x100 + enum dav_cfield (calendar).
+   HMAC-SHA-256 over field_id || 0x00 || value (absent: field_id || 0x01), first 8 bytes big-endian. */
+uint64_t dav_fp(const uint8_t *key, size_t key_len, unsigned field_id, const char *value);
 /* Every field's fingerprint of a card. */
 void dav_fp_card(const uint8_t *key, size_t key_len, const struct dav_card *, uint64_t fp[DAV_F_COUNT]);
 
