@@ -654,8 +654,14 @@ static void oxcfxics_push_messageChange_attachment_embedded_message(struct emsmd
 		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, sync_data->ndr->offset);
 
 
-		properties = &synccontext->properties;
-
+		/* skip the messageChangeHeader props (Mid, ChangeNumber, ChangeKey...) as the parent's propList does:
+		   Outlook drops the whole message when the embedded one carries them */
+		if (synccontext->properties.cValues <= message_properties_shift) {
+			goto end_embed;
+		}
+		properties = talloc_zero(mem_ctx, struct SPropTagArray);
+		properties->cValues = synccontext->properties.cValues - message_properties_shift;
+		properties->aulPropTag = synccontext->properties.aulPropTag + message_properties_shift;
 
 		/* ret = mapistore_properties_get_available_properties(emsmdbp_ctx->mstore_ctx, contextID, embedded_message, mem_ctx, &available_properties); */
 		prop_data = talloc_array(mem_ctx, struct mapistore_property_data, properties->cValues);
@@ -681,6 +687,7 @@ static void oxcfxics_push_messageChange_attachment_embedded_message(struct emsmd
 			}
 		}
 		oxcfxics_ndr_push_properties(sync_data->ndr, sync_data->cutmarks_ndr, emsmdbp_ctx->mstore_ctx->nprops_ctx, properties, data_pointers, retvals);
+	end_embed:
 		ndr_push_uint32(sync_data->ndr, NDR_SCALARS, MetaTagFXDelProp);
 		ndr_push_uint32(sync_data->ndr, NDR_SCALARS, PidTagMessageRecipients);
 		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, 0);

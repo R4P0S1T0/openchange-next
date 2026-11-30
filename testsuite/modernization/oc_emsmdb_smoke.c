@@ -1557,8 +1557,10 @@ static enum mapistore_error exc_props(void *obj, TALLOC_CTX *mem, uint16_t n, en
 {
     uint16_t i;
     for (i = 0; i < n; i++) {
+        static const uint64_t cn = (0x99ULL << 16) | 1;
         d[i].data = tags[i] == PidTagMessageClass ? talloc_strdup(mem, "IPM.OLE.CLASS.{00061055-0000-0000-C000-000000000046}")
-                    : tags[i] == PidTagSubject ? talloc_strdup(mem, "Excecao") : NULL;
+                    : tags[i] == PidTagSubject ? talloc_strdup(mem, "Excecao")
+                    : tags[i] == PidTagChangeNumber || tags[i] == PidTagMid ? talloc_memdup(mem, &cn, sizeof cn) : NULL;
         d[i].error = d[i].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
     }
     return MAPISTORE_SUCCESS;
@@ -1611,6 +1613,14 @@ static int test_fasttransfer_exception_attachment(void)
     sc = talloc_zero(session, struct emsmdbp_object_synccontext);
     sd = talloc_zero(session, struct oxcfxics_sync_data);
     CHECK(sc && sd && (sc->properties.aulPropTag = talloc_zero(sc, enum MAPITAGS)));
+    /* RopSyncConfigure puts the messageChangeHeader props first; they must not reach the embedded message */
+    SPropTagArray_add(sc, &sc->properties, PidTagMid);
+    SPropTagArray_add(sc, &sc->properties, PidTagAssociated);
+    SPropTagArray_add(sc, &sc->properties, PidTagMessageSize);
+    SPropTagArray_add(sc, &sc->properties, PidTagChangeNumber);
+    SPropTagArray_add(sc, &sc->properties, PidTagChangeKey);
+    SPropTagArray_add(sc, &sc->properties, PidTagPredecessorChangeList);
+    SPropTagArray_add(sc, &sc->properties, PidTagLastModificationTime);
     SPropTagArray_add(sc, &sc->properties, PidTagMessageClass);
     SPropTagArray_add(sc, &sc->properties, PidTagSubject);
     sd->ndr = ndr_push_init_ctx(sd);
@@ -1632,6 +1642,9 @@ static int test_fasttransfer_exception_attachment(void)
     CHECK(marker_at(&out, attach, PidTagExceptionReplaceTime) > attach && marker_at(&out, attach, PidTagExceptionReplaceTime) < embed);
     subject = marker_at(&out, embed, PidTagSubject);
     CHECK(subject > embed && subject < end_embed && memcmp(out.data + subject + 8, excecao, sizeof excecao) == 0); /* tag, byte count, UTF-16 */
+    /* Outlook drops the whole series when the embedded message carries ICS header props (lab 2026-11-24) */
+    CHECK(marker_at(&out, embed, PidTagChangeNumber) < 0 || marker_at(&out, embed, PidTagChangeNumber) > end_embed);
+    CHECK(marker_at(&out, embed, PidTagMid) < 0 || marker_at(&out, embed, PidTagMid) > end_embed);
     oc_emsmdb_disconnect(session);
     return 0;
 }
