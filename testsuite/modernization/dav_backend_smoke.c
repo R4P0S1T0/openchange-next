@@ -4139,6 +4139,19 @@ static int test_cal_embedded_message_props(void)
     CHECK(!d[4].error && bv(d[4].data) == 0 && d[5].error == MAPISTORE_ERR_NOT_FOUND);
     CHECK(ftv(d[6].data) == ft_utc(2026, 12, 3, 12, 0) && !d[7].error && !strcmp(d[7].data, "Sala 1"));
     CHECK(d[8].error == MAPISTORE_ERR_NOT_FOUND && d[9].error == MAPISTORE_ERR_NOT_FOUND);
+    /* [MS-OXOCAL] 2.2.1.27: the exception's GOID carries its original date (YH YL M D), the clean one does not */
+    {
+        enum MAPITAGS gt[2] = { f->ctx->cal_tags.global_object_id, f->ctx->cal_tags.clean_global_object_id };
+        struct mapistore_property_data gd[2];
+        const struct Binary_r *g, *c;
+        CHECK(B.properties.get_properties(emb, root, 2, gt, gd) == MAPISTORE_SUCCESS && !gd[0].error && !gd[1].error);
+        g = gd[0].data; c = gd[1].data;
+        static const uint8_t date[4] = { 0x07, 0xEA, 12, 3 }, zero[4] = { 0 };
+        CHECK(g->cb == c->cb && g->cb > 20 && memcmp(g->lpb + 16, date, 4) == 0 && memcmp(c->lpb + 16, zero, 4) == 0);
+        CHECK(memcmp(g->lpb, c->lpb, 16) == 0 && memcmp(g->lpb + 20, c->lpb + 20, g->cb - 20) == 0);
+        CHECK(B.properties.get_properties(msg, root, 1, gt, gd) == MAPISTORE_SUCCESS && !gd[0].error);
+        CHECK(memcmp(((struct Binary_r *)gd[0].data)->lpb + 16, "\0\0\0\0", 4) == 0);   /* the series has no instance date */
+    }
     /* what an ICS export asks of it */
     CHECK(B.properties.get_available_properties(emb, root, &avail) == MAPISTORE_SUCCESS);
     for (i = 0; i < avail->cValues; i++) {
@@ -4661,6 +4674,47 @@ static int count_of(const char *body, const char *needle)
 }
 
 /* Outlook makes an exception (an attachment with an embedded message), edits it, removes it. */
+
+/* Outlook's own order when it moves one occurrence (lab capture 2026-11-30): the attachment carries no
+   replace time, the embedded message gets PidLidExceptionReplaceTime twice, then Outlook reads it back.
+   (The lab daemon aborted in that read inside emsmdb; the backend alone does not, this pins its side.) */
+static int test_cal_outlook_exception_sequence(void)
+{
+    struct dav_folder *f;
+    const struct dav_cal_tags *t;
+    struct mapistore_message *mm;
+    struct mapistore_property_data d[4];
+    enum MAPITAGS cols[4];
+    uint64_t mid;
+    uint32_t aid, five = 5, two = 2, linkid = 0, neg = 0xffffffff;
+    uint8_t yes = 1;
+    void *msg, *att, *emb;
+
+    CHECK(!cal_up());
+    if (cal_put(WCAL "xq.ics", cal_text(XSER))) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Serie x")));
+    t = &f->ctx->cal_tags;
+    CHECK(B.folder.open_message(f, root, mid, true, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.message.create_attachment(msg, root, &att, &aid) == MAPISTORE_SUCCESS);
+    CHECK(B.message.create_embedded_message(att, root, &emb, &mm) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(emb, props(5, PidTagMessageClass, EXC_CLASS,
+                                                 t->start_whole, ft_at(ft_utc(2026, 12, 3, 13, 0)),
+                                                 t->end_whole, ft_at(ft_utc(2026, 12, 3, 14, 0)),
+                                                 t->exception_replace_time, ft_at(ft_utc(2026, 12, 3, 12, 0)),
+                                                 t->busy_status, &two)) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(att, props(5, PidTagAttachMethod, &five, PidTagRenderingPosition, &neg,
+                                                 PidTagAttachmentHidden, &yes, PidTagAttachmentLinkId, &linkid,
+                                                 PidTagAttachmentFlags, &two)) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(emb, props(1, PidTagMessageClass, EXC_CLASS)) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(emb, props(1, t->exception_replace_time, ft_at(ft_utc(2026, 12, 3, 12, 0)))) == MAPISTORE_SUCCESS);
+    cols[0] = PidTagMessageClass; cols[1] = t->start_whole; cols[2] = t->exception_replace_time; cols[3] = PidTagSubject;
+    CHECK(B.properties.get_properties(emb, root, 4, cols, d) == MAPISTORE_SUCCESS);
+    CHECK(!d[0].error && !strcmp(d[0].data, EXC_CLASS) && !d[2].error && ftv(d[2].data) == ft_utc(2026, 12, 3, 12, 0));
+    CHECK(B.properties.get_properties(att, root, 1, cols, d) == MAPISTORE_SUCCESS);
+    backend_down();
+    return 0;
+}
+
 static int test_cal_save_exception_from_outlook(void)
 {
     struct dav_folder *f;
@@ -5314,7 +5368,7 @@ int main(int argc, char **argv)
         || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_cal_embedded_message_props()
         || test_cal_save_new_put() || test_cal_save_patch_only_touched() || test_cal_merge_move_vs_rename()
         || test_cal_merge_both_move_newer_wins_line() || test_cal_merge_rule_vs_override_rule_newer()
-        || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_save_exception_from_outlook() || test_cal_exception_concurrent_edit_line()
+        || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_outlook_exception_sequence() || test_cal_save_exception_from_outlook() || test_cal_exception_concurrent_edit_line()
         || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
         || test_cal_dismiss_not_written() || test_cal_reminder_off_before_fire_written()
         || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()

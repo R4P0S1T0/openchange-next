@@ -814,6 +814,16 @@ static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *
 	} else if (tg == t->global_object_id || tg == t->clean_global_object_id) {
 		l = dav_icomp_find(m, "UID", 0);
 		v = l ? (tg == t->global_object_id ? dav_cal_goid(mem, l->value) : clean_goid(mem, l->value)) : NULL;
+		/* an exception's GOID carries its original date, YH YL M D ([MS-OXOCAL] 2.2.1.27);
+		   shortcut: the RECURRENCE-ID's own date (its TZID's day), not converted to another zone */
+		l = exc && tg == t->global_object_id ? dav_icomp_find(m, "RECURRENCE-ID", 0) : NULL;
+		if (v && l && strlen(l->value) >= 8 && ((struct Binary_r *)v)->cb >= GOID_HEAD) {
+			unsigned y = 0, mo = 0, d = 0;
+			if (sscanf(l->value, "%4u%2u%2u", &y, &mo, &d) == 3) {
+				uint8_t *p = ((struct Binary_r *)v)->lpb + 16;
+				p[0] = y >> 8; p[1] = y & 0xff; p[2] = mo; p[3] = d;
+			}
+		}
 	} else if (tg == t->state_flags || tag == PidTagSentRepresentingName || tag == PidTagSentRepresentingEmailAddress ||
 		   tag == PidTagSentRepresentingAddressType || tag == PidTagSenderName || tag == PidTagSenderEmailAddress ||
 		   tag == PidTagSenderAddressType) {
