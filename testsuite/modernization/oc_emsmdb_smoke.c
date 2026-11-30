@@ -1548,7 +1548,7 @@ static enum mapistore_error exc_open_embedded(void *att, TALLOC_CTX *mem, void *
                                               struct mapistore_message **msg)
 {
     exc_embedded_opens++;
-    *emb = &exc_marker; *mid = (0x1234ULL << 16) | 1;  /* GLOBCNT 0 aborts the export: emsmdb records it in the ID set */
+    *emb = &exc_marker; *mid = (0x1234ULL << 16) | 1;  /* never listed in the sync's ID set (checked below) */
     *msg = talloc_zero(mem, struct mapistore_message);
     return *msg ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
 }
@@ -1645,6 +1645,9 @@ static int test_fasttransfer_exception_attachment(void)
     /* Outlook drops the whole series when the embedded message carries ICS header props (lab 2026-11-24) */
     CHECK(marker_at(&out, embed, PidTagChangeNumber) < 0 || marker_at(&out, embed, PidTagChangeNumber) > end_embed);
     CHECK(marker_at(&out, embed, PidTagMid) < 0 || marker_at(&out, embed, PidTagMid) > end_embed);
+    /* an embedded message is no folder item: Outlook failed the folder ("no current item", 0x80040807) when the
+       sync's IdsetGiven listed it (lab 2026-11-30) */
+    CHECK(sd->eid_set->count == 0);
     oc_emsmdb_disconnect(session);
     return 0;
 }

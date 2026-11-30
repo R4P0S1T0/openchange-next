@@ -699,8 +699,8 @@ static void oxcfxics_push_messageChange_attachment_embedded_message(struct emsmd
 		ndr_push_uint32(sync_data->ndr, NDR_SCALARS, EndEmbed);
 		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, 0);
 		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, sync_data->ndr->offset);
-
-		RAWIDSET_push_guid_glob(sync_data->eid_set, &sync_data->replica_guid, (messageID >> 16) & 0x0000ffffffffffff);
+		/* no IdsetGiven entry: an embedded message is no folder item, and Outlook failed the folder's sync
+		   (0x80040807, "no current item") when one was listed (lab 2026-11-30) */
 	}
 
 	talloc_free(mem_ctx);
