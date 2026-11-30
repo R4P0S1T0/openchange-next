@@ -72,6 +72,7 @@ _PUBLIC_ enum mapistore_error dav_cal_tags_resolve(struct namedprops_context *np
 		{ PSETID_Appointment, 0x8201, PT_LONG, &t->sequence }, { PSETID_Appointment, 0x8228, PT_SYSTIME, &t->exception_replace_time },
 		{ PSETID_Common, 0x8503, PT_BOOLEAN, &t->reminder_set }, { PSETID_Common, 0x8501, PT_LONG, &t->reminder_delta },
 		{ PSETID_Common, 0x8502, PT_SYSTIME, &t->reminder_time }, { PSETID_Common, 0x8560, PT_SYSTIME, &t->reminder_signal_time },
+		{ PSETID_Common, 0x8516, PT_SYSTIME, &t->common_start }, { PSETID_Common, 0x8517, PT_SYSTIME, &t->common_end },
 		{ PSETID_Meeting, 0x0003, PT_BINARY, &t->global_object_id }, { PSETID_Meeting, 0x0023, PT_BINARY, &t->clean_global_object_id },
 	};
 	struct MAPINAMEID nameid;
@@ -767,6 +768,10 @@ static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *
 
 	if (tag == PidTagMessageClass) {
 		v = talloc_strdup(mem, exc ? EXCEPTION_CLASS : "IPM.Appointment");
+	} else if (exc && tag == PidTagMessageFlags) {
+		v = ulong_new(mem, MSGFLAG_READ | MSGFLAG_UNSENT);	/* what Outlook writes on an exception (lab capture) */
+	} else if (exc && (tg == t->tz_struct || tg == t->tz_description || tg == t->tz_recur)) {
+		/* the series' recurrence zone: not an exception's ([MS-OXOCAL] 2.2.1.39, 2.2.1.41) */
 	} else if (tg == t->exception_replace_time) {
 		l = exc ? dav_icomp_find(m, "RECURRENCE-ID", 0) : NULL;
 		v = l && dav_tz_utc(ic, l) ? ft_new(mem, dav_tz_utc(ic, l)) : NULL;
@@ -843,6 +848,11 @@ static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *
 		}
 	} else if (tg == t->recurring) {
 		v = bool_new(mem, ser == SER_OK && series_shown(ic, m) == SER_OK);
+	} else if (tg == t->common_start || tg == t->common_end || ((tg == t->clip_start || tg == t->clip_end) && (exc || ser != SER_OK || series_shown(ic, m) != SER_OK))) {
+		/* a single event's or an exception's own span ([MS-OXOCAL] 2.2.1.14, 2.2.1.15, 2.2.1.18; Outlook writes
+		   both on an exception); a series' CommonStart/End are its first instance's */
+		if (!when_of(tmp, ic, m, &w)) goto done;
+		v = ft_new(mem, tg == t->common_start || tg == t->clip_start ? w.start : w.end);
 	} else if (tg == t->recur || tg == t->recurrence_type || tg == t->recurrence_pattern || tg == t->clip_start || tg == t->clip_end) {
 		if (ser != SER_OK) goto done;
 		ret = dav_recur_to_mapi(tmp, ic, &arp);
@@ -857,7 +867,14 @@ static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *
 			static const char *const kinds[] = { "", "Daily", "Weekly", "Monthly", "Yearly" };
 			v = talloc_strdup(mem, kinds[recur_type(arp)]);
 		} else {
-			v = ft_new(mem, (int64_t)(tg == t->clip_start ? arp->RecurrencePattern.StartDate : arp->RecurrencePattern.EndDate) * 600000000LL);
+			/* the pattern's local midnights in UTC, as Outlook writes them (lab capture: 00:00 -03 = 03:00Z);
+			   the first instance's offset converts both.
+			   shortcut: a zone whose offset differs at the end date gives ClipEnd off by that change */
+			uint32_t d = tg == t->clip_start ? arp->RecurrencePattern.StartDate : arp->RecurrencePattern.EndDate;
+			int64_t off = 0;
+			if (when_of(tmp, ic, m, &w) && !w.date)
+				off = ((int64_t)arp->RecurrencePattern.StartDate + arp->StartTimeOffset) * 600000000LL - w.start;
+			v = ft_new(mem, d == 0x5AE980DF ? (int64_t)d * 600000000LL : (int64_t)d * 600000000LL - off);	/* "never" stays */
 		}
 	} else if (tag == PidTagStartDate || tag == PidTagEndDate || tg == t->start_whole || tg == t->end_whole ||
 		   tg == t->duration || tg == t->sub_type) {
@@ -932,6 +949,13 @@ _PUBLIC_ void dav_cal_props_to_fields(TALLOC_CTX *mem, struct SRow *props, const
 		s = dav_prop_string(&props->lpProps[i], &tag);
 		if (!s) continue;
 		if (tag == PidTagSubject) { values[DAV_C_SUMMARY] = dav_text_clean(mem, s); present[DAV_C_SUMMARY] = true; }
+		else if (tag == PidTagNormalizedSubject && !dav_prop_find(props, PidTagSubject)) {
+			/* a new item from Outlook has no PidTagSubject: prefix + normalized subject is its title */
+			const struct SPropValue *pre = dav_prop_find(props, PidTagSubjectPrefix);
+			const char *ps = pre && pre->value.lpszW ? pre->value.lpszW : "";
+			values[DAV_C_SUMMARY] = dav_text_clean(mem, talloc_asprintf(mem, "%s%s", ps, s));
+			present[DAV_C_SUMMARY] = true;
+		}
 		else if (tag == t->location) { values[DAV_C_LOCATION] = dav_text_clean(mem, s); present[DAV_C_LOCATION] = true; }
 		else if (tag == PidTagBody) { values[DAV_C_DESCRIPTION] = dav_text_clean(mem, strip_series_line(s)); present[DAV_C_DESCRIPTION] = true; }
 	}

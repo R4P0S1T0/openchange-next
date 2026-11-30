@@ -3185,7 +3185,8 @@ static const struct dav_cal_tags cal_tags = {
     .reminder_time = 0x82140000 | PT_SYSTIME, .reminder_signal_time = 0x82150000 | PT_SYSTIME,
     .keywords = 0x82160000 | PT_MV_UNICODE, .global_object_id = 0x82170000 | PT_BINARY,
     .clean_global_object_id = 0x82180000 | PT_BINARY, .sequence = 0x82190000 | PT_LONG,
-    .exception_replace_time = 0x821A0000 | PT_SYSTIME,
+    .exception_replace_time = 0x821A0000 | PT_SYSTIME, .common_start = 0x821B0000 | PT_SYSTIME,
+    .common_end = 0x821C0000 | PT_SYSTIME,
 };
 
 static const char *const me[] = { "renan@example.test", "renan.alias@example.test", NULL };
@@ -3304,9 +3305,9 @@ static int test_cal_props_series(void)
     CHECK(ic && bv(cprop(ic, cal_tags.recurring)) == 1 && lv(cprop(ic, cal_tags.recurrence_type)) == 2);
     CHECK((b = cprop(ic, cal_tags.recur)) && (arp = get_AppointmentRecurrencePattern(root, b)));
     CHECK(arp->RecurrencePattern.RecurFrequency == RecurFrequency_Weekly && arp->RecurrencePattern.OccurrenceCount == 4);
-    CHECK(ftv(cprop(ic, cal_tags.clip_start)) == (int64_t)arp->RecurrencePattern.StartDate * 600000000LL);
-    CHECK(ftv(cprop(ic, cal_tags.clip_start)) == ft_utc(2026, 11, 23, 0, 0));
-    CHECK(ftv(cprop(ic, cal_tags.clip_end)) == ft_utc(2026, 12, 14, 0, 0));
+    /* local midnights in UTC, as Outlook writes them (lab capture 2026-11-30: 00:00 -03 = 03:00Z) */
+    CHECK(ftv(cprop(ic, cal_tags.clip_start)) == ft_utc(2026, 11, 23, 3, 0));
+    CHECK(ftv(cprop(ic, cal_tags.clip_end)) == ft_utc(2026, 12, 14, 3, 0));
     CHECK(cprop(ic, cal_tags.recurrence_pattern) != NULL && ftv(cprop(ic, cal_tags.start_whole)) == ft_utc(2026, 11, 23, 12, 0));
     /* no end: Outlook's "never" date */
     ic = cal_ical("BEGIN:VEVENT\r\nUID:s2\r\nDTSTART;TZID=" SP ":20100104T090000\r\nDTEND;TZID=" SP ":20100104T100000\r\n"
@@ -3315,11 +3316,30 @@ static int test_cal_props_series(void)
     return 0;
 }
 
+/* A new item from Outlook carries no PidTagSubject: its title is PidTagSubjectPrefix + PidTagNormalizedSubject
+   (lab capture 2026-11-30; the event reached SOGo untitled) */
+static int test_cal_subject_from_normalized(void)
+{
+    char *values[DAV_C_COUNT];
+    bool present[DAV_C_COUNT];
+
+    dav_cal_props_to_fields(root, props(2, PidTagSubjectPrefix, "", PidTagNormalizedSubject, "M7Ref2"), &cal_tags, NULL, values, present);
+    CHECK(present[DAV_C_SUMMARY] && values[DAV_C_SUMMARY] && !strcmp(values[DAV_C_SUMMARY], "M7Ref2"));
+    dav_cal_props_to_fields(root, props(2, PidTagSubjectPrefix, "RE: ", PidTagNormalizedSubject, "Pauta"), &cal_tags, NULL, values, present);
+    CHECK(present[DAV_C_SUMMARY] && !strcmp(values[DAV_C_SUMMARY], "RE: Pauta"));
+    /* PidTagSubject wins when both come */
+    dav_cal_props_to_fields(root, props(2, PidTagNormalizedSubject, "x", PidTagSubject, "Titulo"), &cal_tags, NULL, values, present);
+    CHECK(!strcmp(values[DAV_C_SUMMARY], "Titulo"));
+    return 0;
+}
+
 static int test_cal_props_unsupported_series(void)
 {
     struct dav_ical *ic = cal_ical("BEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:Estranha\r\nDESCRIPTION:texto\r\nDTSTART;TZID=" SP ":20261123T090000\r\n"
                                    "DTEND;TZID=" SP ":20261123T100000\r\nRRULE:FREQ=DAILY;BYHOUR=9,10\r\nEND:VEVENT\r\n");
-    CHECK(ic && bv(cprop(ic, cal_tags.recurring)) == 0 && cprop(ic, cal_tags.recur) == NULL && cprop(ic, cal_tags.clip_start) == NULL);
+    CHECK(ic && bv(cprop(ic, cal_tags.recurring)) == 0 && cprop(ic, cal_tags.recur) == NULL);
+    /* shown as a single event: its own span ([MS-OXOCAL] 2.2.1.14) */
+    CHECK(ftv(cprop(ic, cal_tags.clip_start)) == ft_utc(2026, 11, 23, 12, 0) && ftv(cprop(ic, cal_tags.common_end)) == ft_utc(2026, 11, 23, 13, 0));
     CHECK(!strcmp(cprop(ic, PidTagBody), "[s\xc3\xa9rie n\xc3\xa3o suportada pelo Outlook: FREQ=DAILY;BYHOUR=9,10]\r\ntexto"));
     CHECK(ftv(cprop(ic, cal_tags.start_whole)) == ft_utc(2026, 11, 23, 12, 0) && !strcmp(cprop(ic, PidTagSubject), "Estranha"));
     /* the line is alone when there is no description */
@@ -4061,9 +4081,9 @@ static int test_cal_exception_attachments(void)
     const size_t ncols = sizeof cols / sizeof cols[0];
     struct { int64_t start, end, replace; const char *name; } want[2] = {
         /* moved: 09:00 -> 14:00 local (São Paulo, -03) */
-        { ft_utc(2026, 12, 3, 14, 0), ft_utc(2026, 12, 3, 15, 0), ft_utc(2026, 12, 3, 12, 0), "Serie excecoes" },
+        { ft_utc(2026, 12, 3, 14, 0), ft_utc(2026, 12, 3, 15, 0), ft_utc(2026, 12, 3, 9, 0), "Serie excecoes" },
         /* retitled */
-        { ft_utc(2026, 12, 10, 9, 0), ft_utc(2026, 12, 10, 10, 0), ft_utc(2026, 12, 10, 12, 0), "Titulo novo" },
+        { ft_utc(2026, 12, 10, 9, 0), ft_utc(2026, 12, 10, 10, 0), ft_utc(2026, 12, 10, 9, 0), "Titulo novo" },
     };
     struct mapistore_property_data *d, od[sizeof cols / sizeof cols[0]];
     struct AppointmentRecurrencePattern *arp;
@@ -4089,7 +4109,7 @@ static int test_cal_exception_attachments(void)
             CHECK(!d[13].error && !strcmp(d[13].data, want[i].name));
             CHECK(!d[18].error && lv(d[18].data) == (long)0xFFFFFFFF);
             CHECK(ftv(d[20].data) == want[i].start && ftv(d[21].data) == want[i].end);   /* local */
-            CHECK(ftv(d[22].data) == want[i].replace);                                   /* UTC */
+            CHECK(ftv(d[22].data) == want[i].replace);                                   /* local wall clock, as Outlook writes it (lab capture) */
             CHECK(!d[23].error && lv(d[23].data) == (long)i);
             CHECK(d[16].error == MAPISTORE_ERR_NOT_FOUND && d[17].error == MAPISTORE_ERR_NOT_FOUND && d[10].error == MAPISTORE_ERR_NOT_FOUND);
         }
@@ -4743,9 +4763,10 @@ static int test_cal_save_exception_from_outlook(void)
     CHECK(B.properties.set_properties(msg, row) == MAPISTORE_SUCCESS);
     CHECK(B.message.create_attachment(msg, root, &att, &aid) == MAPISTORE_SUCCESS && aid == 0);
     CHECK(B.properties.set_properties(att, props(2, PidTagAttachMethod, &five, PidTagExceptionReplaceTime,
-                                                 ft_at(ft_utc(2026, 12, 3, 12, 0)))) == MAPISTORE_SUCCESS);
+                                                 ft_at(ft_utc(2026, 12, 3, 9, 0)))) == MAPISTORE_SUCCESS);	/* local, as Outlook */
     CHECK(B.message.create_embedded_message(att, root, &emb, &mm) == MAPISTORE_SUCCESS && mm);
-    CHECK(B.properties.set_properties(emb, props(4, PidTagMessageClass, EXC_CLASS, PidTagSubject, "Excecao",
+    CHECK(B.properties.set_properties(emb, props(5, PidTagMessageClass, EXC_CLASS, PidTagSubject, "Excecao",
+                                                 t->exception_replace_time, ft_at(ft_utc(2026, 12, 3, 12, 0)),
                                                  t->start_whole, ft_at(ft_utc(2026, 12, 3, 13, 0)),
                                                  t->end_whole, ft_at(ft_utc(2026, 12, 3, 14, 0)))) == MAPISTORE_SUCCESS);
     CHECK(B.message.save(emb, root) == MAPISTORE_SUCCESS);
@@ -4812,9 +4833,10 @@ static int test_cal_exception_concurrent_edit_line(void)
     CHECK(B.properties.set_properties(msg, row) == MAPISTORE_SUCCESS);
     CHECK(B.message.create_attachment(msg, root, &att, &aid) == MAPISTORE_SUCCESS);
     CHECK(B.properties.set_properties(att, props(2, PidTagAttachMethod, &five, PidTagExceptionReplaceTime,
-                                                 ft_at(ft_utc(2026, 12, 3, 12, 0)))) == MAPISTORE_SUCCESS);
+                                                 ft_at(ft_utc(2026, 12, 3, 9, 0)))) == MAPISTORE_SUCCESS);
     CHECK(B.message.create_embedded_message(att, root, &emb, &mm) == MAPISTORE_SUCCESS);
-    CHECK(B.properties.set_properties(emb, props(4, PidTagMessageClass, EXC_CLASS, PidTagSubject, "Outlook",
+    CHECK(B.properties.set_properties(emb, props(5, PidTagMessageClass, EXC_CLASS, PidTagSubject, "Outlook",
+                                                 t->exception_replace_time, ft_at(ft_utc(2026, 12, 3, 12, 0)),
                                                  t->start_whole, ft_at(ft_utc(2026, 12, 3, 13, 0)),
                                                  t->end_whole, ft_at(ft_utc(2026, 12, 3, 14, 0)))) == MAPISTORE_SUCCESS);
     CHECK(B.message.save(emb, root) == MAPISTORE_SUCCESS && B.message.save(msg, root) == MAPISTORE_SUCCESS);
@@ -5163,9 +5185,10 @@ static int test_cal_lisbon_series_write(void)
     CHECK(B.properties.set_properties(msg, row) == MAPISTORE_SUCCESS);
     CHECK(B.message.create_attachment(msg, root, &att, &aid) == MAPISTORE_SUCCESS);
     CHECK(B.properties.set_properties(att, props(2, PidTagAttachMethod, &five, PidTagExceptionReplaceTime,
-                                                 ft_at(ft_utc(2026, 4, 6, 8, 0)))) == MAPISTORE_SUCCESS);	/* 09:00 WEST */
+                                                 ft_at(ft_utc(2026, 4, 6, 9, 0)))) == MAPISTORE_SUCCESS);	/* 09:00 WEST, local */
     CHECK(B.message.create_embedded_message(att, root, &emb, &mm) == MAPISTORE_SUCCESS);
-    CHECK(B.properties.set_properties(emb, props(3, PidTagMessageClass, EXC_CLASS, f->ctx->cal_tags.start_whole,
+    CHECK(B.properties.set_properties(emb, props(4, PidTagMessageClass, EXC_CLASS,
+                                                 f->ctx->cal_tags.exception_replace_time, ft_at(ft_utc(2026, 4, 6, 8, 0)), f->ctx->cal_tags.start_whole,
                                                  ft_at(ft_utc(2026, 4, 6, 9, 0)), f->ctx->cal_tags.end_whole,
                                                  ft_at(ft_utc(2026, 4, 6, 10, 0)))) == MAPISTORE_SUCCESS);
     CHECK(B.message.save(emb, root) == MAPISTORE_SUCCESS && B.message.save(msg, root) == MAPISTORE_SUCCESS);
@@ -5216,9 +5239,10 @@ static int test_cal_all_day_write(void)
     CHECK(B.properties.set_properties(msg, row) == MAPISTORE_SUCCESS);
     CHECK(B.message.create_attachment(msg, root, &att, &aid) == MAPISTORE_SUCCESS);
     CHECK(B.properties.set_properties(att, props(2, PidTagAttachMethod, &five, PidTagExceptionReplaceTime,
-                                                 ft_at(ft_utc(2026, 12, 10, 3, 0)))) == MAPISTORE_SUCCESS);	/* local midnight */
+                                                 ft_at(ft_utc(2026, 12, 10, 0, 0)))) == MAPISTORE_SUCCESS);	/* local midnight */
     CHECK(B.message.create_embedded_message(att, root, &emb, &mm) == MAPISTORE_SUCCESS);
-    CHECK(B.properties.set_properties(emb, props(5, PidTagMessageClass, EXC_CLASS, PidTagSubject, "Feriado",
+    CHECK(B.properties.set_properties(emb, props(6, PidTagMessageClass, EXC_CLASS, PidTagSubject, "Feriado",
+                                                 f->ctx->cal_tags.exception_replace_time, ft_at(ft_utc(2026, 12, 10, 3, 0)),
                                                  f->ctx->cal_tags.start_whole, ft_at(ft_utc(2026, 12, 10, 3, 0)),
                                                  f->ctx->cal_tags.end_whole, ft_at(ft_utc(2026, 12, 11, 3, 0)),
                                                  f->ctx->cal_tags.sub_type, &yes)) == MAPISTORE_SUCCESS);
@@ -5364,7 +5388,7 @@ int main(int argc, char **argv)
         || test_recur_lisbon_dst_series() || test_recur_unsupported() || test_recur_orphan_override()
         || test_recur_daily_since_2010_fast() || test_recur_far_orphan_override() || test_recur_stale_exdate_kept()
         || test_cal_props_single() || test_cal_props_all_day_three_days() || test_cal_props_series()
-        || test_cal_props_unsupported_series() || test_cal_props_unexpandable_series() || test_cal_props_invite() || test_cal_goid_roundtrip() || test_cal_is_user()
+        || test_cal_subject_from_normalized() || test_cal_props_unsupported_series() || test_cal_props_unexpandable_series() || test_cal_props_invite() || test_cal_goid_roundtrip() || test_cal_is_user()
         || test_cal_busy_table() || test_cal_alarm_only_display_mapped() || test_cal_fields_roundtrip()
         || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule() || test_cal_fix_round1() || test_cal_fix_round2()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()

@@ -33,6 +33,7 @@ struct dav_cal_tags {
 	uint32_t	recurring, recurrence_type, recurrence_pattern, clip_start, clip_end;
 	uint32_t	tz_struct, tz_description, tz_start_display, tz_end_display, tz_recur;
 	uint32_t	busy_status, location, reminder_set, reminder_delta, reminder_time, reminder_signal_time;
+	uint32_t	common_start, common_end;
 	uint32_t	keywords, global_object_id, clean_global_object_id, sequence;
 	uint32_t	exception_replace_time;
 };

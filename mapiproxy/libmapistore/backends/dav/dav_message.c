@@ -110,6 +110,22 @@ static bool has_photo(TALLOC_CTX *mem_ctx, struct dav_folder *f, const struct da
 	return card && dav_card_get_prop(mem_ctx, card, &f->ctx->tags, NULL, PidTagAttachDataBinary, &v) == MAPISTORE_SUCCESS;
 }
 
+/* A contact's picture or a series' exceptions are its attachments: PidTagHasAttachments/mfHasAttach say so
+   (Outlook writes both on a series with exceptions).
+   shortcut: the pattern is rebuilt per call (rows ask too); cache it on the item when rows get slow */
+static bool has_attachments(TALLOC_CTX *mem_ctx, struct dav_folder *f, const struct dav_card *card, const struct dav_ical *ical)
+{
+	struct AppointmentRecurrencePattern *arp;
+	TALLOC_CTX *tmp;
+	bool yes = false;
+
+	if (!ical) return has_photo(mem_ctx, f, card);
+	if (!(tmp = talloc_new(NULL))) return false;
+	yes = dav_recur_exceptions(tmp, ical, &arp, NULL) == MAPISTORE_SUCCESS && arp && arp->ExceptionCount > 0;
+	talloc_free(tmp);
+	return yes;
+}
+
 void *dav_item_value(TALLOC_CTX *mem_ctx, struct dav_folder *f, uint64_t mid, const char *norm, const char *etag,
 		     const struct dav_card *card, const struct dav_ical *ical, enum MAPITAGS tag)
 {
@@ -131,11 +147,11 @@ void *dav_item_value(TALLOC_CTX *mem_ctx, struct dav_folder *f, uint64_t mid, co
 		/* the ETag is the card's version */
 		return dav_change_value(mem_ctx, f->ctx, dav_item_uri(mem_ctx, f->ctx, norm), etag, tag);
 	case PidTagMessageFlags:
-		return dav_long(mem_ctx, MSGFLAG_READ | (has_photo(mem_ctx, f, card) ? MSGFLAG_HASATTACH : 0));
+		return dav_long(mem_ctx, MSGFLAG_READ | (has_attachments(mem_ctx, f, card, ical) ? MSGFLAG_HASATTACH : 0));
 	case PidTagRead:
 		return dav_bool(mem_ctx, true);
 	case PidTagHasAttachments:
-		return dav_bool(mem_ctx, has_photo(mem_ctx, f, card));
+		return dav_bool(mem_ctx, has_attachments(mem_ctx, f, card, ical));
 	case PidTagAttachDataBinary:
 		return NULL;	/* the picture's bytes belong to its attachment */
 	default:
@@ -428,10 +444,14 @@ static enum mapistore_error exception_properties(struct dav_message *m, uint32_t
 		case PidTagAttachmentFlags:		v = dav_long(mem_ctx, 0x2); break; /* afException */
 		case PidTagAttachFlags:			v = dav_long(mem_ctx, 0); break;
 		case PidTagRenderingPosition:		v = dav_long(mem_ctx, 0xFFFFFFFF); break;
+		case PidTagAttachmentLinkId:		v = dav_long(mem_ctx, 0); break;
 		case PidTagAttachmentHidden:		v = dav_bool(mem_ctx, true); break;
 		case PidTagExceptionStartTime:		v = local_ft(mem_ctx, e->StartDateTime); break;
 		case PidTagExceptionEndTime:		v = local_ft(mem_ctx, e->EndDateTime); break;
-		case PidTagExceptionReplaceTime:	v = exception_prop(mem_ctx, m, number, m->folder->ctx->cal_tags.exception_replace_time); break;
+		/* local wall clock like the pattern's OriginalStartDate, as Outlook writes it (lab capture 2026-11-30);
+		   UTC here made Outlook refuse the series with MAPI_E_BAD_VALUE. The embedded message's
+		   PidLidExceptionReplaceTime stays UTC. */
+		case PidTagExceptionReplaceTime:	v = local_ft(mem_ctx, e->OriginalStartDate); break;
 		case PidTagDisplayName:			v = exception_prop(mem_ctx, m, number, PidTagSubject); break;
 		default:				break;
 		}
@@ -692,8 +712,7 @@ static enum mapistore_error message_set_properties(struct dav_message *m, struct
 	return MAPISTORE_SUCCESS;
 }
 
-/* Only the contact picture is kept (PidTagAttachmentContactPhoto); other attachments have no vCard form. An
-   exception's attachment tells its occurrence (PidTagExceptionReplaceTime). */
+/* Only the contact picture is kept (PidTagAttachmentContactPhoto); other attachments have no vCard form. */
 static enum mapistore_error attachment_set_properties(struct dav_attachment *a, struct SRow *row)
 {
 	uint32_t i;
@@ -706,9 +725,9 @@ static enum mapistore_error attachment_set_properties(struct dav_attachment *a, 
 			if (!(a->data = mapistore_binary_dup(a, &p->value.bin))) return MAPISTORE_ERR_NO_MEMORY;
 		} else if (p->ulPropTag == PidTagAttachmentContactPhoto && p->value.b) {
 			a->message->photo = a;
-		} else if (p->ulPropTag == PidTagExceptionReplaceTime && a->message->folder->ctx->kind == DAV_KIND_CALENDAR) {
-			a->exception_start = ((int64_t) p->value.ft.dwHighDateTime << 32) | p->value.ft.dwLowDateTime;
 		}
+		/* PidTagExceptionReplaceTime is Outlook's local wall clock, not the UTC exception_start: the occurrence
+		   comes from the embedded message's PidLidExceptionReplaceTime, which Outlook always sets */
 	}
 	return MAPISTORE_SUCCESS;
 }
