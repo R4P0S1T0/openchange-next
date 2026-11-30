@@ -1644,7 +1644,10 @@ static int test_fasttransfer_exception_attachment(void)
     CHECK(subject > embed && subject < end_embed && memcmp(out.data + subject + 8, excecao, sizeof excecao) == 0); /* tag, byte count, UTF-16 */
     /* Outlook drops the whole series when the embedded message carries ICS header props (lab 2026-11-24) */
     CHECK(marker_at(&out, embed, PidTagChangeNumber) < 0 || marker_at(&out, embed, PidTagChangeNumber) > end_embed);
-    CHECK(marker_at(&out, embed, PidTagMid) < 0 || marker_at(&out, embed, PidTagMid) > end_embed);
+    /* ...but its own PidTagMid, zero, opens it, as gromox sends it: without it Outlook failed every series with
+       exceptions (MAPI_E_BAD_VALUE, lab 2026-11-30) */
+    CHECK(marker_at(&out, embed, PidTagMid) == embed + 4);
+    CHECK(out.data[embed + 8] == 0 && memcmp(out.data + embed + 8, "\0\0\0\0\0\0\0\0", 8) == 0);
     /* an embedded message is no folder item: Outlook failed the folder ("no current item", 0x80040807) when the
        sync's IdsetGiven listed it (lab 2026-11-30) */
     CHECK(sd->eid_set->count == 0);

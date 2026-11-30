@@ -663,6 +663,17 @@ static void oxcfxics_push_messageChange_attachment_embedded_message(struct emsmd
 		properties->cValues = synccontext->properties.cValues - message_properties_shift;
 		properties->aulPropTag = synccontext->properties.aulPropTag + message_properties_shift;
 
+		{
+			/* an embedded message opens with PidTagMid 0, as gromox sends it (icsdownctx trim_embedded):
+			   without it Outlook failed every series with exceptions, MAPI_E_BAD_VALUE (lab 2026-11-30) */
+			static const uint64_t zero_mid = 0;
+			enum MAPITAGS mid_tag = PidTagMid;
+			struct SPropTagArray mid_props = { 1, &mid_tag };
+			void *mid_data = (void *) &zero_mid;
+			enum MAPISTATUS mid_ret = MAPI_E_SUCCESS;
+
+			oxcfxics_ndr_push_properties(sync_data->ndr, sync_data->cutmarks_ndr, emsmdbp_ctx->mstore_ctx->nprops_ctx, &mid_props, &mid_data, &mid_ret);
+		}
 		/* ret = mapistore_properties_get_available_properties(emsmdbp_ctx->mstore_ctx, contextID, embedded_message, mem_ctx, &available_properties); */
 		prop_data = talloc_array(mem_ctx, struct mapistore_property_data, properties->cValues);
 		memset(prop_data, 0, sizeof(struct mapistore_property_data) * properties->cValues);
