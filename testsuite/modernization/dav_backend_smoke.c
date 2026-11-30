@@ -4688,6 +4688,7 @@ static int test_cal_outlook_exception_sequence(void)
     uint64_t mid;
     uint32_t aid, five = 5, two = 2, linkid = 0, neg = 0xffffffff;
     uint8_t yes = 1;
+    int i;
     void *msg, *att, *emb;
 
     CHECK(!cal_up());
@@ -4707,10 +4708,14 @@ static int test_cal_outlook_exception_sequence(void)
                                                  PidTagAttachmentFlags, &two)) == MAPISTORE_SUCCESS);
     CHECK(B.properties.set_properties(emb, props(1, PidTagMessageClass, EXC_CLASS)) == MAPISTORE_SUCCESS);
     CHECK(B.properties.set_properties(emb, props(1, t->exception_replace_time, ft_at(ft_utc(2026, 12, 3, 12, 0)))) == MAPISTORE_SUCCESS);
-    cols[0] = PidTagMessageClass; cols[1] = t->start_whole; cols[2] = t->exception_replace_time; cols[3] = PidTagSubject;
+    cols[0] = PidTagMessageClass; cols[1] = t->start_whole; cols[2] = t->exception_replace_time; cols[3] = t->busy_status;
     CHECK(B.properties.get_properties(emb, root, 4, cols, d) == MAPISTORE_SUCCESS);
     CHECK(!d[0].error && !strcmp(d[0].data, EXC_CLASS) && !d[2].error && ftv(d[2].data) == ft_utc(2026, 12, 3, 12, 0));
-    CHECK(B.properties.get_properties(att, root, 1, cols, d) == MAPISTORE_SUCCESS);
+    /* emsmdb talloc_reference()s every value: each must be a talloc chunk of its own, not a pointer into a row */
+    for (i = 0; i < 4; i++) if (!d[i].error) CHECK(talloc_reference(root, d[i].data) != NULL);
+    cols[0] = PidTagAttachMethod; cols[1] = PidTagRenderingPosition; cols[2] = PidTagAttachmentHidden; cols[3] = PidTagAttachmentFlags;
+    CHECK(B.properties.get_properties(att, root, 4, cols, d) == MAPISTORE_SUCCESS);
+    for (i = 0; i < 4; i++) if (!d[i].error) CHECK(talloc_reference(root, d[i].data) != NULL);
     backend_down();
     return 0;
 }

@@ -313,6 +313,24 @@ static enum mapistore_error open_message(void *folder, TALLOC_CTX *mem_ctx, uint
 	return MAPISTORE_SUCCESS;
 }
 
+/* A value Outlook set, as a talloc chunk of its own: emsmdb talloc_reference()s every value it gets, and a
+   pointer into the row (&value.l, &value.bin...) aborted the daemon with "Bad talloc magic value". */
+static void *pending_value(TALLOC_CTX *mem_ctx, struct SPropValue *p)
+{
+	union SPropValue_CTR *v;
+	struct SPropValue copy;
+	uint16_t type = p->ulPropTag & 0xffff;
+
+	if (type == PT_UNICODE || type == PT_STRING8) {	/* the value is the string itself */
+		return p->value.lpszW ? talloc_strdup(mem_ctx, p->value.lpszW) : NULL;
+	}
+	v = talloc_zero(mem_ctx, union SPropValue_CTR);
+	if (!v) return NULL;
+	mapi_copy_spropvalues(v, p, &copy, 1);	/* inner arrays and strings parented to v */
+	*v = copy.value;
+	return v;
+}
+
 enum mapistore_error dav_message_properties(struct dav_message *m, TALLOC_CTX *mem_ctx, uint16_t count,
 					    enum MAPITAGS *tags, struct mapistore_property_data *data)
 {
@@ -329,7 +347,7 @@ enum mapistore_error dav_message_properties(struct dav_message *m, TALLOC_CTX *m
 		/* not saved yet: what Outlook set */
 		for (j = 0; !m->href && m->props && j < m->props->cValues; j++) {
 			if ((enum MAPITAGS) m->props->lpProps[j].ulPropTag == tags[i]) {
-				data[i].data = (void *) get_SPropValue_data(&m->props->lpProps[j]);
+				data[i].data = pending_value(mem_ctx, &m->props->lpProps[j]);
 			}
 		}
 		if (m->href && m->held_cn && (tags[i] == PidTagChangeNumber || tags[i] == PidTagChangeKey ||
