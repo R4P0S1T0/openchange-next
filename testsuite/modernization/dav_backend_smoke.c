@@ -5036,6 +5036,18 @@ static int test_cal_series_reminder_after_dismiss(void)
     /* the last one dismissed: no reminder left */
     CHECK(bv(cprop(done, cal_tags.reminder_set)) == 0 && cprop(done, cal_tags.reminder_signal_time) == NULL);
     CHECK(dav_cal_acknowledge(never, 1795000000) && strstr(dav_ical_render(root, never), "ACKNOWLEDGED:20261118T"));
+    /* written on the 20th (elsewhere): the 23rd is the first reminder, none overdue; a later dismiss still wins */
+    {
+        struct dav_ical *w = cal_ical("BEGIN:VEVENT\r\nUID:rw\r\nDTSTART:20261102T090000Z\r\nDTEND:20261102T093000Z\r\n"
+            "RRULE:FREQ=WEEKLY;COUNT=6\r\nLAST-MODIFIED:20261120T120000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\n"
+            "ACKNOWLEDGED:20261201T084600Z\r\nEND:VALARM\r\nEND:VEVENT\r\n");
+        struct dav_ical *w2 = cal_ical("BEGIN:VEVENT\r\nUID:rw2\r\nDTSTART:20261102T090000Z\r\nDTEND:20261102T093000Z\r\n"
+            "RRULE:FREQ=WEEKLY;COUNT=6\r\nLAST-MODIFIED:20261120T120000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\n"
+            "END:VALARM\r\nEND:VEVENT\r\n");
+        CHECK(w && w2);
+        CHECK(ftv(cprop(w2, cal_tags.reminder_signal_time)) == ft_utc(2026, 11, 23, 9, 0) - m15);
+        CHECK(ftv(cprop(w, cal_tags.reminder_signal_time)) == ft_utc(2026, 12, 7, 9, 0) - m15);
+    }
     return 0;
 #undef RMSER
 }

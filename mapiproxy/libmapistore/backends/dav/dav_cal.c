@@ -392,13 +392,19 @@ static struct dav_icomp *display_alarm(const struct dav_icomp *m, long *minutes)
 	return NULL;
 }
 
-/* The alarm's ACKNOWLEDGED (RFC 9074): when the user last dismissed it, UTC FILETIME; 0: never. */
-static int64_t acked_of(const struct dav_icomp *a)
+/* A UTC date-time line (ACKNOWLEDGED, LAST-MODIFIED) as a FILETIME; 0: none. */
+static int64_t utc_line(const struct dav_icomp *c, const char *name)
 {
-	struct dav_line *l = a ? dav_icomp_find(a, "ACKNOWLEDGED", 0) : NULL;
+	struct dav_line *l = c ? dav_icomp_find(c, name, 0) : NULL;
 	int y, mo, d, h, mi, s;
 
 	return l && sscanf(l->value, "%4d%2d%2dT%2d%2d%2dZ", &y, &mo, &d, &h, &mi, &s) == 6 ? gm_ft(y, mo, d, h, mi, s) : 0;
+}
+
+/* The alarm's ACKNOWLEDGED (RFC 9074): when the user last dismissed it, UTC FILETIME; 0: never. */
+static int64_t acked_of(const struct dav_icomp *a)
+{
+	return utc_line(a, "ACKNOWLEDGED");
 }
 
 /* The start of the occurrence Outlook's reminder is for: a series' first one whose reminder comes after the last
@@ -409,7 +415,13 @@ static bool reminder_of(TALLOC_CTX *mem, const struct dav_ical *ic, const struct
 	struct when w;
 
 	if (!a || !when_of(mem, ic, m, &w)) return false;
-	if (series) return dav_recur_next(ic, acked_of(a), *min * 60 * FT_SEC, start);
+	if (series) {
+		/* occurrences due before the series was last written are not reminded (as SOGo and Thunderbird do): a
+		   series made or changed elsewhere does not come with an overdue reminder Outlook may never dismiss
+		   (it did not upload the dismiss of a series with a moved occurrence, lab) */
+		int64_t after = acked_of(a), written = utc_line(m, "LAST-MODIFIED");
+		return dav_recur_next(ic, written > after ? written : after, *min * 60 * FT_SEC, start);
+	}
 	*start = w.start;
 	return w.start - *min * 60 * FT_SEC > acked_of(a);
 }
