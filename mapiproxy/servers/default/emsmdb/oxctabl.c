@@ -31,6 +31,8 @@
 #include "dcesrv_exchange_emsmdb.h"
 #include "libmapi/libmapi_private.h"
 
+static enum MAPISTATUS oxctabl_openchangedb_sort_view(struct emsmdbp_context *, struct emsmdbp_object *);
+
 /**
    \details EcDoRpc SetColumns (0x12) Rop. This operation sets the
    properties to be included in the table.
@@ -238,6 +240,11 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSortTable(TALLOC_CTX *mem_ctx,
 			mapi_repl->error_code = retval;
 			goto end;
 		}
+		talloc_free(table->sort);
+		table->sort = request->lpSortCriteria.cSorts ? talloc_memdup(table, request->lpSortCriteria.aSort,
+				request->lpSortCriteria.cSorts * sizeof (struct SSortOrder)) : NULL;
+		table->sort_count = table->sort ? request->lpSortCriteria.cSorts : 0;
+		mapi_repl->error_code = oxctabl_openchangedb_sort_view(emsmdbp_ctx, object);
 	}
         
 end:
@@ -263,6 +270,26 @@ static void *oxctabl_openchangedb_value(TALLOC_CTX *mem_ctx, void *priv, uint32_
 
 	return openchangedb_table_get_property(mem_ctx, r->ctx->oc_ctx, r->table, tag, row, false, &data) == MAPI_E_SUCCESS
 		? data : NULL;
+}
+
+/* openchangedb keeps a SortTable order but never applies it (MySQL, LDB): its rows are sorted here, through the
+   table's position view. Outlook walks its configuration messages in class order from a FindRow (IPM.Configuration.)
+   and wrote a new one each start without it (lab). */
+static enum MAPISTATUS oxctabl_openchangedb_sort_view(struct emsmdbp_context *emsmdbp_ctx, struct emsmdbp_object *object)
+{
+	struct emsmdbp_object_table		*table = object->object.table;
+	struct oxctabl_openchangedb_rows	rows = { emsmdbp_ctx, object->backend_object };
+	uint32_t				i;
+
+	if (!table->sort_count) return MAPI_E_SUCCESS;
+	if (!table->view) {
+		table->row_count = table->denominator;
+		table->view = talloc_array(table, uint32_t, table->row_count ? table->row_count : 1);
+		OPENCHANGE_RETVAL_IF(!table->view, MAPI_E_NOT_ENOUGH_MEMORY, NULL);
+		for (i = 0; i < table->row_count; i++) table->view[i] = i;
+	}
+	return mapistore_rows_sort(table->view, table->denominator, table->sort, table->sort_count,
+				   oxctabl_openchangedb_value, &rows) == MAPISTORE_SUCCESS ? MAPI_E_SUCCESS : MAPI_E_NOT_ENOUGH_MEMORY;
 }
 
 /* Whether openchangedb row `row` matches; the caller checked mapistore_restriction_supported. */
@@ -394,6 +421,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopRestrict(TALLOC_CTX *mem_ctx,
 		}
 		table->numerator = 0;
 		table->denominator = n;
+		/* the rows kept stay in the SortTable order */
+		mapi_repl->error_code = oxctabl_openchangedb_sort_view(emsmdbp_ctx, object);
 		mapi_repl->u.mapi_Restrict.TableStatus = TBLSTAT_COMPLETE;
 	}
 

@@ -944,6 +944,71 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
         CHECK(EcDoRpc_RopGetContentsTable(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
         CHECK(repl.error_code == MAPI_E_SUCCESS && repl.u.mapi_GetContentsTable.RowCount == 0);
     }
+    /* SortTable on the native FAI table: openchangedb never applied it. Outlook walks its configuration messages
+       in class order from FindRow(class > "IPM.Configuration.") and made a new one per start without (lab). */
+    {
+        static const char *const classes[] = { "IPM.Configuration.Zeta", "IPM.Configuration.Alpha" };
+        static enum MAPITAGS cols[] = { PidTagMid, PR_MESSAGE_CLASS_UNICODE };
+        struct SPropValue cp = { .ulPropTag = PR_MESSAGE_CLASS_UNICODE };
+        struct SRow crow = { .cValues = 1, .lpProps = &cp };
+        struct SSortOrder byclass = { .ulPropTag = PR_MESSAGE_CLASS_UNICODE, .ulOrder = TABLE_SORT_ASCEND };
+        struct emsmdbp_object_table *t;
+        struct mapi_handles *th;
+        uint32_t h3[3], i, k;
+        char *prev = NULL, *cls;
+        void *to, *v;
+        for (k = 0; k < 2; k++) {
+            h3[0] = fh->handle; h3[1] = h3[2] = 0xFFFFFFFF;
+            memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+            req.opnum = op_MAPI_CreateMessage; req.u.mapi_CreateMessage.handle_idx = 1;
+            req.u.mapi_CreateMessage.CodePageId = 0x4e4; req.u.mapi_CreateMessage.FolderId = fid;
+            req.u.mapi_CreateMessage.AssociatedFlag = 1;
+            CHECK(EcDoRpc_RopCreateMessage(session, session->ctx, &req, &repl, h3, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+            CHECK(mapi_handles_search(session->ctx->handles_ctx, h3[1], &mh) == MAPI_E_SUCCESS &&
+                  mapi_handles_get_private_data(mh, &data) == MAPI_E_SUCCESS && data);
+            cp.value.lpszW = classes[k];
+            CHECK(emsmdbp_object_set_properties(session->ctx, data, &crow) == MAPI_E_SUCCESS);
+            memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+            req.opnum = op_MAPI_SaveChangesMessage; req.u.mapi_SaveChangesMessage.handle_idx = 1;
+            req.u.mapi_SaveChangesMessage.SaveFlags = KeepOpenReadWrite;
+            h3[0] = h3[1];
+            CHECK(EcDoRpc_RopSaveChangesMessage(session, session->ctx, &req, &repl, h3, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        }
+        h3[0] = fh->handle; h3[1] = 0xFFFFFFFF;
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_GetContentsTable; req.u.mapi_GetContentsTable.handle_idx = 1;
+        req.u.mapi_GetContentsTable.TableFlags = TableFlags_Associated;
+        CHECK(EcDoRpc_RopGetContentsTable(session, session->ctx, &req, &repl, h3, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        CHECK(mapi_handles_search(session->ctx->handles_ctx, h3[1], &th) == MAPI_E_SUCCESS &&
+              mapi_handles_get_private_data(th, &to) == MAPI_E_SUCCESS && to);
+        t = ((struct emsmdbp_object *) to)->object.table;
+        t->prop_count = 2; t->properties = cols;
+        CHECK(t->denominator >= 2);
+        h3[0] = h3[1];
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_SortTable;
+        req.u.mapi_SortTable.lpSortCriteria.cSorts = 1; req.u.mapi_SortTable.lpSortCriteria.aSort = &byclass;
+        CHECK(EcDoRpc_RopSortTable(session, session->ctx, &req, &repl, h3, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        for (i = 0; i < t->denominator; i++) {
+            CHECK(openchangedb_table_get_property(session, session->ctx->oc_ctx, ((struct emsmdbp_object *) to)->backend_object,
+                                                  PR_MESSAGE_CLASS_UNICODE, emsmdbp_table_row_position(t, i), false, &v) == MAPI_E_SUCCESS);
+            cls = v;
+            CHECK(!prev || strcasecmp(prev, cls) <= 0);
+            prev = cls;
+        }
+        /* FindRow lands on the first configuration message */
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_FindRow; req.u.mapi_FindRow.origin = BOOKMARK_BEGINNING;
+        req.u.mapi_FindRow.res.rt = RES_PROPERTY; req.u.mapi_FindRow.res.res.resProperty.relop = RELOP_GT;
+        req.u.mapi_FindRow.res.res.resProperty.ulPropTag = PR_MESSAGE_CLASS_UNICODE;
+        req.u.mapi_FindRow.res.res.resProperty.lpProp.ulPropTag = PR_MESSAGE_CLASS_UNICODE;
+        req.u.mapi_FindRow.res.res.resProperty.lpProp.value.lpszW = "IPM.Configuration.";
+        CHECK(EcDoRpc_RopFindRow(session, session->ctx, &req, &repl, h3, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        CHECK(openchangedb_table_get_property(session, session->ctx->oc_ctx, ((struct emsmdbp_object *) to)->backend_object,
+                                              PR_MESSAGE_CLASS_UNICODE, emsmdbp_table_row_position(t, t->numerator), false, &v) == MAPI_E_SUCCESS);
+        CHECK(strcmp(v, "IPM.Configuration.Alpha") == 0);
+    }
+
     oc_emsmdb_disconnect(session);
     return 0;
 }

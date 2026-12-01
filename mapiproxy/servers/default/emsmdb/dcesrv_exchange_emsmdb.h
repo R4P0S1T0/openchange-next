@@ -150,8 +150,10 @@ struct emsmdbp_object_table {
 	uint32_t				denominator;
 	uint8_t					flags;
 	bool					subscription;
-	uint32_t				*view;		/* openchangedb rows a Restrict kept, by position */
+	uint32_t				*view;		/* openchangedb rows a Restrict kept and a SortTable ordered, by position */
 	uint32_t				row_count;	/* openchangedb rows without restriction */
+	struct SSortOrder			*sort;		/* openchangedb: the SortTable order a later Restrict keeps */
+	uint16_t				sort_count;
 };
 
 struct emsmdbp_object_stream {
