@@ -402,11 +402,6 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopCreateFolder(TALLOC_CTX *mem_ctx,
 		goto end;
 	}
 
-	if (parent_object->type == EMSMDBP_OBJECT_MAILBOX) {
-		mapi_repl->error_code = MAPI_E_NO_SUPPORT;
-		goto end;
-	}
-
 	if (parent_object->type != EMSMDBP_OBJECT_FOLDER && parent_object->type != EMSMDBP_OBJECT_MAILBOX) {
 		OC_DEBUG(4, "exchange_emsmdb: [OXCFOLD] CreateFolder wrong object type: 0x%x\n", parent_object->type);
 		mapi_repl->error_code = MAPI_E_NO_SUPPORT;
@@ -453,7 +448,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopCreateFolder(TALLOC_CTX *mem_ctx,
 		}
 	} else {
 		/* Step 3. Turn CreateFolder parameters into MAPI property array */
-		parent_fid = parent_object->object.folder->folderID;
+		parent_fid = parent_object->type == EMSMDBP_OBJECT_MAILBOX ? parent_object->object.mailbox->folderID
+										  : parent_object->object.folder->folderID;
 		if (openchangedb_is_public_folder_id(emsmdbp_ctx->oc_ctx, parent_fid)) {
 			retval = openchangedb_get_new_public_folderID(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, &fid);
 		} else {
@@ -478,8 +474,23 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopCreateFolder(TALLOC_CTX *mem_ctx,
 		cnValue.value.d = cn;
 		SRow_addprop(aRow, cnValue);
 
-		retval = emsmdbp_object_create_folder(emsmdbp_ctx, parent_object, rec, fid,
-						      aRow, true, &object);
+		if (!emsmdbp_is_mapistore(parent_object) &&
+		    (parent_object->type == EMSMDBP_OBJECT_MAILBOX || request->ulFolderType == FOLDER_SEARCH)) {
+			/* Outlook's online-mode folders at the mailbox root and its search folders (Reminders, To-Do
+			   Search): native in openchangedb, never a backend's (an IMAP folder).
+			   shortcut: search criteria are not run; a search folder stays empty */
+			OC_DEBUG(3, "exchange_emsmdb: [OXCFOLD] CreateFolder '%s' (type %u) native in openchangedb\n",
+				 request->FolderName.lpszW ? request->FolderName.lpszW : "", request->ulFolderType);
+			retval = openchangedb_create_folder(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, parent_fid, fid, cn, NULL, -1);
+			if (retval == MAPI_E_SUCCESS) {
+				retval = openchangedb_set_folder_properties(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, fid, aRow);
+			}
+			object = retval == MAPI_E_SUCCESS ? emsmdbp_object_folder_init(rec, emsmdbp_ctx, fid, parent_object) : NULL;
+			if (retval == MAPI_E_SUCCESS && !object) retval = MAPI_E_NOT_ENOUGH_MEMORY;
+		} else {
+			retval = emsmdbp_object_create_folder(emsmdbp_ctx, parent_object, rec, fid,
+							      aRow, true, &object);
+		}
 		if (retval != MAPI_E_SUCCESS) {
 			OC_DEBUG(5, "folder creation failed\n");
 			mapi_handles_delete(emsmdbp_ctx->handles_ctx, rec->handle);

@@ -376,6 +376,47 @@ static int test_import_hierarchy_change_without_class(void)
     return 0;
 }
 
+/* Online mode: Outlook creates its search folders (Reminders) at the mailbox root; they stay native, not a backend's. */
+static int test_create_search_folder_at_root(void)
+{
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct emsmdbp_object *mailbox;
+    struct mapi_handles *mh;
+    struct EcDoRpc_MAPI_REQ req;
+    struct EcDoRpc_MAPI_REPL repl;
+    uint32_t handles[2];
+    uint16_t size = 0;
+    uint64_t found = 0;
+    char *uri = NULL;
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    mailbox = emsmdbp_object_mailbox_init(session, session->ctx, ORG_OU "alice-0001", true);
+    CHECK(mailbox != NULL);
+    CHECK(mapi_handles_add(session->ctx->handles_ctx, 0, &mh) == MAPI_E_SUCCESS);
+    CHECK(mapi_handles_set_private_data(mh, mailbox) == MAPI_E_SUCCESS);
+    handles[0] = mh->handle; handles[1] = 0xFFFFFFFF;
+    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    req.opnum = op_MAPI_CreateFolder; req.handle_idx = 0;
+    req.u.mapi_CreateFolder.handle_idx = 1;
+    req.u.mapi_CreateFolder.ulFolderType = FOLDER_SEARCH;
+    req.u.mapi_CreateFolder.ulType = MAPI_FOLDER_UNICODE;
+    req.u.mapi_CreateFolder.FolderName.lpszW = "Reminders";
+    req.u.mapi_CreateFolder.FolderComment.lpszW = "";
+    CHECK(EcDoRpc_RopCreateFolder(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.error_code == MAPI_E_SUCCESS && repl.u.mapi_CreateFolder.folder_id != 0);
+    CHECK(openchangedb_get_fid_by_name(session->ctx->oc_ctx, session->ctx->username, mailbox->object.mailbox->folderID,
+                                       "Reminders", &found) == MAPI_E_SUCCESS && found == repl.u.mapi_CreateFolder.folder_id);
+    CHECK(openchangedb_get_mapistoreURI(session, session->ctx->oc_ctx, "alice@example.invalid", found, &uri, true)
+        != MAPI_E_SUCCESS || uri == NULL || uri[0] == '\0');
+    /* again, OPEN_IF_EXISTS: the same folder */
+    memset(&repl, 0, sizeof repl);
+    req.u.mapi_CreateFolder.ulFlags = OPEN_IF_EXISTS;
+    CHECK(EcDoRpc_RopCreateFolder(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.error_code == MAPI_E_SUCCESS && repl.u.mapi_CreateFolder.IsExistingFolder && repl.u.mapi_CreateFolder.folder_id == found);
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
 /* RopGetAddressTypes for an Outlook locale with no template of its own (en-GB) uses the en-US one. */
 static int address_types(uint32_t lcid, enum MAPISTATUS *status, uint16_t *count)
 {
@@ -1663,7 +1704,7 @@ int main(int argc, char **argv)
         test_directory_ldb_opens(argv[1]) ||
         test_connect_success() || test_connect_dn_case_insensitive() || test_connect_other_users_dn() ||
         test_connect_inactive() || test_connect_unknown_user() || test_connect_filter_metacharacters() ||
-        test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_import_hierarchy_change_without_class() ||
+        test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_import_hierarchy_change_without_class() ||
         test_notify_row_modified() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
         test_address_types_locale_fallback() ||
         test_logon_private_mailbox() || test_logon_other_users_dn() ||
