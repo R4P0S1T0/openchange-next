@@ -1379,7 +1379,7 @@ static enum mapistore_error event_create(struct dav_message *m, struct dav_http 
 	const char			*tzid = NULL;
 	char				*name = new_uid(mem_ctx), *uid, *vtz = NULL, *body, *rule;
 	struct dav_ical			*ic, *base = m->ical;
-	struct dav_line			*gone;
+	struct dav_ical			*gone;
 	size_t				n, i;
 	enum mapistore_error		ret;
 
@@ -1387,10 +1387,7 @@ static enum mapistore_error event_create(struct dav_message *m, struct dav_http 
 	uid = !m->ical && goid ? dav_cal_uid(mem_ctx, &goid->value.bin) : NULL;
 	/* Outlook's Accept wrote someone else's meeting it just deleted as a new item: the meeting again, organizer and
 	   attendees kept, the user's answer set (SOGo took the delete for a decline; this answer replaces it) */
-	if (uid && ctx->gone_meeting && (gone = dav_icomp_find(dav_ical_master(ctx->gone_meeting), "UID", 0)) && !strcmp(gone->value, uid)) {
-		base = talloc_steal(mem_ctx, ctx->gone_meeting);
-		ctx->gone_meeting = NULL;
-	}
+	if (uid && *uid && (gone = dav_gone_meeting_take(mem_ctx, ctx, uid))) base = gone;
 	if (base) {
 		ic = ical_copy(mem_ctx, base);
 	} else {

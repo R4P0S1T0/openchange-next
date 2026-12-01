@@ -1057,6 +1057,40 @@ static enum mapistore_error item_reissue(struct dav_context *ctx, TALLOC_CTX *tm
 	return MAPISTORE_SUCCESS;
 }
 
+/* Outlook's Accept of someone else's meeting deletes it, then writes it again as a new item, through another
+   context: the last such meeting deleted, per process (the C worker runs mapistore on one thread). */
+static struct { char *user, *book, *text; } gone;
+
+static void gone_keep(struct dav_context *ctx, const char *text)
+{
+	struct dav_ical *ic = dav_ical_parse(NULL, text, strlen(text));
+
+	if (ic && dav_cal_organized_by_other(ic, dav_context_user_addrs(ctx))) {
+		talloc_free(gone.user);
+		gone.user = talloc_strdup(NULL, ctx->username);
+		gone.book = talloc_strdup(gone.user, ctx->book_href);
+		gone.text = talloc_strdup(gone.user, text);
+	}
+	talloc_free(ic);
+}
+
+_PUBLIC_ struct dav_ical *dav_gone_meeting_take(TALLOC_CTX *mem_ctx, struct dav_context *ctx, const char *uid)
+{
+	struct dav_ical		*ic;
+	struct dav_line		*l;
+
+	if (!uid || !gone.text || strcmp(gone.user, ctx->username) || strcmp(gone.book, ctx->book_href)) return NULL;
+	ic = dav_ical_parse(mem_ctx, gone.text, strlen(gone.text));
+	l = ic && dav_ical_master(ic) ? dav_icomp_find(dav_ical_master(ic), "UID", 0) : NULL;
+	if (!l || strcmp(l->value, uid)) {
+		talloc_free(ic);
+		return NULL;
+	}
+	TALLOC_FREE(gone.user);
+	gone.book = gone.text = NULL;
+	return ic;
+}
+
 /* Outlook drops the version it had: the one its move's PCL names (an empty PCL names none), else the one it
    was last shown. A card changed on another client since is kept (If-Match) and comes back to Outlook
    (item_reissue): nothing lost wins over delete. */
@@ -1067,7 +1101,7 @@ static enum mapistore_error remove_card(struct dav_folder *f, uint64_t mid, cons
 	struct dav_http		*h;
 	TALLOC_CTX		*tmp;
 	uint64_t		fp[DAV_F_COUNT];
-	char			*etag = NULL, *norm;
+	char			*etag = NULL, *norm, *text = NULL;
 	enum mapistore_error	ret;
 
 	if (!f || f->type != DAV_OBJ_FOLDER) {
@@ -1091,19 +1125,19 @@ static enum mapistore_error remove_card(struct dav_folder *f, uint64_t mid, cons
 		etag = talloc_strdup(tmp, it->etag);
 	}
 	h = etag ? dav_context_http(ctx, tmp) : NULL;
+	/* the event as it is before it goes (Outlook's Accept may write it again: gone_keep) */
+	if (h && ctx->kind == DAV_KIND_CALENDAR) {
+		char *e;
+		if (it->ical) text = dav_ical_render(tmp, it->ical);
+		else if (dav_get(h, tmp, it->href, &text, &e) != MAPISTORE_SUCCESS) text = NULL;
+	}
 	/* no etag: a version we never gave Outlook, so the card is kept */
 	ret = !etag ? MAPISTORE_ERR_CONFLICT : h ? dav_delete(h, it->href, etag) : MAPISTORE_ERR_CONN_REFUSED;
 	if (ret == MAPISTORE_ERR_CONFLICT) {
 		OC_DEBUG(3, "DAV backend: %s changed elsewhere; Outlook's delete dropped\n", norm);
 		ret = item_reissue(ctx, tmp, norm, mid);
 	} else if (ret == MAPISTORE_SUCCESS || ret == MAPISTORE_ERR_NOT_FOUND) {
-		/* Outlook's Accept may delete someone else's meeting and write it again as a new item: kept for that */
-		if (it->ical && dav_cal_organized_by_other(it->ical, dav_context_user_addrs(ctx))) {
-			char *text = dav_ical_render(tmp, it->ical);
-
-			talloc_free(ctx->gone_meeting);
-			ctx->gone_meeting = text ? dav_ical_parse(ctx, text, strlen(text)) : NULL;
-		}
+		if (text) gone_keep(ctx, text);
 		/* a tombstone: every other client of the user learns the deletion too */
 		if (dav_fp_tombstone(ctx->fp, ctx->username, norm) != MAPISTORE_SUCCESS ||
 		    dav_fp_delete_overrides(ctx->fp, ctx->username, norm) != MAPISTORE_SUCCESS) {

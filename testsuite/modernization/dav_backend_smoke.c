@@ -4547,7 +4547,7 @@ static int test_cal_accept_delete_recreate(void)
         "DTSTART:20261204T170000Z\r\nDTEND:20261204T180000Z\r\nORGANIZER;CN=Bruno:mailto:bruno@example.invalid\r\n"
         "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=U:mailto:u\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:ana@example.invalid\r\n"
         "END:VEVENT\r\nEND:VCALENDAR\r\n";
-    struct dav_folder *f;
+    struct dav_folder *f, *f2;
     const struct dav_cal_tags *t;
     struct Binary_r *goid = dav_cal_goid(root, "conv-1");
     uint32_t accepted = 3;
@@ -4562,7 +4562,9 @@ static int test_cal_accept_delete_recreate(void)
     t = &f->ctx->cal_tags;
     CHECK(B.folder.delete_message(f, mid, 0) == MAPISTORE_SUCCESS);
     CHECK(cal_stored_with("UID:conv-1", &count) == NULL && count == 0);
-    CHECK(B.folder.create_message(f, root, 0x99980001, 0, &msg) == MAPISTORE_SUCCESS);
+    /* Outlook writes it through another context of the same calendar (lab) */
+    CHECK((f2 = calendar("personal")) && f2->ctx != f->ctx);
+    CHECK(B.folder.create_message(f2, root, 0x99980001, 0, &msg) == MAPISTORE_SUCCESS);
     CHECK(B.properties.set_properties(msg, props(6, PidTagMessageClass, "IPM.Appointment", PidTagSubject, "Convite",
                                                  t->start_whole, ft_at(ft_utc(2026, 12, 4, 17, 0)), t->end_whole, ft_at(ft_utc(2026, 12, 4, 18, 0)),
                                                  t->global_object_id, goid, t->response_status, &accepted)) == MAPISTORE_SUCCESS);
@@ -4571,7 +4573,7 @@ static int test_cal_accept_delete_recreate(void)
     CHECK(strstr(body, "ORGANIZER;CN=Bruno:mailto:bruno@example.invalid\r\n") && strstr(body, "ATTENDEE;PARTSTAT=ACCEPTED:mailto:ana@example.invalid\r\n"));
     CHECK(strstr(body, "ATTENDEE;CN=U;PARTSTAT=ACCEPTED:mailto:u\r\n") && !strstr(body, "RSVP"));
     /* any other new item is a plain new event */
-    CHECK(f->ctx->gone_meeting == NULL);
+    CHECK(dav_gone_meeting_take(root, f->ctx, "conv-1") == NULL);
     backend_down();
     return 0;
 }

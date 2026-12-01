@@ -90,7 +90,6 @@ struct dav_context {
 	uint64_t		*deleted;	/* MIDs of cards gone, for ICS (emsmdb keeps those Outlook holds) */
 	size_t			ndeleted;
 	unsigned		deletions;	/* ever added to deleted: the state of the deletions' change */
-	struct dav_ical		*gone_meeting;	/* the last someone else's meeting Outlook deleted (Accept: delete, then a new item) */
 	struct dav_folder	*root;
 	/* R14: reads reuse these for the sync window, until a poll sees a change (see dav_folder.c) */
 	time_t			synced_at, books_at;
@@ -190,6 +189,8 @@ enum mapistore_error dav_item_put(struct dav_context *, uint64_t mid, const char
    Outlook now holds when the stored state is a later merge, else 0. */
 void dav_change_record(struct dav_context *, const char *uri, const char *etag, const struct Binary_r *ck,
 		       const struct Binary_r *pcl, bool merged, uint64_t *held);
+/* The someone else's meeting with this UID Outlook just deleted from ctx's book, once (Accept: delete, then a new item). */
+struct dav_ical *dav_gone_meeting_take(TALLOC_CTX *, struct dav_context *, const char *uid);
 enum mapistore_error dav_folder_set_properties(struct dav_folder *, struct SRow *);
 /* The user's own addresses for a calendar context (username first, then calendar-user-address-set), asked once
    per context; NULL only without memory. */
