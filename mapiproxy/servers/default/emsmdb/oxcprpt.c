@@ -180,6 +180,14 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopGetPropertiesSpecific(TALLOC_CTX *mem_ctx,
 				}
 			}
 		}
+		for (i = 0; i < request->prop_count; i++) {
+			propType = properties->aulPropTag[i] & 0xffff;
+			OC_DEBUG(5, "  GetProps %.8x: 0x%.8x%s%s\n", properties->aulPropTag[i], retvals[i],
+				 retvals[i] == MAPI_E_SUCCESS && propType == PT_BINARY ? talloc_asprintf(local_mem_ctx, " cb=%u",
+					((struct Binary_r *) data_pointers[i])->cb) : "",
+				 retvals[i] == MAPI_E_SUCCESS && (propType == PT_UNICODE || propType == PT_STRING8) ?
+					talloc_asprintf(local_mem_ctx, " '%s'", (const char *) data_pointers[i]) : "");
+		}
 		mapi_repl->error_code = MAPI_E_SUCCESS;
 		emsmdbp_fill_row_blob(mem_ctx,
 				      emsmdbp_ctx,

@@ -569,18 +569,18 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 		goto finish;
 	}
 
-	/* Lookup the properties */
+	/* The cursor sits before row `numerator` (0..denominator): forward reads rows numerator.., backward the rows
+	   before it, numerator-1 down ([MS-OXCTABL] 3.2.5.5) */
+	if (table->numerator > table->denominator) {
+		table->numerator = table->denominator;
+	}
 	if (request->ForwardRead) {
 		end = table->numerator + request->RowCount;
 		if (end > table->denominator) {
 			end = table->denominator;
 		}
 	} else {
-		if (table->numerator < request->RowCount) {
-			end = -1;
-		} else {
-			end = table->numerator - request->RowCount;
-		}
+		end = table->numerator < request->RowCount ? -1 : (int64_t) table->numerator - request->RowCount - 1;
 	}
 
 	if (table->flags & TableFlags_Depth) {
@@ -605,7 +605,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 			break;
 		}
 	} else {
-		i = table->numerator;
+		i = request->ForwardRead ? table->numerator : (int64_t) table->numerator - 1;
 		while (i != end) {
 			data_pointers = emsmdbp_object_table_get_row_props(mem_ctx, emsmdbp_ctx, object, i, MAPISTORE_PREFILTERED_QUERY, &retvals);
 			if (data_pointers) {
@@ -616,6 +616,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 				talloc_free(data_pointers);
 				count++;
 			} else {
+				OC_DEBUG(3, "exchange_emsmdb: [OXCTABL] QueryRows: row %"PRId64" of %u unreadable, %u rows dropped\n",
+					 i, table->denominator, count);
 				count = 0;
 				goto finish;
 			}
@@ -625,12 +627,16 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 
 finish:
 	if ((request->QueryRowsFlags & TBL_NOADVANCE) != TBL_NOADVANCE) {
-		table->numerator = (i < 0) ? 0 : i;
+		/* backward: the cursor is before the last row read */
+		i = request->ForwardRead ? i : i + 1;
+		table->numerator = (i < 0) ? 0 : (i > table->denominator ? table->denominator : i);
 	}
 
 	/* QueryRows reply parameters */
 	mapi_repl->error_code = MAPI_E_SUCCESS;
 	response->RowCount = count;
+	OC_DEBUG(5, "  QueryRows: type %u, %u columns, rows %u of %u, %u returned, %u bytes\n", table->ulType, table->prop_count,
+		 table->numerator, table->denominator, count, response->RowData.length);
 	if (count) {
 		if (count < request->RowCount) {
 			response->Origin = (request->ForwardRead) ? BOOKMARK_END : BOOKMARK_BEGINNING;
@@ -791,7 +797,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSeekRow(TALLOC_CTX *mem_ctx,
 	struct emsmdbp_object		*object;
 	struct emsmdbp_object_table	*table;
 	void				*data;
-	int32_t                         next_position;
+	int64_t                         next_position;
 
 	OC_DEBUG(4, "exchange_emsmdb: [OXCTABL] SeekRow (0x18)\n");
 
@@ -842,7 +848,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSeekRow(TALLOC_CTX *mem_ctx,
                 next_position = table->numerator + mapi_req->u.mapi_SeekRow.offset;
 	}
 	else if (mapi_req->u.mapi_SeekRow.origin == BOOKMARK_END) {
-                next_position = table->denominator - 1 + mapi_req->u.mapi_SeekRow.offset;
+		/* the end is after the last row */
+                next_position = (int64_t) table->denominator + mapi_req->u.mapi_SeekRow.offset;
 	}
 	else {
                 next_position = 0;
@@ -855,8 +862,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSeekRow(TALLOC_CTX *mem_ctx,
 			next_position = 0;
 			mapi_repl->u.mapi_SeekRow.HasSoughtLess = 1;
 		}
-		else if (next_position >= table->denominator) {
-			next_position = table->denominator - 1;
+		else if (next_position > table->denominator) {
+			next_position = table->denominator;
 			mapi_repl->u.mapi_SeekRow.HasSoughtLess = 1;
 		}
 		if (mapi_req->u.mapi_SeekRow.WantRowMovedCount) {

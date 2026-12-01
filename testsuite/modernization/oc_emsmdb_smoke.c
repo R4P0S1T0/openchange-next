@@ -1254,6 +1254,71 @@ static int test_notify_row_modified(void)
     return 0;
 }
 
+/* Online mode moves table cursors (RopSeekRow, backward RopQueryRows): the end is after the last row, a backward
+   read returns the rows before the cursor, and an empty table keeps its cursor at 0 (was 0xFFFFFFFF). */
+static int seek(oc_emsmdb_session *session, uint32_t table, uint8_t origin, int32_t offset, struct SeekRow_repl *out)
+{
+    struct EcDoRpc_MAPI_REQ req;
+    struct EcDoRpc_MAPI_REPL repl;
+    uint32_t handles[1] = { table };
+    uint16_t size = 0;
+    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    req.opnum = op_MAPI_SeekRow; req.u.mapi_SeekRow.origin = origin; req.u.mapi_SeekRow.offset = offset;
+    req.u.mapi_SeekRow.WantRowMovedCount = 1;
+    CHECK(EcDoRpc_RopSeekRow(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+    *out = repl.u.mapi_SeekRow;
+    return 0;
+}
+
+static int query(oc_emsmdb_session *session, uint32_t table, bool forward, uint16_t count, uint16_t *got)
+{
+    struct EcDoRpc_MAPI_REQ req;
+    struct EcDoRpc_MAPI_REPL repl;
+    uint32_t handles[1] = { table };
+    uint16_t size = 0;
+    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    req.opnum = op_MAPI_QueryRows; req.u.mapi_QueryRows.ForwardRead = forward; req.u.mapi_QueryRows.RowCount = count;
+    CHECK(EcDoRpc_RopQueryRows(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+    *got = repl.u.mapi_QueryRows.RowCount;
+    return 0;
+}
+
+static int test_table_cursor_end_and_backward(void)
+{
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct emsmdbp_object_table *t;
+    struct mapi_handles *th;
+    struct SeekRow_repl sr;
+    uint32_t table, d;
+    uint16_t got;
+    void *data;
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK((table = open_hierarchy(session, 0)) != 0);
+    CHECK(mapi_handles_search(session->ctx->handles_ctx, table, &th) == MAPI_E_SUCCESS &&
+          mapi_handles_get_private_data(th, &data) == MAPI_E_SUCCESS && data);
+    t = ((struct emsmdbp_object *) data)->object.table;
+    CHECK((d = t->denominator) >= 2);
+    if (seek(session, table, BOOKMARK_END, 0, &sr)) return 1;
+    CHECK(t->numerator == d && !sr.HasSoughtLess && sr.RowsSought == (int32_t) d);
+    if (query(session, table, false, 2, &got)) return 1;
+    CHECK(got == 2 && t->numerator == d - 2);
+    if (query(session, table, false, 0xFFFF, &got)) return 1;
+    CHECK(got == d - 2 && t->numerator == 0);
+    if (seek(session, table, BOOKMARK_END, 5, &sr)) return 1;
+    CHECK(t->numerator == d && sr.HasSoughtLess);
+    if (query(session, table, true, 1, &got)) return 1;
+    CHECK(got == 0 && t->numerator == d);
+    /* empty */
+    t->denominator = 0; t->numerator = 0;
+    if (seek(session, table, BOOKMARK_END, 0, &sr)) return 1;
+    CHECK(t->numerator == 0);
+    if (query(session, table, false, 10, &got)) return 1;
+    CHECK(got == 0 && t->numerator == 0);
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
 static int test_notify_without_table(void)
 {
     oc_emsmdb_session *session;
@@ -1704,7 +1769,7 @@ int main(int argc, char **argv)
         test_directory_ldb_opens(argv[1]) ||
         test_connect_success() || test_connect_dn_case_insensitive() || test_connect_other_users_dn() ||
         test_connect_inactive() || test_connect_unknown_user() || test_connect_filter_metacharacters() ||
-        test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_import_hierarchy_change_without_class() ||
+        test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_table_cursor_end_and_backward() || test_import_hierarchy_change_without_class() ||
         test_notify_row_modified() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
         test_address_types_locale_fallback() ||
         test_logon_private_mailbox() || test_logon_other_users_dn() ||
