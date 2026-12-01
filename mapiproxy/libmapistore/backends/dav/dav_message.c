@@ -1178,6 +1178,20 @@ static bool moved_on(TALLOC_CTX *mem, struct dav_context *ctx, const struct dav_
 	return ft_value(cur) <= now && ft_value(&sig->value.ft) > ft_value(cur);
 }
 
+/* Outlook's dismiss without the signal time in its write (lab, a single event): ReminderSet off while the stored
+   event's reminder is already due. */
+static bool dismissed_stored(TALLOC_CTX *mem, struct dav_context *ctx, const struct dav_message *m, const struct SRow *row)
+{
+	const struct SPropValue	*on = dav_prop_find(row, ctx->cal_tags.reminder_set);
+	void			*cur = NULL;
+	int64_t			now = ((int64_t) time(NULL) + 11644473600LL) * 10000000LL;
+
+	if (!on || on->value.b || dav_prop_find(row, ctx->cal_tags.reminder_signal_time) || !m->ical ||
+	    dav_cal_get_prop(mem, m->ical, &ctx->cal_tags, dav_context_user_addrs(ctx),
+			     ctx->cal_tags.reminder_signal_time, &cur) != MAPISTORE_SUCCESS) return false;
+	return ft_value(cur) <= now;
+}
+
 /* Outlook's exceptions against server: each one it saved (its fields), each other its pattern lists (unchanged) and,
    when it sent its pattern, each override of server it no longer has (removed). base[i]: its "#" row, 0 if none.
    shortcut: an override's base is its row for the version Outlook was last shown, not the version its PCL names;
@@ -1517,7 +1531,7 @@ static enum mapistore_error event_save(struct dav_message *m)
 	dav_cal_props_to_fields(tmp, row, t, m->ical, w.v, w.p);
 	/* a reminder switched off after it fired is Outlook's dismiss, not "no reminder": the alarm stays, ACKNOWLEDGED
 	   (or the reminder is back each time Outlook downloads the event again) */
-	w.ack = dismissed(row, NULL, t);
+	w.ack = dismissed(row, NULL, t) || dismissed_stored(tmp, ctx, m, row);
 	if (w.ack) w.p[DAV_C_ALARM] = false;
 	else w.ack = moved_on(tmp, ctx, m, row);
 	/* a whole message: what it lacks, Outlook removed */

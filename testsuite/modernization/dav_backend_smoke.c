@@ -5006,6 +5006,39 @@ static int reminder_off(int64_t signal_from_now, char **body)
     return 0;
 }
 
+/* Outlook's dismiss of a single event may carry no signal time (lab): the stored reminder, already due, tells it;
+   a reminder not yet due switched off is "no reminder". */
+static int reminder_set_only(const char *start, char **body)
+{
+    struct dav_folder *f;
+    uint8_t no = 0;
+    uint64_t mid;
+    void *msg;
+    char *ev = talloc_asprintf(root, "BEGIN:VEVENT\r\nUID:al2\r\nSUMMARY:Alarme2\r\nDTSTART:%s\r\nDTEND:%s\r\n"
+                               "BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nDESCRIPTION:Lembrete\r\nEND:VALARM\r\nEND:VEVENT\r\n", start, start);
+
+    CHECK(!cal_up());
+    if (cal_put(WCAL "al2.ics", cal_text(ev))) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Alarme2")));
+    CHECK(B.folder.open_message(f, root, mid, true, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, props(1, f->ctx->cal_tags.reminder_set, &no)) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    *body = cal_stored("al2.ics");
+    backend_down();
+    return 0;
+}
+
+static int test_cal_dismiss_without_signal(void)
+{
+    char *body;
+
+    if (reminder_set_only("20261125T120000Z", &body)) return 1;
+    CHECK(strstr(body, "TRIGGER:-PT15M\r\n") && strstr(body, "ACKNOWLEDGED:"));
+    if (reminder_set_only("20991125T120000Z", &body)) return 1;
+    CHECK(!strstr(body, "VALARM") && strstr(body, "SUMMARY:Alarme2\r\n"));
+    return 0;
+}
+
 static int test_cal_dismiss_acknowledged(void)
 {
     struct dav_ical *ic;
@@ -5543,7 +5576,7 @@ int main(int argc, char **argv)
         || test_cal_merge_both_move_newer_wins_line() || test_cal_merge_rule_vs_override_rule_newer()
         || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_outlook_exception_sequence() || test_cal_save_exception_from_outlook() || test_cal_exception_concurrent_edit_line()
         || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_accept_delete_recreate() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
-        || test_cal_dismiss_acknowledged() || test_cal_series_reminder_after_dismiss() || test_cal_reminder_off_before_fire_written()
+        || test_cal_dismiss_acknowledged() || test_cal_dismiss_without_signal() || test_cal_series_reminder_after_dismiss() || test_cal_reminder_off_before_fire_written()
         || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()
         || test_cal_merge_server_rule_newer() || test_cal_merge_outlook_override_newer() || test_cal_merge_locked_server_wins_silent()
         || test_cal_exception_dismiss_not_written() || test_cal_lisbon_series_write() || test_cal_all_day_write()
