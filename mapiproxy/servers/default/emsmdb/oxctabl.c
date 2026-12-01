@@ -912,10 +912,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopFindRow(TALLOC_CTX *mem_ctx,
 	void				**data_pointers;
 	uint32_t			handle;
 	DATA_BLOB			row;
-	uint32_t			property;
-	uint8_t				flagged;
 	uint8_t				status = 0;
-	uint32_t			i;
 	bool				found = false;
 
 	OC_DEBUG(4, "exchange_emsmdb: [OXCTABL] FindRow (0x4f)\n");
@@ -990,44 +987,13 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopFindRow(TALLOC_CTX *mem_ctx,
 		/* Lookup the properties and check if we need to flag the PropertyRow blob */
 
 		while (!found && table->numerator < table->denominator) {
-                        flagged = 0;
 
 			data_pointers = emsmdbp_object_table_get_row_props(NULL, emsmdbp_ctx, object, table->numerator, MAPISTORE_LIVEFILTERED_QUERY, &retvals);
 			if (data_pointers) {
 				found = true;
-				for (i = 0; i < table->prop_count; i++) {
-					if (retvals[i] != MAPI_E_SUCCESS) {
-						flagged = 1;
-					}
-				}
-
-				if (flagged) {
-					libmapiserver_push_property(mem_ctx, 
-								    0x0000000b, (const void *)&flagged,
-								    &row, 0, 0, 0);
-				}
-				else {
-					libmapiserver_push_property(mem_ctx, 
-								    0x00000000, (const void *)&flagged,
-								    &row, 0, 1, 0);
-				}
-                                
-				/* Push the properties */
-				for (i = 0; i < table->prop_count; i++) {
-					property = table->properties[i];
-					retval = retvals[i];
-					if (retval == MAPI_E_NOT_FOUND) {
-						property = (property & 0xFFFF0000) + PT_ERROR;
-						data = &retval;
-					}
-					else {
-						data = data_pointers[i];
-					}
-                                
-					libmapiserver_push_property(mem_ctx,
-								    property, data, &row,
-								    flagged?PT_ERROR:0, flagged, 0);
-				}
+				/* every failed column as PT_ERROR, whatever its error (as RopQueryRows) */
+				emsmdbp_fill_table_row_blob(mem_ctx, emsmdbp_ctx, &row, table->prop_count,
+							    table->properties, data_pointers, retvals);
 				talloc_free(retvals);
 				talloc_free(data_pointers);
                         }
@@ -1056,7 +1022,6 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopFindRow(TALLOC_CTX *mem_ctx,
 	case false:
 		/* Lookup the properties and check if we need to flag the PropertyRow blob */
 		while (!found && table->numerator < table->denominator) {
-                        flagged = 0;
 
 			if (!oxctabl_openchangedb_row_matches(mem_ctx, emsmdbp_ctx, object->backend_object,
 							      emsmdbp_table_row_position(table, table->numerator), &request.res, 0)) {
@@ -1066,39 +1031,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopFindRow(TALLOC_CTX *mem_ctx,
 			data_pointers = emsmdbp_object_table_get_row_props(NULL, emsmdbp_ctx, object, table->numerator, MAPISTORE_PREFILTERED_QUERY, &retvals);
 			if (data_pointers) {
 				found = true;
-				for (i = 0; i < table->prop_count; i++) {
-					if (retvals[i] != MAPI_E_SUCCESS) {
-						flagged = 1;
-					}
-				}
-
-				if (flagged) {
-					libmapiserver_push_property(mem_ctx, 
-								    0x0000000b, (const void *)&flagged,
-								    &row, 0, 0, 0);
-				}
-				else {
-					libmapiserver_push_property(mem_ctx, 
-								    0x00000000, (const void *)&flagged,
-								    &row, 0, 1, 0);
-				}
-                                
-				/* Push the properties */
-				for (i = 0; i < table->prop_count; i++) {
-					property = table->properties[i];
-					retval = retvals[i];
-					if (retval == MAPI_E_NOT_FOUND) {
-						property = (property & 0xFFFF0000) + PT_ERROR;
-						data = &retval;
-					}
-					else {
-						data = data_pointers[i];
-					}
-                                
-					libmapiserver_push_property(mem_ctx,
-								    property, data, &row,
-								    flagged?PT_ERROR:0, flagged, 0);
-				}
+				/* every failed column as PT_ERROR, whatever its error (as RopQueryRows) */
+				emsmdbp_fill_table_row_blob(mem_ctx, emsmdbp_ctx, &row, table->prop_count,
+							    table->properties, data_pointers, retvals);
 				talloc_free(retvals);
 				talloc_free(data_pointers);
                         } else {

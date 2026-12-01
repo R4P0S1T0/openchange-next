@@ -294,6 +294,8 @@ _PUBLIC_ enum MAPISTATUS emsmdbp_notify_append(struct emsmdbp_context *ctx, stru
 		talloc_steal(response, e);	/* keeps the row's columns alive with the response */
 		grown[*idx] = e->repl;
 		ZERO_STRUCT(grown[*idx + 1]);
+		OC_DEBUG(3, "emsmdbp_notify: RopNotify to handle 0x%x, event %u, fid 0x%.16"PRIx64", %u bytes\n", e->handle,
+			 e->repl.u.mapi_Notify.NotificationData.HierarchyTableChange.TableEvent, e->fid, e->size);
 		*size += e->size;
 		(*idx)++;
 	}
