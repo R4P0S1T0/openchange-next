@@ -159,6 +159,8 @@ struct dav_table {
 	enum MAPITAGS			*columns;
 	uint32_t			row_count;
 	uint64_t			*mids;		/* message table: rows by MID (items move on a sync) */
+	struct SSortOrder		*sort;		/* message table: the last sort order, kept across restrictions */
+	uint16_t			sort_count;
 	struct dav_message		*message;	/* attachment table */
 	struct dav_folder		**folders;	/* folder table: personal's other books */
 };

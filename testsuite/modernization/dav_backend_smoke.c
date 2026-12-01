@@ -1309,6 +1309,48 @@ static int test_contents_table_contacts_and_lists(void)
     return 0;
 }
 
+/* Online mode: the server filters and sorts the contents table (RopRestrict, RopSortTable). */
+static int test_contents_table_sort_and_restrict(void)
+{
+    enum MAPITAGS cols[] = { PidTagDisplayName };
+    struct SSortOrder by_name = { PidTagDisplayName, TABLE_SORT_DESCEND };
+    struct SSortOrderSet sort = { 1, 0, 0, &by_name };
+    struct mapi_SRestriction lists;
+    struct mapistore_property_data *d;
+    struct dav_folder *f;
+    uint8_t status;
+    void *t;
+    uint32_t n;
+
+    CHECK(!backend_up());
+    if (put_fixture(M5 ".vcf", "contact_full.vcf") || put_fixture("16F4F4-6AFC4800-3-3CFB6140.vcf", "list.vlf")) return 1;
+    CHECK((f = book("personal")) != NULL);
+    CHECK(B.folder.open_table(f, root, MAPISTORE_MESSAGE_TABLE, 1, &t, &n) == MAPISTORE_SUCCESS && n == 2);
+    CHECK(B.table.set_columns(t, 1, cols) == MAPISTORE_SUCCESS);
+    /* descending: "Lista Exemplo" before "Dra. ..." */
+    CHECK(B.table.set_sort_order(t, &sort, &status) == MAPISTORE_SUCCESS && status == 0);
+    CHECK(B.table.get_row(t, root, MAPISTORE_PREFILTERED_QUERY, 0, &d) == MAPISTORE_SUCCESS && !strcmp(d[0].data, "Lista Exemplo"));
+    by_name.ulOrder = TABLE_SORT_ASCEND;
+    CHECK(B.table.set_sort_order(t, &sort, &status) == MAPISTORE_SUCCESS);
+    CHECK(B.table.get_row(t, root, MAPISTORE_PREFILTERED_QUERY, 1, &d) == MAPISTORE_SUCCESS && !strcmp(d[0].data, "Lista Exemplo"));
+    /* only distribution lists */
+    memset(&lists, 0, sizeof lists);
+    lists.rt = RES_PROPERTY;
+    lists.res.resProperty.relop = 4; /* RELOP_EQ */
+    lists.res.resProperty.ulPropTag = PidTagMessageClass;
+    lists.res.resProperty.lpProp.ulPropTag = PidTagMessageClass;
+    lists.res.resProperty.lpProp.value.lpszW = "IPM.DistList";
+    CHECK(B.table.set_restrictions(t, &lists, &status) == MAPISTORE_SUCCESS);
+    CHECK(B.table.get_row_count(t, MAPISTORE_PREFILTERED_QUERY, &n) == MAPISTORE_SUCCESS && n == 1);
+    CHECK(B.table.get_row(t, root, MAPISTORE_PREFILTERED_QUERY, 0, &d) == MAPISTORE_SUCCESS && !strcmp(d[0].data, "Lista Exemplo"));
+    /* no restriction: every row again, still in the kept sort order */
+    CHECK(B.table.set_restrictions(t, NULL, &status) == MAPISTORE_SUCCESS);
+    CHECK(B.table.get_row_count(t, MAPISTORE_PREFILTERED_QUERY, &n) == MAPISTORE_SUCCESS && n == 2);
+    CHECK(B.table.get_row(t, root, MAPISTORE_PREFILTERED_QUERY, 1, &d) == MAPISTORE_SUCCESS && !strcmp(d[0].data, "Lista Exemplo"));
+    backend_down();
+    return 0;
+}
+
 static int test_open_contact_props_and_photo(void)
 {
     enum MAPITAGS tags[] = { PidTagDisplayName, EMAIL1, HAS_PICTURE, PidTagHasAttachments, PidTagMessageFlags,
@@ -5367,7 +5409,7 @@ int main(int argc, char **argv)
         || test_http_put_if_match_412() || test_http_put_if_none_match_exists() || test_http_sogo_fixtures() || test_href_norm()
         || test_http_hrefs_under_book() || test_http_401_denied()
         || test_http_timeout_conn_refused() || test_fpstore_memory() || test_list_contexts_books()
-        || test_list_contexts_sogo_down_keeps() || test_contents_table_contacts_and_lists()
+        || test_list_contexts_sogo_down_keeps() || test_contents_table_contacts_and_lists() || test_contents_table_sort_and_restrict()
         || test_open_contact_props_and_photo() || test_ics_incremental() || test_ics_token_invalid_no_dup_mids()
         || test_fp_written_on_read() || test_deletion_reaches_every_client()
         || test_merge_only_outlook() || test_merge_only_server() || test_merge_both_outlook_newer_note()

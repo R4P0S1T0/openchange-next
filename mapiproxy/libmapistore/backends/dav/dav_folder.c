@@ -1611,6 +1611,122 @@ static enum mapistore_error table_get_row(void *object, TALLOC_CTX *mem_ctx, enu
 	return MAPISTORE_SUCCESS;
 }
 
+/* Row values for restrictions and sorts: `row` indexes the MIDs in `priv`. */
+struct dav_rows {
+	struct dav_folder	*folder;
+	const uint64_t		*mids;
+};
+
+static void *row_value(TALLOC_CTX *mem_ctx, void *priv, uint32_t row, enum MAPITAGS tag)
+{
+	struct dav_rows	*r = priv;
+	struct dav_item	*it = dav_item_by_mid(r->folder->ctx, r->mids[row]);
+
+	return it ? dav_item_value(mem_ctx, r->folder, it->mid, it->norm, it->etag, it->card, it->ical, tag) : NULL;
+}
+
+/* Reorder the table's MIDs by its sort order. */
+static enum mapistore_error mids_sort(struct dav_table *t)
+{
+	struct dav_rows		r = { t->folder, t->mids };
+	uint32_t		*pos, i;
+	uint64_t		*sorted;
+	enum mapistore_error	ret;
+
+	if (!t->sort_count || t->row_count < 2) {
+		return MAPISTORE_SUCCESS;
+	}
+	pos = talloc_array(t, uint32_t, t->row_count);
+	sorted = talloc_array(t, uint64_t, t->row_count + 1);
+	if (!pos || !sorted) {
+		talloc_free(pos);
+		talloc_free(sorted);
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	for (i = 0; i < t->row_count; i++) pos[i] = i;
+	ret = mapistore_rows_sort(pos, t->row_count, t->sort, t->sort_count, row_value, &r);
+	if (ret == MAPISTORE_SUCCESS) {
+		for (i = 0; i < t->row_count; i++) sorted[i] = t->mids[pos[i]];
+		talloc_free(t->mids);
+		t->mids = sorted;
+		sorted = NULL;
+	}
+	talloc_free(pos);
+	talloc_free(sorted);
+	return ret;
+}
+
+/* Online mode (no cached copy) asks the server to filter and sort: the calendar view restricts
+   by start and end, FindRow looks items up. Folder and attachment tables are left as they are:
+   shortcut: a book list or attachment table is not filtered or sorted; upgrade when Outlook asks. */
+static enum mapistore_error table_set_restrictions(void *object, struct mapi_SRestriction *res, uint8_t *status)
+{
+	struct dav_table	*t = object;
+	struct dav_rows		r;
+	uint64_t		*all, *kept;
+	uint32_t		i, n = 0;
+	size_t			nitems;
+	TALLOC_CTX		*tmp;
+
+	if (!t || t->type != DAV_OBJ_TABLE) {
+		return MAPISTORE_ERR_INVALID_PARAMETER;
+	}
+	if (status) {
+		*status = 0; /* TBLSTAT_COMPLETE */
+	}
+	if (t->table_type != MAPISTORE_MESSAGE_TABLE) {
+		return MAPISTORE_SUCCESS;
+	}
+	nitems = t->folder->ctx->nitems;
+	tmp = talloc_new(NULL);
+	all = talloc_array(tmp, uint64_t, nitems + 1);
+	kept = talloc_array(t, uint64_t, nitems + 1);
+	if (!tmp || !all || !kept) {
+		talloc_free(tmp);
+		talloc_free(kept);
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	for (i = 0; i < nitems; i++) all[i] = t->folder->ctx->items[i].mid;
+	r.folder = t->folder;
+	r.mids = all;
+	for (i = 0; i < nitems; i++) {
+		if (!res || mapistore_row_matches(tmp, row_value, &r, i, res)) {
+			kept[n++] = all[i];
+		}
+	}
+	talloc_free(tmp);
+	talloc_free(t->mids);
+	t->mids = kept;
+	t->row_count = n;
+	return mids_sort(t);
+}
+
+static enum mapistore_error table_set_sort_order(void *object, struct SSortOrderSet *set, uint8_t *status)
+{
+	struct dav_table *t = object;
+
+	if (!t || t->type != DAV_OBJ_TABLE) {
+		return MAPISTORE_ERR_INVALID_PARAMETER;
+	}
+	if (status) {
+		*status = 0; /* TBLSTAT_COMPLETE */
+	}
+	if (t->table_type != MAPISTORE_MESSAGE_TABLE) {
+		return MAPISTORE_SUCCESS;
+	}
+	talloc_free(t->sort);
+	t->sort = NULL;
+	t->sort_count = 0;
+	if (set && set->cSorts && set->aSort) {
+		t->sort = talloc_memdup(t, set->aSort, sizeof(struct SSortOrder) * set->cSorts);
+		if (!t->sort) {
+			return MAPISTORE_ERR_NO_MEMORY;
+		}
+		t->sort_count = set->cSorts;
+	}
+	return mids_sort(t);
+}
+
 /* R13: what one session last saw of each book and calendar, so every session of a user hears of every change.
    Owned by the session's connection info: it goes when the session does. */
 struct dav_poll_book {
@@ -1825,6 +1941,8 @@ void dav_folder_fill(struct mapistore_backend *backend)
 	backend->table.get_row = table_get_row;
 	backend->table.get_row_count = table_get_row_count;
 	backend->table.get_available_properties = table_available;
+	backend->table.set_restrictions = table_set_restrictions;
+	backend->table.set_sort_order = table_set_sort_order;
 	backend->properties.get_properties = get_properties;
 	backend->properties.get_available_properties = properties_available;
 }
