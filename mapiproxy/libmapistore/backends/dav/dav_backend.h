@@ -90,6 +90,7 @@ struct dav_context {
 	uint64_t		*deleted;	/* MIDs of cards gone, for ICS (emsmdb keeps those Outlook holds) */
 	size_t			ndeleted;
 	unsigned		deletions;	/* ever added to deleted: the state of the deletions' change */
+	struct dav_ical		*gone_meeting;	/* the last someone else's meeting Outlook deleted (Accept: delete, then a new item) */
 	struct dav_folder	*root;
 	/* R14: reads reuse these for the sync window, until a poll sees a change (see dav_folder.c) */
 	time_t			synced_at, books_at;

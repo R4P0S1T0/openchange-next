@@ -91,6 +91,9 @@ bool dav_cal_set_response(TALLOC_CTX *, struct dav_ical *, const char *const *us
    reminder is not shown again; a series' next one comes after it. false: no reminder. */
 bool dav_cal_acknowledge(struct dav_ical *, time_t now);
 
+/* The master has an ORGANIZER that is not the user. */
+bool dav_cal_organized_by_other(const struct dav_ical *, const char *const *user_addrs);
+
 /* mailto: optional, case-insensitive; NULL or empty (no ORGANIZER) is the user's own. */
 bool dav_cal_is_user(const char *mailto, const char *username, const char *const *user_addrs);
 

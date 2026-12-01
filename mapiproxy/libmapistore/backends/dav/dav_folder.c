@@ -1097,6 +1097,13 @@ static enum mapistore_error remove_card(struct dav_folder *f, uint64_t mid, cons
 		OC_DEBUG(3, "DAV backend: %s changed elsewhere; Outlook's delete dropped\n", norm);
 		ret = item_reissue(ctx, tmp, norm, mid);
 	} else if (ret == MAPISTORE_SUCCESS || ret == MAPISTORE_ERR_NOT_FOUND) {
+		/* Outlook's Accept may delete someone else's meeting and write it again as a new item: kept for that */
+		if (it->ical && dav_cal_organized_by_other(it->ical, dav_context_user_addrs(ctx))) {
+			char *text = dav_ical_render(tmp, it->ical);
+
+			talloc_free(ctx->gone_meeting);
+			ctx->gone_meeting = text ? dav_ical_parse(ctx, text, strlen(text)) : NULL;
+		}
 		/* a tombstone: every other client of the user learns the deletion too */
 		if (dav_fp_tombstone(ctx->fp, ctx->username, norm) != MAPISTORE_SUCCESS ||
 		    dav_fp_delete_overrides(ctx->fp, ctx->username, norm) != MAPISTORE_SUCCESS) {

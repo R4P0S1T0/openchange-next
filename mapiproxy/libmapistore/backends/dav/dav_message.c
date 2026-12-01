@@ -1378,15 +1378,22 @@ static enum mapistore_error event_create(struct dav_message *m, struct dav_http 
 	uint64_t			fp[DAV_F_COUNT], *base_ovr;
 	const char			*tzid = NULL;
 	char				*name = new_uid(mem_ctx), *uid, *vtz = NULL, *body, *rule;
-	struct dav_ical			*ic;
+	struct dav_ical			*ic, *base = m->ical;
+	struct dav_line			*gone;
 	size_t				n, i;
 	enum mapistore_error		ret;
 
 	if (!name) return MAPISTORE_ERR_NO_MEMORY;
-	if (m->ical) {
-		ic = ical_copy(mem_ctx, m->ical);
+	uid = !m->ical && goid ? dav_cal_uid(mem_ctx, &goid->value.bin) : NULL;
+	/* Outlook's Accept wrote someone else's meeting it just deleted as a new item: the meeting again, organizer and
+	   attendees kept, the user's answer set (SOGo took the delete for a decline; this answer replaces it) */
+	if (uid && ctx->gone_meeting && (gone = dav_icomp_find(dav_ical_master(ctx->gone_meeting), "UID", 0)) && !strcmp(gone->value, uid)) {
+		base = talloc_steal(mem_ctx, ctx->gone_meeting);
+		ctx->gone_meeting = NULL;
+	}
+	if (base) {
+		ic = ical_copy(mem_ctx, base);
 	} else {
-		uid = goid ? dav_cal_uid(mem_ctx, &goid->value.bin) : NULL;
 		if (w->p[DAV_C_WHEN] && w->v[DAV_C_WHEN] && !strstr(w->v[DAV_C_WHEN], "//")) vtz = dav_cal_vtimezone(mem_ctx, row, &ctx->cal_tags, &tzid);
 		body = talloc_asprintf(mem_ctx, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//openchange-next//dav//EN\r\n%s"
 				       "BEGIN:VEVENT\r\nUID:%s\r\nDTSTAMP:19700101T000000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
@@ -1420,13 +1427,26 @@ static enum mapistore_error event_create(struct dav_message *m, struct dav_http 
 	}
 	/* recreated: someone else's meeting or a series Outlook cannot show keeps its restrictions */
 	ret = dav_cal_merge(mem_ctx, ic, (const char **) w->v, w->p, fp, ovr, n, base_ovr, outlook_time(row, w->now), 0,
-			    st->fp_key, st->fp_key_len, w->today, m->ical ? locked_fields(ctx, ic) : 0);
+			    st->fp_key, st->fp_key_len, w->today, base ? locked_fields(ctx, ic) : 0);
 	if (ret != MAPISTORE_SUCCESS) return ret;
 	response_put(mem_ctx, ctx, ic, row);
 	*icp = ic;
 	*pathp = talloc_asprintf(mem_ctx, "%s%s.ics", ctx->book_href, name);
 	body = dav_ical_render(mem_ctx, ic);
 	if (!*pathp || !body) return MAPISTORE_ERR_NO_MEMORY;
+	if (base && base != m->ical) {
+		/* SOGo passes an attendee's answer on to the organizer only when it changes an event it has (lab):
+		   the meeting as it was, then Outlook's version */
+		char *first = dav_ical_render(mem_ctx, base), *first_etag = NULL;
+
+		if (!first) return MAPISTORE_ERR_NO_MEMORY;
+		ret = dav_put(h, mem_ctx, *pathp, first, "text/calendar; charset=utf-8", NULL, true, &first_etag);
+		if (ret != MAPISTORE_SUCCESS || !strcmp(first, body)) {
+			*etag = first_etag;
+			return ret;
+		}
+		return dav_put(h, mem_ctx, *pathp, body, "text/calendar; charset=utf-8", first_etag, false, etag);
+	}
 	return dav_put(h, mem_ctx, *pathp, body, "text/calendar; charset=utf-8", NULL, true, etag);
 }
 

@@ -426,6 +426,14 @@ _PUBLIC_ bool dav_cal_acknowledge(struct dav_ical *ic, time_t now)
 
 /* ---- identity ---- */
 
+_PUBLIC_ bool dav_cal_organized_by_other(const struct dav_ical *ic, const char *const *user_addrs)
+{
+	struct dav_icomp *m = ic ? dav_ical_master(ic) : NULL;
+	struct dav_line *org = m ? dav_icomp_find(m, "ORGANIZER", 0) : NULL;
+
+	return org && !dav_cal_is_user(org->value, NULL, user_addrs);
+}
+
 _PUBLIC_ bool dav_cal_is_user(const char *mailto, const char *username, const char *const *user_addrs)
 {
 	size_t i;

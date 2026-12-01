@@ -4539,6 +4539,43 @@ static int test_cal_invite_time_change_denied(void)
     return 0;
 }
 
+/* Outlook's Accept of someone else's meeting: it deletes the item, then writes it again as a new one with the same
+   GlobalObjectId (lab capture). The meeting comes back with its organizer and attendees and the user's answer. */
+static int test_cal_accept_delete_recreate(void)
+{
+    static const char *const ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:conv-1\r\nSUMMARY:Convite\r\n"
+        "DTSTART:20261204T170000Z\r\nDTEND:20261204T180000Z\r\nORGANIZER;CN=Bruno:mailto:bruno@example.invalid\r\n"
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=U:mailto:u\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:ana@example.invalid\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    struct dav_folder *f;
+    const struct dav_cal_tags *t;
+    struct Binary_r *goid = dav_cal_goid(root, "conv-1");
+    uint32_t accepted = 3;
+    uint64_t mid;
+    size_t count;
+    char *name, *body;
+    void *msg;
+
+    CHECK(!cal_up() && goid);
+    if (cal_put(WCAL "conv-1.ics", ev)) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Convite")));
+    t = &f->ctx->cal_tags;
+    CHECK(B.folder.delete_message(f, mid, 0) == MAPISTORE_SUCCESS);
+    CHECK(cal_stored_with("UID:conv-1", &count) == NULL && count == 0);
+    CHECK(B.folder.create_message(f, root, 0x99980001, 0, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, props(6, PidTagMessageClass, "IPM.Appointment", PidTagSubject, "Convite",
+                                                 t->start_whole, ft_at(ft_utc(2026, 12, 4, 17, 0)), t->end_whole, ft_at(ft_utc(2026, 12, 4, 18, 0)),
+                                                 t->global_object_id, goid, t->response_status, &accepted)) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    CHECK((name = cal_stored_with("UID:conv-1\r\n", &count)) && count == 1 && (body = cal_stored(name)));
+    CHECK(strstr(body, "ORGANIZER;CN=Bruno:mailto:bruno@example.invalid\r\n") && strstr(body, "ATTENDEE;PARTSTAT=ACCEPTED:mailto:ana@example.invalid\r\n"));
+    CHECK(strstr(body, "ATTENDEE;CN=U;PARTSTAT=ACCEPTED:mailto:u\r\n") && !strstr(body, "RSVP"));
+    /* any other new item is a plain new event */
+    CHECK(f->ctx->gone_meeting == NULL);
+    backend_down();
+    return 0;
+}
+
 /* ... while the user's own fields are written, attendees and organizer kept. */
 static int test_cal_invite_reminder_allowed(void)
 {
@@ -5484,7 +5521,7 @@ int main(int argc, char **argv)
         || test_cal_save_new_put() || test_cal_save_patch_only_touched() || test_cal_merge_move_vs_rename()
         || test_cal_merge_both_move_newer_wins_line() || test_cal_merge_rule_vs_override_rule_newer()
         || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_outlook_exception_sequence() || test_cal_save_exception_from_outlook() || test_cal_exception_concurrent_edit_line()
-        || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
+        || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_accept_delete_recreate() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
         || test_cal_dismiss_acknowledged() || test_cal_series_reminder_after_dismiss() || test_cal_reminder_off_before_fire_written()
         || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()
         || test_cal_merge_server_rule_newer() || test_cal_merge_outlook_override_newer() || test_cal_merge_locked_server_wins_silent()
