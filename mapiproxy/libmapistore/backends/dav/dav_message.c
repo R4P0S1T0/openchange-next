@@ -1178,15 +1178,16 @@ static bool moved_on(TALLOC_CTX *mem, struct dav_context *ctx, const struct dav_
 	return ft_value(cur) <= now && ft_value(&sig->value.ft) > ft_value(cur);
 }
 
-/* Outlook's dismiss without the signal time in its write (lab, a single event): ReminderSet off while the stored
-   event's reminder is already due. */
+/* Outlook's dismiss of a single event (lab): ReminderSet off and the signal time absent or "never" (4501-01-01,
+   [MS-OXOCAL] 2.2.1.20), while the stored event's reminder is already due. */
 static bool dismissed_stored(TALLOC_CTX *mem, struct dav_context *ctx, const struct dav_message *m, const struct SRow *row)
 {
 	const struct SPropValue	*on = dav_prop_find(row, ctx->cal_tags.reminder_set);
+	const struct SPropValue	*sig = dav_prop_find(row, ctx->cal_tags.reminder_signal_time);
 	void			*cur = NULL;
 	int64_t			now = ((int64_t) time(NULL) + 11644473600LL) * 10000000LL;
 
-	if (!on || on->value.b || dav_prop_find(row, ctx->cal_tags.reminder_signal_time) || !m->ical ||
+	if (!on || on->value.b || (sig && ft_value(&sig->value.ft) != 0x0CB34557A3DD4000LL) || !m->ical ||
 	    dav_cal_get_prop(mem, m->ical, &ctx->cal_tags, dav_context_user_addrs(ctx),
 			     ctx->cal_tags.reminder_signal_time, &cur) != MAPISTORE_SUCCESS) return false;
 	return ft_value(cur) <= now;

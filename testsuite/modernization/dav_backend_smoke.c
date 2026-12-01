@@ -5008,7 +5008,7 @@ static int reminder_off(int64_t signal_from_now, char **body)
 
 /* Outlook's dismiss of a single event may carry no signal time (lab): the stored reminder, already due, tells it;
    a reminder not yet due switched off is "no reminder". */
-static int reminder_set_only(const char *start, char **body)
+static int reminder_set_only(const char *start, bool never, char **body)
 {
     struct dav_folder *f;
     uint8_t no = 0;
@@ -5021,7 +5021,9 @@ static int reminder_set_only(const char *start, char **body)
     if (cal_put(WCAL "al2.ics", cal_text(ev))) return 1;
     CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Alarme2")));
     CHECK(B.folder.open_message(f, root, mid, true, &msg) == MAPISTORE_SUCCESS);
-    CHECK(B.properties.set_properties(msg, props(1, f->ctx->cal_tags.reminder_set, &no)) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, never ? props(2, f->ctx->cal_tags.reminder_set, &no, f->ctx->cal_tags.reminder_signal_time,
+                                                         ft_at(0x0CB34557A3DD4000LL))
+                                               : props(1, f->ctx->cal_tags.reminder_set, &no)) == MAPISTORE_SUCCESS);
     CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
     *body = cal_stored("al2.ics");
     backend_down();
@@ -5032,9 +5034,12 @@ static int test_cal_dismiss_without_signal(void)
 {
     char *body;
 
-    if (reminder_set_only("20261125T120000Z", &body)) return 1;
+    if (reminder_set_only("20261125T120000Z", false, &body)) return 1;
     CHECK(strstr(body, "TRIGGER:-PT15M\r\n") && strstr(body, "ACKNOWLEDGED:"));
-    if (reminder_set_only("20991125T120000Z", &body)) return 1;
+    /* what Outlook sends (lab): the signal time "never" */
+    if (reminder_set_only("20261125T120000Z", true, &body)) return 1;
+    CHECK(strstr(body, "TRIGGER:-PT15M\r\n") && strstr(body, "ACKNOWLEDGED:"));
+    if (reminder_set_only("20991125T120000Z", false, &body)) return 1;
     CHECK(!strstr(body, "VALARM") && strstr(body, "SUMMARY:Alarme2\r\n"));
     return 0;
 }
