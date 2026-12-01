@@ -35,7 +35,7 @@ struct dav_cal_tags {
 	uint32_t	busy_status, location, reminder_set, reminder_delta, reminder_time, reminder_signal_time;
 	uint32_t	common_start, common_end;
 	uint32_t	keywords, global_object_id, clean_global_object_id, sequence;
-	uint32_t	exception_replace_time;
+	uint32_t	exception_replace_time, response_status;
 };
 
 enum mapistore_error dav_cal_tags_resolve(struct namedprops_context *, struct dav_cal_tags *);
@@ -82,6 +82,10 @@ struct dav_cal_override {
 /* UID <-> PidLidGlobalObjectId ([MS-OXOCAL] 2.2.1.27, vCal-Uid: [MS-OXCICAL] 2.1.3.1.1.20.26) */
 struct Binary_r *dav_cal_goid(TALLOC_CTX *, const char *uid);
 char *dav_cal_uid(TALLOC_CTX *, const struct Binary_r *goid);
+
+/* The user's answer to someone else's meeting (PidLidResponseStatus 2 tentative, 3 accepted, 4 declined) as the
+   PARTSTAT of the user's ATTENDEE lines, master and overrides; false: not changed (not an attendee, other values). */
+bool dav_cal_set_response(TALLOC_CTX *, struct dav_ical *, const char *const *user_addrs, uint32_t response);
 
 /* mailto: optional, case-insensitive; NULL or empty (no ORGANIZER) is the user's own. */
 bool dav_cal_is_user(const char *mailto, const char *username, const char *const *user_addrs);

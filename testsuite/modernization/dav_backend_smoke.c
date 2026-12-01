@@ -3228,7 +3228,7 @@ static const struct dav_cal_tags cal_tags = {
     .keywords = 0x82160000 | PT_MV_UNICODE, .global_object_id = 0x82170000 | PT_BINARY,
     .clean_global_object_id = 0x82180000 | PT_BINARY, .sequence = 0x82190000 | PT_LONG,
     .exception_replace_time = 0x821A0000 | PT_SYSTIME, .common_start = 0x821B0000 | PT_SYSTIME,
-    .common_end = 0x821C0000 | PT_SYSTIME,
+    .common_end = 0x821C0000 | PT_SYSTIME, .response_status = 0x821D0000 | PT_LONG,
 };
 
 static const char *const me[] = { "renan@example.test", "renan.alias@example.test", NULL };
@@ -3423,6 +3423,25 @@ static int test_cal_props_invite(void)
     /* the organizer is the user: a meeting, not a received one, nothing "from" anybody else */
     CHECK(dav_cal_get_prop(root, ic, &cal_tags, other, cal_tags.state_flags, &v) == MAPISTORE_SUCCESS && *(uint32_t *)v == 1);
     CHECK(dav_cal_get_prop(root, ic, &cal_tags, other, PidTagSentRepresentingName, &v) == MAPISTORE_ERR_NOT_FOUND);
+    return 0;
+}
+
+static int test_cal_response(void)
+{
+    struct dav_ical *ic = cal_ical("BEGIN:VEVENT\r\nUID:r1\r\nSUMMARY:Reuniao\r\nORGANIZER;CN=Bruno:mailto:bruno@example.test\r\n"
+                                   "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Renan:mailto:renan.alias@example.test\r\n"
+                                   "ATTENDEE;PARTSTAT=ACCEPTED:mailto:ana@example.invalid\r\nDTSTART:20261204T170000Z\r\nEND:VEVENT\r\n");
+    struct dav_ical *own = cal_ical("BEGIN:VEVENT\r\nUID:r2\r\nORGANIZER:mailto:renan@example.test\r\nATTENDEE:mailto:ana@example.invalid\r\nEND:VEVENT\r\n");
+    char *body;
+    CHECK(ic && lv(cprop(ic, cal_tags.response_status)) == 5);	/* not responded: Outlook offers Accept */
+    CHECK(own && lv(cprop(own, cal_tags.response_status)) == 1);	/* organized */
+    CHECK(!dav_cal_set_response(root, own, me, 3) && !dav_cal_set_response(root, ic, me, 5));
+    CHECK(dav_cal_set_response(root, ic, me, 3) && lv(cprop(ic, cal_tags.response_status)) == 3);
+    body = dav_ical_render(root, ic);
+    CHECK(strstr(body, "ATTENDEE;CN=Renan;PARTSTAT=ACCEPTED:mailto:renan.alias@example.test\r\n") && !strstr(body, "RSVP"));
+    CHECK(strstr(body, "ATTENDEE;PARTSTAT=ACCEPTED:mailto:ana@example.invalid\r\n") && strstr(body, "ORGANIZER;CN=Bruno:mailto:bruno@example.test\r\n"));
+    CHECK(!dav_cal_set_response(root, ic, me, 3));	/* already the answer: nothing to write */
+    CHECK(dav_cal_set_response(root, ic, me, 4) && lv(cprop(ic, cal_tags.response_status)) == 4);
     return 0;
 }
 
@@ -5430,7 +5449,7 @@ int main(int argc, char **argv)
         || test_recur_lisbon_dst_series() || test_recur_unsupported() || test_recur_orphan_override()
         || test_recur_daily_since_2010_fast() || test_recur_far_orphan_override() || test_recur_stale_exdate_kept()
         || test_cal_props_single() || test_cal_props_all_day_three_days() || test_cal_props_series()
-        || test_cal_subject_from_normalized() || test_cal_props_unsupported_series() || test_cal_props_unexpandable_series() || test_cal_props_invite() || test_cal_goid_roundtrip() || test_cal_is_user()
+        || test_cal_subject_from_normalized() || test_cal_props_unsupported_series() || test_cal_props_unexpandable_series() || test_cal_props_invite() || test_cal_response() || test_cal_goid_roundtrip() || test_cal_is_user()
         || test_cal_busy_table() || test_cal_alarm_only_display_mapped() || test_cal_fields_roundtrip()
         || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule() || test_cal_fix_round1() || test_cal_fix_round2()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()

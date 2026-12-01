@@ -1291,6 +1291,14 @@ static unsigned locked_fields(struct dav_context *ctx, const struct dav_ical *ic
 	return locked;
 }
 
+/* Outlook's Accept, Tentative or Decline: the user's PARTSTAT, which SOGo passes on to the organizer. */
+static void response_put(TALLOC_CTX *mem_ctx, struct dav_context *ctx, struct dav_ical *ic, struct SRow *row)
+{
+	const struct SPropValue *p = dav_prop_find(row, ctx->cal_tags.response_status);
+
+	if (p) dav_cal_set_response(mem_ctx, ic, dav_context_user_addrs(ctx), p->value.l);
+}
+
 struct event_write {
 	char			*v[DAV_C_COUNT];
 	bool			p[DAV_C_COUNT];
@@ -1334,6 +1342,7 @@ static enum mapistore_error event_merge_put(struct dav_message *m, struct dav_ht
 	ret = dav_cal_merge(mem_ctx, ic, (const char **) w->v, w->p, base, ovr, n, base_ovr, outlook_time(row, w->now),
 			    event_time(ctx, ic, m->href, current), st->fp_key, st->fp_key_len, w->today, locked_fields(ctx, ic));
 	if (ret != MAPISTORE_SUCCESS) return ret;
+	response_put(mem_ctx, ctx, ic, row);
 	*icp = ic;
 	if (!(out = dav_ical_render(mem_ctx, ic))) return MAPISTORE_ERR_NO_MEMORY;
 	if (strcmp(out, body) == 0) {
@@ -1399,6 +1408,7 @@ static enum mapistore_error event_create(struct dav_message *m, struct dav_http 
 	ret = dav_cal_merge(mem_ctx, ic, (const char **) w->v, w->p, fp, ovr, n, base_ovr, outlook_time(row, w->now), 0,
 			    st->fp_key, st->fp_key_len, w->today, m->ical ? locked_fields(ctx, ic) : 0);
 	if (ret != MAPISTORE_SUCCESS) return ret;
+	response_put(mem_ctx, ctx, ic, row);
 	*icp = ic;
 	*pathp = talloc_asprintf(mem_ctx, "%s%s.ics", ctx->book_href, name);
 	body = dav_ical_render(mem_ctx, ic);

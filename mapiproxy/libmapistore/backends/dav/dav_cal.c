@@ -70,6 +70,7 @@ _PUBLIC_ enum mapistore_error dav_cal_tags_resolve(struct namedprops_context *np
 		{ PSETID_Appointment, 0x825F, PT_BINARY, &t->tz_end_display }, { PSETID_Appointment, 0x8260, PT_BINARY, &t->tz_recur },
 		{ PSETID_Appointment, 0x8205, PT_LONG, &t->busy_status }, { PSETID_Appointment, 0x8208, PT_UNICODE, &t->location },
 		{ PSETID_Appointment, 0x8201, PT_LONG, &t->sequence }, { PSETID_Appointment, 0x8228, PT_SYSTIME, &t->exception_replace_time },
+		{ PSETID_Appointment, 0x8218, PT_LONG, &t->response_status },
 		{ PSETID_Common, 0x8503, PT_BOOLEAN, &t->reminder_set }, { PSETID_Common, 0x8501, PT_LONG, &t->reminder_delta },
 		{ PSETID_Common, 0x8502, PT_SYSTIME, &t->reminder_time }, { PSETID_Common, 0x8560, PT_SYSTIME, &t->reminder_signal_time },
 		{ PSETID_Common, 0x8516, PT_SYSTIME, &t->common_start }, { PSETID_Common, 0x8517, PT_SYSTIME, &t->common_end },
@@ -484,6 +485,54 @@ _PUBLIC_ struct dav_cal_attendee *dav_cal_attendees(TALLOC_CTX *mem, const struc
 	return a;
 }
 
+/* The user's ATTENDEE line of m, or NULL. */
+static struct dav_line *user_attendee(const struct dav_icomp *m, const char *const *user_addrs)
+{
+	struct dav_line *l;
+	unsigned i;
+
+	for (i = 0; (l = dav_icomp_find(m, "ATTENDEE", i)); i++)
+		if (*l->value && dav_cal_is_user(l->value, NULL, user_addrs)) return l;
+	return NULL;
+}
+
+/* PidLidResponseStatus ([MS-OXOCAL] 2.2.1.11): 0 none, 1 organized, 2 tentative, 3 accepted, 4 declined, 5 not responded */
+static uint32_t response_of(TALLOC_CTX *mem, const struct dav_icomp *m, const char *const *user_addrs)
+{
+	struct dav_line *org = dav_icomp_find(m, "ORGANIZER", 0), *l;
+	char *ps;
+
+	if (!org || dav_cal_is_user(org->value, NULL, user_addrs)) return dav_icomp_find(m, "ATTENDEE", 0) ? 1 : 0;
+	if (!(l = user_attendee(m, user_addrs)) || !(ps = dav_line_param(mem, l, "PARTSTAT"))) return 5;
+	return !strcasecmp(ps, "ACCEPTED") ? 3 : !strcasecmp(ps, "TENTATIVE") ? 2 : !strcasecmp(ps, "DECLINED") ? 4 : 5;
+}
+
+_PUBLIC_ bool dav_cal_set_response(TALLOC_CTX *mem, struct dav_ical *ic, const char *const *user_addrs, uint32_t response)
+{
+	static const char *const partstat[] = { "PARTSTAT=TENTATIVE", "PARTSTAT=ACCEPTED", "PARTSTAT=DECLINED" };
+	struct dav_icomp *c;
+	struct dav_line *l;
+	bool changed = false;
+	size_t i, j, n;
+
+	if (response < 2 || response > 4 || !ic || !ic->root) return false;
+	for (i = 0; i < ic->root->nchildren; i++) {
+		const char **p;
+
+		c = ic->root->children[i];
+		if (strcasecmp(c->name, "VEVENT") != 0 || response_of(mem, c, user_addrs) == response ||
+		    !(l = user_attendee(c, user_addrs)) || !(p = talloc_zero_array(mem, const char *, l->nparams + 2))) continue;
+		/* RSVP asked for the answer: it is given now */
+		for (j = n = 0; j < l->nparams; j++)
+			if (strncasecmp(l->params[j], "PARTSTAT=", 9) && strncasecmp(l->params[j], "RSVP=", 5)) p[n++] = l->params[j];
+		p[n] = partstat[response - 2];
+		for (j = 0; dav_icomp_find(c, "ATTENDEE", j) != l; j++);
+		dav_icomp_set(c, "ATTENDEE", j, l->value, p);
+		changed = true;
+	}
+	return changed;
+}
+
 /* ---- fields ---- */
 
 static char *categories_get(TALLOC_CTX *mem, const struct dav_icomp *m)
@@ -839,6 +888,8 @@ static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *
 		} else {
 			ret = organizer_props(mem, m, user_addrs, tg, &v);
 		}
+	} else if (tg == t->response_status) {
+		v = ulong_new(mem, response_of(tmp, m, user_addrs));
 	} else if (tg == t->reminder_set) {
 		v = bool_new(mem, display_alarm(m, NULL) != NULL);
 	} else if (tg == t->reminder_delta || tg == t->reminder_time || tg == t->reminder_signal_time) {
