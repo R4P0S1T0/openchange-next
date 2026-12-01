@@ -185,7 +185,8 @@ struct dav_line *dav_icomp_find(const struct dav_icomp *c, const char *name, uns
 void dav_icomp_set(struct dav_icomp *c, const char *name, unsigned index, const char *value, const char *const *params)
 {
 	struct dav_line *l = dav_icomp_find(c, name, index), *a;
-	size_t i;
+	char *v, **np = NULL;
+	size_t i, n = 0;
 
 	if (!l) {
 		a = talloc_realloc(c, c->lines, struct dav_line, c->nlines + 1);
@@ -197,16 +198,19 @@ void dav_icomp_set(struct dav_icomp *c, const char *name, unsigned index, const 
 		memset(l, 0, sizeof(*l));
 		l->name = talloc_strdup(c, name);
 	}
+	/* copied before the old ones go: value and params may be the line's own */
+	v = talloc_strdup(c, value);
+	if (params) {
+		for (n = 0; params[n]; n++);
+		np = talloc_array(c, char *, n ? n : 1);
+		for (i = 0; np && i < n; i++) np[i] = talloc_strdup(np, params[i]);
+	}
 	talloc_free(l->value);
-	l->value = talloc_strdup(c, value);
+	l->value = v;
 	if (params) {
 		talloc_free(l->params);
-		l->params = NULL;
-		l->nparams = 0;
-		for (i = 0; params[i]; i++) {
-			l->params = talloc_realloc(c, l->params, char *, l->nparams + 1);
-			l->params[l->nparams++] = talloc_strdup(c, params[i]);
-		}
+		l->params = np;
+		l->nparams = np ? n : 0;
 	}
 	l->touched = true;
 }
