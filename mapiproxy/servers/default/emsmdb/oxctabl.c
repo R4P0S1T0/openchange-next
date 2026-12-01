@@ -218,6 +218,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSortTable(TALLOC_CTX *mem_ctx,
 
 	/* If parent folder has a mapistore context */
 	request = &mapi_req->u.mapi_SortTable;
+	/* shortcut: categories (Outlook's grouped views) are not built; the rows come back flat */
+	OC_DEBUG(3, "exchange_emsmdb: [OXCTABL] SortTable: %u keys, %u categories, %u expanded\n",
+		 request->lpSortCriteria.cSorts, request->lpSortCriteria.cCategories, request->lpSortCriteria.cExpanded);
 	if (emsmdbp_is_mapistore(object)) {
 		status = TBLSTAT_COMPLETE;
 		mretval = mapistore_table_set_sort_order(emsmdbp_ctx->mstore_ctx, emsmdbp_get_contextID(object), object->backend_object, &request->lpSortCriteria, &status);
