@@ -1501,7 +1501,7 @@ static const enum MAPITAGS appointment_candidates[] = {
 	PidTagEndDate, PidTagSentRepresentingName, PidTagSentRepresentingEmailAddress, PidTagSentRepresentingAddressType,
 	PidTagSenderName, PidTagSenderEmailAddress, PidTagSenderAddressType, PidTagMid, PidTagFolderId, PidTagParentFolderId,
 	PidTagChangeNumber, PidTagChangeKey, PidTagPredecessorChangeList, PidTagLastModificationTime, PidTagMessageFlags,
-	PidTagRead, PidTagHasAttachments,
+	PidTagRead, PidTagHasAttachments, PidTagImportance, PidTagIconIndex, PidTagMessageStatus,
 };
 
 static const enum MAPITAGS attachment_candidates[] = {

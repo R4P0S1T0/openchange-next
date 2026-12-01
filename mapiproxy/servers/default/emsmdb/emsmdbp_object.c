@@ -3311,6 +3311,18 @@ static int emsmdbp_object_get_properties_mapistore_root(TALLOC_CTX *mem_ctx, str
 				retval = openchangedb_get_folder_property(data_pointers, emsmdbp_ctx->oc_ctx, owner ? owner : emsmdbp_ctx->username,
 									  properties->aulPropTag[i], folder->folderID, data_pointers + i);
 			}
+			/* A folder of the user's own mailbox without a provisioned record (a DAV calendar or book): the
+			   owner's access and rights, as provisioning gives the others (openchangedb). Online Outlook reads
+			   them before it shows a calendar ("Could not read the calendar" without, lab). */
+			if (retval != MAPI_E_SUCCESS &&
+			    (properties->aulPropTag[i] == PR_ACCESS || properties->aulPropTag[i] == PR_RIGHTS ||
+			     properties->aulPropTag[i] == PidTagRights)) {
+				obj_count = talloc_zero(data_pointers, uint32_t);
+				OPENCHANGE_RETVAL_IF(!obj_count, MAPI_E_NOT_ENOUGH_MEMORY, NULL);
+				*obj_count = properties->aulPropTag[i] == PR_ACCESS ? 63 : 2043;
+				data_pointers[i] = obj_count;
+				retval = MAPI_E_SUCCESS;
+			}
 			/* A backend without an unread count keeps the old answer, 0. */
 			if (retval != MAPI_E_SUCCESS && properties->aulPropTag[i] == PR_CONTENT_UNREAD) {
 				obj_count = talloc_zero(data_pointers, uint32_t);

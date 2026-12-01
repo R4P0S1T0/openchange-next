@@ -36,6 +36,7 @@ struct dav_cal_tags {
 	uint32_t	common_start, common_end;
 	uint32_t	keywords, global_object_id, clean_global_object_id, sequence;
 	uint32_t	exception_replace_time, response_status;
+	uint32_t	f_invited, appointment_color, auxiliary_flags, not_allow_propose;
 };
 
 enum mapistore_error dav_cal_tags_resolve(struct namedprops_context *, struct dav_cal_tags *);

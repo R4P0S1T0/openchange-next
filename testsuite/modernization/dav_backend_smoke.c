@@ -3229,6 +3229,8 @@ static const struct dav_cal_tags cal_tags = {
     .clean_global_object_id = 0x82180000 | PT_BINARY, .sequence = 0x82190000 | PT_LONG,
     .exception_replace_time = 0x821A0000 | PT_SYSTIME, .common_start = 0x821B0000 | PT_SYSTIME,
     .common_end = 0x821C0000 | PT_SYSTIME, .response_status = 0x821D0000 | PT_LONG,
+    .f_invited = 0x821E0000 | PT_BOOLEAN, .appointment_color = 0x821F0000 | PT_LONG,
+    .auxiliary_flags = 0x82200000 | PT_LONG, .not_allow_propose = 0x82210000 | PT_BOOLEAN,
 };
 
 static const char *const me[] = { "renan@example.test", "renan.alias@example.test", NULL };
@@ -3345,6 +3347,7 @@ static int test_cal_props_series(void)
     struct AppointmentRecurrencePattern *arp;
     struct Binary_r *b;
     CHECK(ic && bv(cprop(ic, cal_tags.recurring)) == 1 && lv(cprop(ic, cal_tags.recurrence_type)) == 2);
+    CHECK(lv(cprop(ic, PidTagIconIndex)) == 0x401 && bv(cprop(ic, cal_tags.f_invited)) == 0);	/* recurring, no attendees */
     CHECK((b = cprop(ic, cal_tags.recur)) && (arp = get_AppointmentRecurrencePattern(root, b)));
     CHECK(arp->RecurrencePattern.RecurFrequency == RecurFrequency_Weekly && arp->RecurrencePattern.OccurrenceCount == 4);
     /* local midnights in UTC, as Outlook writes them (lab capture 2026-11-30: 00:00 -03 = 03:00Z) */
@@ -3416,6 +3419,10 @@ static int test_cal_props_invite(void)
     void *v = NULL;
     size_t n;
     CHECK(ic && lv(cprop(ic, cal_tags.state_flags)) == 3);	/* asfMeeting | asfReceived */
+    /* what Exchange gives every appointment; online Outlook's calendar view did not open without (lab) */
+    CHECK(lv(cprop(ic, PidTagIconIndex)) == 0x402 && lv(cprop(ic, PidTagImportance)) == 1 && lv(cprop(ic, PidTagMessageStatus)) == 0);
+    CHECK(bv(cprop(ic, cal_tags.f_invited)) == 1 && bv(cprop(ic, cal_tags.not_allow_propose)) == 0);
+    CHECK(lv(cprop(ic, cal_tags.appointment_color)) == 0 && lv(cprop(ic, cal_tags.auxiliary_flags)) == 0);
     CHECK(!strcmp(cprop(ic, PidTagSentRepresentingName), "Ana Exemplo") && !strcmp(cprop(ic, PidTagSentRepresentingEmailAddress), "ana@example.invalid"));
     CHECK(!strcmp(cprop(ic, PidTagSentRepresentingAddressType), "SMTP") && !strcmp(cprop(ic, PidTagSenderEmailAddress), "ana@example.invalid"));
     CHECK((a = dav_cal_attendees(root, ic, &n)) && n == 12 && !strcmp(a[0].email, "pessoa00@example.invalid"));

@@ -71,6 +71,8 @@ _PUBLIC_ enum mapistore_error dav_cal_tags_resolve(struct namedprops_context *np
 		{ PSETID_Appointment, 0x8205, PT_LONG, &t->busy_status }, { PSETID_Appointment, 0x8208, PT_UNICODE, &t->location },
 		{ PSETID_Appointment, 0x8201, PT_LONG, &t->sequence }, { PSETID_Appointment, 0x8228, PT_SYSTIME, &t->exception_replace_time },
 		{ PSETID_Appointment, 0x8218, PT_LONG, &t->response_status },
+		{ PSETID_Appointment, 0x8229, PT_BOOLEAN, &t->f_invited }, { PSETID_Appointment, 0x8214, PT_LONG, &t->appointment_color },
+		{ PSETID_Appointment, 0x8207, PT_LONG, &t->auxiliary_flags }, { PSETID_Appointment, 0x825A, PT_BOOLEAN, &t->not_allow_propose },
 		{ PSETID_Common, 0x8503, PT_BOOLEAN, &t->reminder_set }, { PSETID_Common, 0x8501, PT_LONG, &t->reminder_delta },
 		{ PSETID_Common, 0x8502, PT_SYSTIME, &t->reminder_time }, { PSETID_Common, 0x8560, PT_SYSTIME, &t->reminder_signal_time },
 		{ PSETID_Common, 0x8516, PT_SYSTIME, &t->common_start }, { PSETID_Common, 0x8517, PT_SYSTIME, &t->common_end },
@@ -930,6 +932,21 @@ static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *
 		} else {
 			ret = organizer_props(mem, m, user_addrs, tg, &v);
 		}
+	} else if (tag == PidTagImportance) {
+		/* iCal PRIORITY 1-4 high, 5 normal, 6-9 low; none: normal */
+		l = dav_icomp_find(m, "PRIORITY", 0);
+		min = l ? atol(l->value) : 0;
+		v = ulong_new(mem, min >= 1 && min <= 4 ? 2 : min >= 6 && min <= 9 ? 0 : 1);
+	} else if (tag == PidTagIconIndex) {
+		/* [MS-OXOCAL] 2.2.1.49: appointment 0x400, recurring 0x401, meeting 0x402, recurring meeting 0x403 */
+		v = ulong_new(mem, 0x400 | (dav_icomp_find(m, "ATTENDEE", 0) ? 2 : 0) |
+			      (!exc && ser == SER_OK && series_shown(ic, m) == SER_OK ? 1 : 0));
+	} else if (tag == PidTagMessageStatus || tg == t->appointment_color || tg == t->auxiliary_flags) {
+		v = ulong_new(mem, 0);
+	} else if (tg == t->f_invited) {
+		v = bool_new(mem, dav_icomp_find(m, "ATTENDEE", 0) != NULL);
+	} else if (tg == t->not_allow_propose) {
+		v = bool_new(mem, false);
 	} else if (tg == t->response_status) {
 		v = ulong_new(mem, response_of(tmp, m, user_addrs));
 	} else if (tg == t->reminder_set || tg == t->reminder_time || tg == t->reminder_signal_time) {
