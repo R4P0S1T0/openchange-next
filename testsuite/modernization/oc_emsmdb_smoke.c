@@ -408,6 +408,37 @@ static int test_create_search_folder_at_root(void)
                                        "Reminders", &found) == MAPI_E_SUCCESS && found == repl.u.mapi_CreateFolder.folder_id);
     CHECK(openchangedb_get_mapistoreURI(session, session->ctx->oc_ctx, "alice@example.invalid", found, &uri, true)
         != MAPI_E_SUCCESS || uri == NULL || uri[0] == '\0');
+    /* search criteria: none yet, then what Outlook set comes back */
+    {
+        struct EcDoRpc_MAPI_REQ sreq;
+        struct EcDoRpc_MAPI_REPL srepl;
+        uint32_t sh[1] = { handles[1] };
+        uint64_t scope = mailbox->object.mailbox->folderID;
+        memset(&sreq, 0, sizeof sreq); memset(&srepl, 0, sizeof srepl);
+        sreq.opnum = op_MAPI_GetSearchCriteria;
+        sreq.u.mapi_GetSearchCriteria.IncludeRestriction = 1; sreq.u.mapi_GetSearchCriteria.IncludeFolders = 1;
+        CHECK(EcDoRpc_RopGetSearchCriteria(session, session->ctx, &sreq, &srepl, sh, &size) == MAPI_E_SUCCESS);
+        CHECK(srepl.error_code == MAPI_E_NOT_INITIALIZED);
+        memset(&sreq, 0, sizeof sreq); memset(&srepl, 0, sizeof srepl);
+        sreq.opnum = op_MAPI_SetSearchCriteria;
+        sreq.u.mapi_SetSearchCriteria.res.rt = RES_EXIST;
+        sreq.u.mapi_SetSearchCriteria.res.res.resExist.ulPropTag = PidTagMessageClass;
+        sreq.u.mapi_SetSearchCriteria.FolderIdCount = 1;
+        sreq.u.mapi_SetSearchCriteria.FolderIds = &scope;
+        sreq.u.mapi_SetSearchCriteria.SearchFlags = RESTART_SEARCH | RECURSIVE_SEARCH;
+        CHECK(EcDoRpc_RopSetSearchCriteria(session, session->ctx, &sreq, &srepl, sh, &size) == MAPI_E_SUCCESS && srepl.error_code == MAPI_E_SUCCESS);
+        memset(&sreq, 0, sizeof sreq); memset(&srepl, 0, sizeof srepl);
+        sreq.opnum = op_MAPI_GetSearchCriteria;
+        sreq.u.mapi_GetSearchCriteria.IncludeRestriction = 1; sreq.u.mapi_GetSearchCriteria.IncludeFolders = 1;
+        CHECK(EcDoRpc_RopGetSearchCriteria(session, session->ctx, &sreq, &srepl, sh, &size) == MAPI_E_SUCCESS);
+        CHECK(srepl.error_code == MAPI_E_SUCCESS && srepl.u.mapi_GetSearchCriteria.RestrictionDataSize > 0);
+        CHECK(srepl.u.mapi_GetSearchCriteria.RestrictionData.rt == RES_EXIST &&
+              srepl.u.mapi_GetSearchCriteria.RestrictionData.res.resExist.ulPropTag == PidTagMessageClass);
+        CHECK(srepl.u.mapi_GetSearchCriteria.FolderIdCount == 1 && srepl.u.mapi_GetSearchCriteria.FolderIds[0] == scope);
+        CHECK(srepl.u.mapi_GetSearchCriteria.SearchFlags == (0x1000 | RECURSIVE_SEARCH));
+        /* the reply's size counts the restriction as it is pushed */
+        CHECK(libmapiserver_RopGetSearchCriteria_size(&srepl) > srepl.u.mapi_GetSearchCriteria.RestrictionDataSize);
+    }
     /* again, OPEN_IF_EXISTS: the same folder */
     memset(&repl, 0, sizeof repl);
     req.u.mapi_CreateFolder.ulFlags = OPEN_IF_EXISTS;
