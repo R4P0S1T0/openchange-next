@@ -4940,7 +4940,7 @@ static int test_cal_unsupported_series_body_edit(void)
 #define AEV "BEGIN:VEVENT\r\nUID:al\r\nSUMMARY:Alarme\r\nDTSTART:20261125T120000Z\r\nDTEND:20261125T130000Z\r\n" \
     "BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nDESCRIPTION:Lembrete\r\nEND:VALARM\r\nEND:VEVENT\r\n"
 
-/* Reminder off with a signal time already past (Outlook's dismiss): nothing written. Review Focus 3. */
+/* Reminder off with a signal time already past (Outlook's dismiss): the alarm stays, ACKNOWLEDGED. Review Focus 3. */
 static int reminder_off(int64_t signal_from_now, char **body)
 {
     struct dav_folder *f;
@@ -4960,13 +4960,38 @@ static int reminder_off(int64_t signal_from_now, char **body)
     return 0;
 }
 
-static int test_cal_dismiss_not_written(void)
+static int test_cal_dismiss_acknowledged(void)
 {
+    struct dav_ical *ic;
     char *body;
 
     if (reminder_off(-3600, &body)) return 1;
-    CHECK(!strcmp(body, cal_text(AEV)));
+    CHECK(strstr(body, "TRIGGER:-PT15M\r\n") && strstr(body, "SUMMARY:Alarme\r\n") && strstr(body, "ACKNOWLEDGED:"));
+    /* not shown again when Outlook downloads it again */
+    CHECK((ic = dav_ical_parse(root, body, strlen(body))) && bv(cprop(ic, cal_tags.reminder_set)) == 0);
     return 0;
+}
+
+/* A weekly series' reminder is the first occurrence's after the last dismiss (EXDATEs skipped), not the first one's. */
+static int test_cal_series_reminder_after_dismiss(void)
+{
+#define RMSER(ack) "BEGIN:VEVENT\r\nUID:rs\r\nDTSTART:20261102T090000Z\r\nDTEND:20261102T093000Z\r\n" \
+    "RRULE:FREQ=WEEKLY;COUNT=6\r\nEXDATE:20261123T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\n" ack \
+    "END:VALARM\r\nEND:VEVENT\r\n"
+    struct dav_ical *never = cal_ical(RMSER("")), *acked = cal_ical(RMSER("ACKNOWLEDGED:20261116T084600Z\r\n"));
+    struct dav_ical *done = cal_ical(RMSER("ACKNOWLEDGED:20261208T084600Z\r\n"));
+    const int64_t m15 = 15 * 60 * 10000000LL;
+
+    CHECK(never && acked && done);
+    CHECK(bv(cprop(never, cal_tags.reminder_set)) == 1 && ftv(cprop(never, cal_tags.reminder_signal_time)) == ft_utc(2026, 11, 2, 9, 0) - m15);
+    /* dismissed on the 16th: the 23rd is an EXDATE, so the 30th */
+    CHECK(bv(cprop(acked, cal_tags.reminder_set)) == 1 && ftv(cprop(acked, cal_tags.reminder_signal_time)) == ft_utc(2026, 11, 30, 9, 0) - m15);
+    CHECK(ftv(cprop(acked, cal_tags.reminder_time)) == ft_utc(2026, 11, 30, 9, 0));
+    /* the last one dismissed: no reminder left */
+    CHECK(bv(cprop(done, cal_tags.reminder_set)) == 0 && cprop(done, cal_tags.reminder_signal_time) == NULL);
+    CHECK(dav_cal_acknowledge(never, 1795000000) && strstr(dav_ical_render(root, never), "ACKNOWLEDGED:20261118T"));
+    return 0;
+#undef RMSER
 }
 
 static int test_cal_reminder_off_before_fire_written(void)
@@ -5460,7 +5485,7 @@ int main(int argc, char **argv)
         || test_cal_merge_both_move_newer_wins_line() || test_cal_merge_rule_vs_override_rule_newer()
         || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_outlook_exception_sequence() || test_cal_save_exception_from_outlook() || test_cal_exception_concurrent_edit_line()
         || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
-        || test_cal_dismiss_not_written() || test_cal_reminder_off_before_fire_written()
+        || test_cal_dismiss_acknowledged() || test_cal_series_reminder_after_dismiss() || test_cal_reminder_off_before_fire_written()
         || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()
         || test_cal_merge_server_rule_newer() || test_cal_merge_outlook_override_newer() || test_cal_merge_locked_server_wins_silent()
         || test_cal_exception_dismiss_not_written() || test_cal_lisbon_series_write() || test_cal_all_day_write()

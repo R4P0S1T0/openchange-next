@@ -390,6 +390,40 @@ static struct dav_icomp *display_alarm(const struct dav_icomp *m, long *minutes)
 	return NULL;
 }
 
+/* The alarm's ACKNOWLEDGED (RFC 9074): when the user last dismissed it, UTC FILETIME; 0: never. */
+static int64_t acked_of(const struct dav_icomp *a)
+{
+	struct dav_line *l = a ? dav_icomp_find(a, "ACKNOWLEDGED", 0) : NULL;
+	int y, mo, d, h, mi, s;
+
+	return l && sscanf(l->value, "%4d%2d%2dT%2d%2d%2dZ", &y, &mo, &d, &h, &mi, &s) == 6 ? gm_ft(y, mo, d, h, mi, s) : 0;
+}
+
+/* The start of the occurrence Outlook's reminder is for: a series' first one whose reminder comes after the last
+   dismiss, else the event's own. false: no reminder, or it was dismissed. */
+static bool reminder_of(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_icomp *m, bool series, long *min, int64_t *start)
+{
+	struct dav_icomp *a = display_alarm(m, min);
+	struct when w;
+
+	if (!a || !when_of(mem, ic, m, &w)) return false;
+	if (series) return dav_recur_next(ic, acked_of(a), *min * 60 * FT_SEC, start);
+	*start = w.start;
+	return w.start - *min * 60 * FT_SEC > acked_of(a);
+}
+
+_PUBLIC_ bool dav_cal_acknowledge(struct dav_ical *ic, time_t now)
+{
+	struct dav_icomp *a = ic ? display_alarm(dav_ical_master(ic), NULL) : NULL;
+	char v[17];
+	struct tm tm;
+
+	if (!a) return false;
+	strftime(v, sizeof v, "%Y%m%dT%H%M%SZ", gmtime_r(&now, &tm));
+	dav_icomp_set(a, "ACKNOWLEDGED", 0, v, NULL);
+	return true;
+}
+
 /* ---- identity ---- */
 
 _PUBLIC_ bool dav_cal_is_user(const char *mailto, const char *username, const char *const *user_addrs)
@@ -890,13 +924,14 @@ static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *
 		}
 	} else if (tg == t->response_status) {
 		v = ulong_new(mem, response_of(tmp, m, user_addrs));
-	} else if (tg == t->reminder_set) {
-		v = bool_new(mem, display_alarm(m, NULL) != NULL);
-	} else if (tg == t->reminder_delta || tg == t->reminder_time || tg == t->reminder_signal_time) {
-		if (display_alarm(m, &min) && when_of(tmp, ic, m, &w)) {
-			if (tg == t->reminder_delta) v = ulong_new(mem, (uint32_t)min);
-			else v = ft_new(mem, tg == t->reminder_time ? w.start : w.start - min * 60 * FT_SEC);
-		}
+	} else if (tg == t->reminder_set || tg == t->reminder_time || tg == t->reminder_signal_time) {
+		int64_t at;
+		bool on = reminder_of(tmp, ic, m, !exc && ser == SER_OK && series_shown(ic, m) == SER_OK, &min, &at);
+		/* never dismissed: set, even when the occurrence cannot be worked out */
+		if (tg == t->reminder_set) v = bool_new(mem, on || (display_alarm(m, NULL) && !acked_of(display_alarm(m, NULL))));
+		else if (on) v = ft_new(mem, tg == t->reminder_time ? at : at - min * 60 * FT_SEC);
+	} else if (tg == t->reminder_delta) {
+		if (display_alarm(m, &min)) v = ulong_new(mem, (uint32_t)min);
 	} else if (tg == t->recurring) {
 		v = bool_new(mem, ser == SER_OK && series_shown(ic, m) == SER_OK);
 	} else if (tg == t->common_start || tg == t->common_end || ((tg == t->clip_start || tg == t->clip_end) && (exc || ser != SER_OK || series_shown(ic, m) != SER_OK))) {

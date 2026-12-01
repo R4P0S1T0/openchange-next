@@ -1166,6 +1166,18 @@ static bool dismissed(const struct SRow *row, const struct SRow *series, const s
 	return on && !on->value.b && sig && ft_value(&sig->value.ft) / 10000000LL - 11644473600LL <= (int64_t) time(NULL);
 }
 
+/* Outlook's dismiss of a series' reminder: it moves the signal time on to the next occurrence, past the one due. */
+static bool moved_on(TALLOC_CTX *mem, struct dav_context *ctx, const struct dav_message *m, const struct SRow *row)
+{
+	const struct SPropValue	*sig = dav_prop_find(row, ctx->cal_tags.reminder_signal_time);
+	void			*cur = NULL;
+	int64_t			now = ((int64_t) time(NULL) + 11644473600LL) * 10000000LL;
+
+	if (!sig || !m->ical || dav_cal_get_prop(mem, m->ical, &ctx->cal_tags, dav_context_user_addrs(ctx),
+						 ctx->cal_tags.reminder_signal_time, &cur) != MAPISTORE_SUCCESS) return false;
+	return ft_value(cur) <= now && ft_value(&sig->value.ft) > ft_value(cur);
+}
+
 /* Outlook's exceptions against server: each one it saved (its fields), each other its pattern lists (unchanged) and,
    when it sent its pattern, each override of server it no longer has (removed). base[i]: its "#" row, 0 if none.
    shortcut: an override's base is its row for the version Outlook was last shown, not the version its PCL names;
@@ -1303,6 +1315,7 @@ struct event_write {
 	char			*v[DAV_C_COUNT];
 	bool			p[DAV_C_COUNT];
 	bool			sent;		/* Outlook sent its pattern */
+	bool			ack;		/* Outlook dismissed the reminder due */
 	int64_t			*starts;
 	size_t			nstarts;
 	time_t			now;
@@ -1343,6 +1356,7 @@ static enum mapistore_error event_merge_put(struct dav_message *m, struct dav_ht
 			    event_time(ctx, ic, m->href, current), st->fp_key, st->fp_key_len, w->today, locked_fields(ctx, ic));
 	if (ret != MAPISTORE_SUCCESS) return ret;
 	response_put(mem_ctx, ctx, ic, row);
+	if (w->ack) dav_cal_acknowledge(ic, w->now);
 	*icp = ic;
 	if (!(out = dav_ical_render(mem_ctx, ic))) return MAPISTORE_ERR_NO_MEMORY;
 	if (strcmp(out, body) == 0) {
@@ -1484,8 +1498,11 @@ static enum mapistore_error event_save(struct dav_message *m)
 		return row ? MAPISTORE_ERR_CONN_REFUSED : MAPISTORE_ERR_NO_MEMORY;
 	}
 	dav_cal_props_to_fields(tmp, row, t, m->ical, w.v, w.p);
-	/* a reminder switched off after it fired is Outlook's dismiss: a local action, nothing for SOGo */
-	if (dismissed(row, NULL, t)) w.p[DAV_C_ALARM] = false;
+	/* a reminder switched off after it fired is Outlook's dismiss, not "no reminder": the alarm stays, ACKNOWLEDGED
+	   (or the reminder is back each time Outlook downloads the event again) */
+	w.ack = dismissed(row, NULL, t);
+	if (w.ack) w.p[DAV_C_ALARM] = false;
+	else w.ack = moved_on(tmp, ctx, m, row);
 	/* a whole message: what it lacks, Outlook removed */
 	for (k = 0; m->full && k < sizeof whole / sizeof whole[0]; k++) {
 		if (!w.p[whole[k]]) {

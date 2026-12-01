@@ -833,3 +833,41 @@ nomem:
 	talloc_free(tmp);
 	return MAPISTORE_ERR_NO_MEMORY;
 }
+
+/* ---- reminders ---- */
+
+bool dav_recur_next(const struct dav_ical *ic, int64_t after, int64_t lead, int64_t *start)
+{
+	struct dav_icomp	*m = ic ? dav_ical_master(ic) : NULL;
+	struct icalrecurrencetype r;
+	icalrecur_iterator	*it = NULL;
+	struct icaltimetype	occ;
+	struct series		s;
+	struct target		*t;
+	TALLOC_CTX		*tmp = talloc_new(NULL);
+	size_t			nt, i = 0;
+	uint32_t		c = 0, min;
+	int64_t			u;
+	bool			found = false;
+
+	if (!tmp || !rule_of(m, &r) || !series_of(tmp, ic, m, &s) || !until_local(tmp, &s, &r.until) ||
+	    !(t = targets_of(tmp, &s, m, &nt)) || !(it = icalrecur_iterator_new(r, s.start))) {
+		talloc_free(tmp);
+		return false;
+	}
+	for (occ = icalrecur_iterator_next(it); !found && !icaltime_is_null_time(occ) && c++ < MAX_WALK; occ = icalrecur_iterator_next(it)) {
+		min = to_min(&occ);
+		while (i < nt && t[i].min < min) i++;
+		if (i < nt && t[i].min == min && !t[i].ovr) continue;	/* an EXDATE */
+		/* a day before `after` whatever the zone: no zone lookup for the walk through the past */
+		if ((int64_t)min * 600000000LL + 864000000000LL - lead <= after) continue;
+		u = utc_of(tmp, ic, min, s.date, s.tzid, s.utc);
+		if (u - lead > after) {
+			*start = u;
+			found = true;
+		}
+	}
+	icalrecur_iterator_free(it);
+	talloc_free(tmp);
+	return found;
+}

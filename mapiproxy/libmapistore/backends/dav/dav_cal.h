@@ -87,6 +87,10 @@ char *dav_cal_uid(TALLOC_CTX *, const struct Binary_r *goid);
    PARTSTAT of the user's ATTENDEE lines, master and overrides; false: not changed (not an attendee, other values). */
 bool dav_cal_set_response(TALLOC_CTX *, struct dav_ical *, const char *const *user_addrs, uint32_t response);
 
+/* Outlook's dismiss of the series' (or event's) reminder: ACKNOWLEDGED (RFC 9074) on its display alarm, so the
+   reminder is not shown again; a series' next one comes after it. false: no reminder. */
+bool dav_cal_acknowledge(struct dav_ical *, time_t now);
+
 /* mailto: optional, case-insensitive; NULL or empty (no ORGANIZER) is the user's own. */
 bool dav_cal_is_user(const char *mailto, const char *username, const char *const *user_addrs);
 

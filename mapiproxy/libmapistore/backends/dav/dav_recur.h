@@ -40,4 +40,8 @@ enum mapistore_error dav_recur_exceptions(TALLOC_CTX *, const struct dav_ical *,
 enum mapistore_error dav_recur_from_mapi(TALLOC_CTX *, struct dav_ical *, const struct AppointmentRecurrencePattern *,
 					 const char *tzid, int64_t **starts, size_t *n);
 
+/* *start: UTC FILETIME of the series' first occurrence whose start - lead is after `after` (EXDATEs left out;
+   shortcut: an override's moved start is not followed). false: none, or not a series it can walk. */
+bool dav_recur_next(const struct dav_ical *, int64_t after, int64_t lead, int64_t *start);
+
 #endif /* ! __DAV_RECUR_H__ */
