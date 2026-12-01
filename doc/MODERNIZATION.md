@@ -685,8 +685,8 @@ Known shortcuts (`shortcut:` comments under `mapiproxy/libmapistore/backends/dav
 - an exception's embedded message has no recipients, and its MID is the series' MID;
 - an exception that names no original start is dropped; exceptions beyond 55 years of a daily
   series are treated as stale;
-- a dismissed reminder is told apart from "reminder off" by the signal time; absolute and
-  `RELATED=END` triggers read as no reminder;
+- a dismissed reminder is told apart from "reminder off" by the signal time (absent or "never",
+  the stored reminder's); absolute and `RELATED=END` triggers read as no reminder;
 - an override's merge base is its row for the version Outlook was last shown, not the version its
   PCL names;
 - a floating series reads values of other zones as UTC, and a floating DTSTART gets a UTC
@@ -699,21 +699,41 @@ Known shortcuts (`shortcut:` comments under `mapiproxy/libmapistore/backends/dav
   own previous rule;
 - an edit landing between the GET and the DELETE is lost (a server that honours If-Match closes it);
 - the server's listing order is taken as stable; another session open on the same calendar keeps
-  the old ID until it ends; tdb indexing keeps fingerprints in memory only.
+  the old ID until it ends; tdb indexing keeps fingerprints in memory only;
+- reminders: a dismiss is kept as `ACKNOWLEDGED` (RFC 9074) on the alarm; a series' next reminder is
+  its first occurrence after that and after the series was last written (`LAST-MODIFIED`), so a
+  series made elsewhere does not come with an overdue reminder;
+- online mode: search folders (Reminders, To-Do, Contact Search) are created native in openchangedb
+  and stay empty (their criteria are kept in memory and not run), so online Outlook shows no
+  reminders.
 
-The lab build (`m6-calendar`, 20b1ac37) passed `.build/labcheck.sh` (26 checks, all but
-`check-mysql-live`, which needs a database) and was deployed on the lab. Acceptance with Outlook
-(terminal server, cached mode, `teste@`) is not done yet:
+The branch passed `.build/labcheck.sh` (26 checks, all but `check-mysql-live`, which needs a
+database) at `e3e03351` and runs on the lab. Acceptance with Outlook (lab, terminal server, Outlook M365
+classic 16.0.19127, `teste@`, 2026-11-30 and 2026-12-01; "phone" is a CalDAV client writing to
+SOGo):
 
 | Test | Result |
 | --- | --- |
-| 1 Existing events and every calendar appear in Outlook at the right hour; a calendar created on either side appears on the other | pendente (lab) |
-| 2 Outlook create/edit/delete (single, all-day, series) reaches webmail and phone | pendente (lab) |
-| 3 Webmail/phone create/edit/delete reaches Outlook in about a minute | pendente (lab) |
-| 4 Weekly series from the phone; one occurrence moved and another deleted in webmail match in Outlook, and the reverse | pendente (lab) |
-| 5 A phone-only alarm and an `X-` property survive an Outlook edit; an invite keeps its attendees after an Outlook reminder change | pendente (lab) |
-| 6 Offline conflicts: move vs. rename keeps both; both move, the later wins and the other time goes to the description; delete offline + webmail edit keeps the event | pendente (lab) |
-| 7 SOGo stopped: mail and contacts keep working, Calendar errors cleanly | pendente (lab) |
+| 1 Existing events and every calendar appear in Outlook at the right hour; a calendar created on either side appears on the other | partial: events at the right hour (Lisbon 10:00 shows 07:00, all-day, series); a calendar created in SOGo appears; one created in Outlook not tried |
+| 2 Outlook create/edit/delete (single, all-day, series) reaches webmail and phone | partial: create (single, cached and online) and moving an occurrence reach SOGo; delete not tried apart from a meeting's Accept |
+| 3 Webmail/phone create/edit/delete reaches Outlook in about a minute | ok for create (CalDAV-created events and invites show within about a minute); edit/delete not tried |
+| 4 Weekly series from the phone; one occurrence moved and another deleted in webmail match in Outlook, and the reverse | ok for moved and renamed occurrences both ways; a deleted occurrence not tried |
+| 5 A phone-only alarm and an `X-` property survive an Outlook edit; an invite keeps its attendees after an Outlook reminder change | covered by `check-dav-backend`; not tried in Outlook |
+| 6 Offline conflicts: move vs. rename keeps both; both move, the later wins and the other time goes to the description; delete offline + webmail edit keeps the event | pending (lab) |
+| 7 SOGo stopped: mail and contacts keep working, Calendar errors cleanly | pending (lab) |
+
+Meetings (2026-12-01): an invite from another SOGo user shows in Outlook with its organizer and the
+Accept/Tentative/Decline ribbon; Accept reaches the organizer (SOGo shows the attendee ACCEPTED).
+Outlook's Accept deletes the item and writes it again as a new one: the backend keeps the deleted
+meeting and writes it back with its organizer and attendees, then the answer (two PUTs, since SOGo
+passes an attendee's answer on only when it changes an event it has).
+
+Outlook in online mode (Cached Exchange Mode off, 2026-12-01) works: Inbox listed and messages
+open, contacts listed, calendar month and list views (series, moved occurrence), a new
+appointment reaches SOGo. What it took: table rows carry PidTagInstID/PidTagInstanceNum, table
+cursors (SeekRow end, backward QueryRows), search folders at the mailbox root and their criteria,
+FindRow and Restrict on native tables, native tables sorted, owner access/rights on DAV folders and
+the appointment properties Exchange always gives.
 
 ## Status on 2026-10-28
 
