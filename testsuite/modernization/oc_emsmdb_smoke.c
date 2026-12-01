@@ -1382,6 +1382,31 @@ static int test_table_cursor_end_and_backward(void)
     return 0;
 }
 
+/* Backend table rows (IMAP, DAV) carry no instance: Outlook's online views key their rows on PidTagInstID and
+   PidTagInstanceNum (an empty list, then a crash, on the lab without them). */
+static int test_table_instance_props(void)
+{
+    enum MAPITAGS cols[] = { PidTagMid, PidTagInstID, PidTagInstanceNum, PidTagInstanceKey, PidTagSubject };
+    struct emsmdbp_object_table t = { .ulType = MAPISTORE_MESSAGE_TABLE, .prop_count = 5, .properties = cols };
+    uint64_t mid = 0x1234000000000001ULL;
+    void *data[5] = { &mid, NULL, NULL, NULL, NULL };
+    enum MAPISTATUS rv[5] = { MAPI_E_SUCCESS, MAPI_E_NOT_FOUND, MAPI_E_NOT_FOUND, MAPI_E_NOT_FOUND, MAPI_E_NOT_FOUND };
+    TALLOC_CTX *mem = talloc_new(NULL);
+    struct Binary_r *key;
+
+    emsmdbp_table_instance_props(mem, data, rv, &t, 7);
+    CHECK(rv[1] == MAPI_E_SUCCESS && *(uint64_t *) data[1] == mid);
+    CHECK(rv[2] == MAPI_E_SUCCESS && *(uint32_t *) data[2] == 0);
+    CHECK(rv[3] == MAPI_E_SUCCESS && (key = data[3]) && key->cb == 8 && !memcmp(key->lpb, &mid, 8));
+    CHECK(rv[4] == MAPI_E_NOT_FOUND && data[4] == NULL);	/* others untouched */
+    /* no MID among the columns: the row's position, unique in the table */
+    rv[0] = MAPI_E_NOT_FOUND; data[0] = NULL; rv[1] = MAPI_E_NOT_FOUND; data[1] = NULL;
+    emsmdbp_table_instance_props(mem, data, rv, &t, 7);
+    CHECK(rv[1] == MAPI_E_SUCCESS && *(uint64_t *) data[1] == 8);
+    talloc_free(mem);
+    return 0;
+}
+
 static int test_notify_without_table(void)
 {
     oc_emsmdb_session *session;
@@ -1832,7 +1857,7 @@ int main(int argc, char **argv)
         test_directory_ldb_opens(argv[1]) ||
         test_connect_success() || test_connect_dn_case_insensitive() || test_connect_other_users_dn() ||
         test_connect_inactive() || test_connect_unknown_user() || test_connect_filter_metacharacters() ||
-        test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_table_cursor_end_and_backward() || test_import_hierarchy_change_without_class() ||
+        test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_table_cursor_end_and_backward() || test_table_instance_props() || test_import_hierarchy_change_without_class() ||
         test_notify_row_modified() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
         test_address_types_locale_fallback() ||
         test_logon_private_mailbox() || test_logon_other_users_dn() ||

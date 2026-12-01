@@ -2166,6 +2166,45 @@ _PUBLIC_ int emsmdbp_object_table_get_available_properties(TALLOC_CTX *mem_ctx, 
 	return retval;
 }
 
+/* A row's instance ([MS-OXCTABL] 2.2.1.4): Outlook keys its table views on PidTagInstID and PidTagInstanceNum (and
+   PidTagInstanceKey); backends give none. Uncategorized, every row is one instance: the row's MID (FID in a folder
+   table), number 0. Without its MID among the columns the row's position stands in, unique in the table too. */
+_PUBLIC_ void emsmdbp_table_instance_props(TALLOC_CTX *mem_ctx, void **data, enum MAPISTATUS *retvals,
+					 struct emsmdbp_object_table *table, uint32_t row_id)
+{
+	uint32_t	i, id_tag = table->ulType == MAPISTORE_FOLDER_TABLE ? PidTagFolderId : PidTagMid;
+	uint64_t	*inst = NULL;
+
+	for (i = 0; i < table->prop_count; i++) {
+		if ((uint32_t) table->properties[i] == id_tag && retvals[i] == MAPI_E_SUCCESS && data[i]) {
+			inst = data[i];
+			break;
+		}
+	}
+	for (i = 0; i < table->prop_count; i++) {
+		if (retvals[i] != MAPI_E_NOT_FOUND) continue;
+		if (table->properties[i] == PidTagInstID) {
+			uint64_t *v = talloc(mem_ctx, uint64_t);
+			if (!v) continue;
+			*v = inst ? *inst : (uint64_t) row_id + 1;
+			data[i] = v;
+			retvals[i] = MAPI_E_SUCCESS;
+		} else if (table->properties[i] == PidTagInstanceNum) {
+			uint32_t *v = talloc_zero(mem_ctx, uint32_t);
+			if (!v) continue;
+			data[i] = v;
+			retvals[i] = MAPI_E_SUCCESS;
+		} else if (table->properties[i] == PidTagInstanceKey) {
+			struct Binary_r *b = talloc_zero(mem_ctx, struct Binary_r);
+			uint64_t v = inst ? *inst : (uint64_t) row_id + 1;
+			if (!b || !(b->lpb = talloc_memdup(b, &v, sizeof v))) continue;
+			b->cb = sizeof v;
+			data[i] = b;
+			retvals[i] = MAPI_E_SUCCESS;
+		}
+	}
+}
+
 _PUBLIC_ void **emsmdbp_object_table_get_row_props(TALLOC_CTX *mem_ctx, struct emsmdbp_context *emsmdbp_ctx, struct emsmdbp_object *table_object, uint32_t row_id, enum mapistore_query_type query_type, enum MAPISTATUS **retvalsp)
 {
         void				**data_pointers;
@@ -2216,6 +2255,7 @@ _PUBLIC_ void **emsmdbp_object_table_get_row_props(TALLOC_CTX *mem_ctx, struct e
 					}
 				}
 			}
+			emsmdbp_table_instance_props(data_pointers, data_pointers, retvals, table, row_id);
 		}
 		else {
 			OC_DEBUG(5, "invalid object (likely due to a restriction)\n");
