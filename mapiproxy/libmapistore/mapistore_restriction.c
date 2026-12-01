@@ -125,6 +125,12 @@ static bool matches(TALLOC_CTX *mem_ctx, mapistore_row_value_fn value, void *pri
 			if (matches(mem_ctx, value, priv, row, (const struct mapi_SRestriction *) &r->res.resOr.res[i], depth + 1)) return true;
 		}
 		return r->res.resOr.cRes == 0;
+	case RES_NOT:
+		return !matches(mem_ctx, value, priv, row, (const struct mapi_SRestriction *) &r->res.resNot.res, depth + 1);
+	case RES_COMMENT:
+		/* a comment holds a restriction or none ([MS-OXCDATA] 2.12.11) */
+		return !r->res.resComment.RestrictionPresent || !r->res.resComment.Restriction.res ||
+		       matches(mem_ctx, value, priv, row, (const struct mapi_SRestriction *) r->res.resComment.Restriction.res, depth + 1);
 	case RES_EXIST:
 		return value(mem_ctx, priv, row, r->res.resExist.ulPropTag) != NULL;
 	case RES_BITMASK:
@@ -176,6 +182,50 @@ static bool matches(TALLOC_CTX *mem_ctx, mapistore_row_value_fn value, void *pri
 	}
 	OC_DEBUG(3, "mapistore: restriction type %u not supported; rows are not filtered by it\n", r->rt);
 	return true;
+}
+
+static bool supported(const struct mapi_SRestriction *r, int depth)
+{
+	uint16_t i;
+
+	if (!r || depth > 16) return false;
+	switch (r->rt) {
+	case RES_AND:
+		for (i = 0; i < r->res.resAnd.cRes; i++)
+			if (!supported((const struct mapi_SRestriction *) &r->res.resAnd.res[i], depth + 1)) return false;
+		return true;
+	case RES_OR:
+		for (i = 0; i < r->res.resOr.cRes; i++)
+			if (!supported((const struct mapi_SRestriction *) &r->res.resOr.res[i], depth + 1)) return false;
+		return true;
+	case RES_NOT:
+		return supported((const struct mapi_SRestriction *) &r->res.resNot.res, depth + 1);
+	case RES_COMMENT:
+		return !r->res.resComment.RestrictionPresent || !r->res.resComment.Restriction.res ||
+		       supported((const struct mapi_SRestriction *) r->res.resComment.Restriction.res, depth + 1);
+	case RES_EXIST:
+		return true;
+	case RES_BITMASK:
+		return (r->res.resBitmask.ulPropTag & 0xFFFF) == PT_LONG;
+	case RES_CONTENT:
+		return is_string_tag(r->res.resContent.ulPropTag) &&
+		       (r->res.resContent.ulPropTag & 0xFFFF) == (r->res.resContent.lpProp.ulPropTag & 0xFFFF);
+	case RES_PROPERTY: {
+		struct Binary_r bin;
+		return (r->res.resProperty.ulPropTag & 0xFFFF) == (r->res.resProperty.lpProp.ulPropTag & 0xFFFF) &&
+		       r->res.resProperty.relop <= 5 && restriction_value(&r->res.resProperty.lpProp, &bin) != NULL;
+	}
+	default:
+		return false;
+	}
+}
+
+/**
+   \details Whether mapistore_row_matches evaluates every term of `r` (none is taken as a match for want of support).
+ */
+_PUBLIC_ bool mapistore_restriction_supported(const struct mapi_SRestriction *r)
+{
+	return supported(r, 0);
 }
 
 /**

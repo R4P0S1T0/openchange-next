@@ -250,107 +250,28 @@ end:
 /* openchangedb tables take a single property restriction (LDB, MySQL): FindRow evaluates Outlook's
    compound lookups, such as its junk e-mail rule search (AND of class, EXIST and name), row by row.
    Unsupported terms match nothing, as the backends did. */
-/* Whether oxctabl_openchangedb_row_matches evaluates every term of a restriction. */
-static bool oxctabl_openchangedb_supported(struct mapi_SRestriction *res, int depth)
-{
-	uint32_t i;
+/* A row's value for mapistore_row_matches, as openchangedb gives it. */
+struct oxctabl_openchangedb_rows {
+	struct emsmdbp_context	*ctx;
+	void			*table;
+};
 
-	if (!res || depth > 8) {
-		return false;
-	}
-	switch (res->rt) {
-	case RES_AND:
-		for (i = 0; i < res->res.resAnd.cRes; i++) {
-			if (!oxctabl_openchangedb_supported((struct mapi_SRestriction *) &res->res.resAnd.res[i], depth + 1)) {
-				return false;
-			}
-		}
-		return true;
-	case RES_OR:
-		for (i = 0; i < res->res.resOr.cRes; i++) {
-			if (!oxctabl_openchangedb_supported((struct mapi_SRestriction *) &res->res.resOr.res[i], depth + 1)) {
-				return false;
-			}
-		}
-		return true;
-	case RES_EXIST:
-		return true;
-	case RES_PROPERTY:
-		switch (res->res.resProperty.ulPropTag & 0xFFFF) {
-		case PT_UNICODE:
-		case PT_STRING8:
-		case PT_LONG:
-			return res->res.resProperty.relop <= RELOP_NE;
-		default:
-			return false;
-		}
-	default:
-		return false;
-	}
+static void *oxctabl_openchangedb_value(TALLOC_CTX *mem_ctx, void *priv, uint32_t row, enum MAPITAGS tag)
+{
+	struct oxctabl_openchangedb_rows	*r = priv;
+	void					*data = NULL;
+
+	return openchangedb_table_get_property(mem_ctx, r->ctx->oc_ctx, r->table, tag, row, false, &data) == MAPI_E_SUCCESS
+		? data : NULL;
 }
 
+/* Whether openchangedb row `row` matches; the caller checked mapistore_restriction_supported. */
 static bool oxctabl_openchangedb_row_matches(TALLOC_CTX *mem_ctx, struct emsmdbp_context *emsmdbp_ctx, void *table,
-					     uint32_t row, struct mapi_SRestriction *res, int depth)
+					     uint32_t row, struct mapi_SRestriction *res)
 {
-	struct mapi_SPropertyRestriction	*prop;
-	void					*data = NULL;
-	uint32_t				i;
-	int					cmp;
+	struct oxctabl_openchangedb_rows rows = { emsmdbp_ctx, table };
 
-	if (!res || depth > 8) {
-		return false;
-	}
-	switch (res->rt) {
-	case RES_AND:
-		for (i = 0; i < res->res.resAnd.cRes; i++) {
-			if (!oxctabl_openchangedb_row_matches(mem_ctx, emsmdbp_ctx, table, row,
-							      (struct mapi_SRestriction *) &res->res.resAnd.res[i], depth + 1)) {
-				return false;
-			}
-		}
-		return true;
-	case RES_OR:
-		for (i = 0; i < res->res.resOr.cRes; i++) {
-			if (oxctabl_openchangedb_row_matches(mem_ctx, emsmdbp_ctx, table, row,
-							     (struct mapi_SRestriction *) &res->res.resOr.res[i], depth + 1)) {
-				return true;
-			}
-		}
-		return false;
-	case RES_EXIST:
-		return openchangedb_table_get_property(mem_ctx, emsmdbp_ctx->oc_ctx, table, res->res.resExist.ulPropTag,
-						       row, false, &data) == MAPI_E_SUCCESS && data;
-	case RES_PROPERTY:
-		prop = &res->res.resProperty;
-		if (openchangedb_table_get_property(mem_ctx, emsmdbp_ctx->oc_ctx, table, prop->ulPropTag, row, false, &data)
-		    != MAPI_E_SUCCESS || !data) {
-			return false;
-		}
-		switch (prop->ulPropTag & 0xFFFF) {
-		case PT_UNICODE:
-			cmp = strcasecmp((const char *) data, prop->lpProp.value.lpszW ? prop->lpProp.value.lpszW : "");
-			break;
-		case PT_STRING8:
-			cmp = strcasecmp((const char *) data, prop->lpProp.value.lpszA ? prop->lpProp.value.lpszA : "");
-			break;
-		case PT_LONG:
-			cmp = *(uint32_t *) data == prop->lpProp.value.l ? 0 : (*(uint32_t *) data < prop->lpProp.value.l ? -1 : 1);
-			break;
-		default:
-			return false;
-		}
-		switch (prop->relop) {
-		case RELOP_LT: return cmp < 0;
-		case RELOP_LE: return cmp <= 0;
-		case RELOP_GT: return cmp > 0;
-		case RELOP_GE: return cmp >= 0;
-		case RELOP_EQ: return cmp == 0;
-		case RELOP_NE: return cmp != 0;
-		default: return false;
-		}
-	default:
-		return false;
-	}
+	return mapistore_row_matches(mem_ctx, oxctabl_openchangedb_value, &rows, row, res);
 }
 
 /**
@@ -451,7 +372,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopRestrict(TALLOC_CTX *mem_ctx,
 		/* openchangedb tables take no compound restriction: keep the matching positions here. */
 		uint32_t i, n = 0;
 
-		if (!oxctabl_openchangedb_supported(&request.restrictions, 0)) {
+		if (!mapistore_restriction_supported(&request.restrictions)) {
 			/* As before: rows stay unfiltered rather than all hidden. */
 			OC_DEBUG(3, "Restrict on an openchangedb table: unsupported restriction type %u, ignored\n", request.restrictions.rt);
 			goto end;
@@ -467,7 +388,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopRestrict(TALLOC_CTX *mem_ctx,
 			goto end;
 		}
 		for (i = 0; i < table->row_count; i++) {
-			if (oxctabl_openchangedb_row_matches(mem_ctx, emsmdbp_ctx, object->backend_object, i, &request.restrictions, 0)) {
+			if (oxctabl_openchangedb_row_matches(mem_ctx, emsmdbp_ctx, object->backend_object, i, &request.restrictions)) {
 				table->view[n++] = i;
 			}
 		}
@@ -1020,11 +941,13 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopFindRow(TALLOC_CTX *mem_ctx,
 
 		break;
 	case false:
-		/* Lookup the properties and check if we need to flag the PropertyRow blob */
+		/* a term not evaluated finds no row: never a wrong one (Outlook would write over it) */
+		if (!mapistore_restriction_supported(&request.res)) {
+			table->numerator = table->denominator;
+		}
 		while (!found && table->numerator < table->denominator) {
-
 			if (!oxctabl_openchangedb_row_matches(mem_ctx, emsmdbp_ctx, object->backend_object,
-							      emsmdbp_table_row_position(table, table->numerator), &request.res, 0)) {
+							      emsmdbp_table_row_position(table, table->numerator), &request.res)) {
 				table->numerator++;
 				continue;
 			}
@@ -1039,6 +962,10 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopFindRow(TALLOC_CTX *mem_ctx,
                         } else {
 				table->numerator++;
 			}
+		}
+		if (!found) {
+			OC_DEBUG(3, "FindRow on an openchangedb table (%u rows): no row matches %s\n", table->denominator,
+				 ndr_print_struct_string(mem_ctx, (ndr_print_fn_t) ndr_print_mapi_SRestriction, "res", &request.res));
 		}
 		/* Adjust parameters */
 		if (found) {

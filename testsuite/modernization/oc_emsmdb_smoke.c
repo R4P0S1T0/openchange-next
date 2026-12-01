@@ -657,7 +657,8 @@ static enum mapistore_error fai_create_message(void *folder, TALLOC_CTX *mem, ui
 
 /* RopFindRow on the folder's FAI table with Outlook's lookup for its junk e-mail rule (MS-OXORULE 2.2.4):
    AND(class == IPM.ExtendedRule.Message, EXIST(rule name), rule name == name). Returns the ROP error code. */
-static uint32_t find_rule(oc_emsmdb_session *session, uint32_t folder_handle, const char *name)
+static uint32_t find_rule_with(oc_emsmdb_session *session, uint32_t folder_handle, const char *name,
+                               const struct mapi_SRestriction *extra)
 {
     struct EcDoRpc_MAPI_REQ req;
     struct EcDoRpc_MAPI_REPL repl;
@@ -690,16 +691,27 @@ static uint32_t find_rule(oc_emsmdb_session *session, uint32_t folder_handle, co
     terms[2].res.resProperty.ulPropTag = PidTagRuleMessageName;
     terms[2].res.resProperty.lpProp.ulPropTag = PidTagRuleMessageName;
     terms[2].res.resProperty.lpProp.value.lpszW = name;
-    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    if (!extra) {
+        memset(&req, 0, sizeof req);
+        req.u.mapi_FindRow.res.rt = RES_AND;
+        req.u.mapi_FindRow.res.res.resAnd.cRes = 3;
+        req.u.mapi_FindRow.res.res.resAnd.res = terms;
+    } else {
+        memset(&req, 0, sizeof req);
+        req.u.mapi_FindRow.res = *extra;
+    }
+    memset(&repl, 0, sizeof repl);
     handles[0] = handles[1];
     req.opnum = op_MAPI_FindRow; req.handle_idx = 0;
     req.u.mapi_FindRow.ulFlags = DIR_FORWARD; req.u.mapi_FindRow.origin = BOOKMARK_BEGINNING;
-    req.u.mapi_FindRow.res.rt = RES_AND;
-    req.u.mapi_FindRow.res.res.resAnd.cRes = 3;
-    req.u.mapi_FindRow.res.res.resAnd.res = terms;
     if (EcDoRpc_RopFindRow(session, session->ctx, &req, &repl, handles, &size) != MAPI_E_SUCCESS) return 0xFFFFFFFF;
     if (repl.error_code == MAPI_E_SUCCESS && !repl.u.mapi_FindRow.HasRowData) return 0xFFFFFFFE;
     return repl.error_code;
+}
+
+static uint32_t find_rule(oc_emsmdb_session *session, uint32_t folder_handle, const char *name)
+{
+    return find_rule_with(session, folder_handle, name, NULL);
 }
 
 static int test_fai_in_backend_root_kept_in_openchangedb(void)
@@ -830,6 +842,26 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
         == MAPI_E_SUCCESS && strcmp(data, "IPM.ExtendedRule.Message") == 0);
     CHECK(find_rule(session, fh->handle, "Junk E-mail Rule") == MAPI_E_SUCCESS);
     CHECK(find_rule(session, fh->handle, "Other Rule") == MAPI_E_NOT_FOUND);
+    /* Outlook's other lookups: a class prefix (RES_CONTENT), NOT; a term not evaluated finds nothing */
+    {
+        struct mapi_SRestriction r, *not_inner;
+        memset(&r, 0, sizeof r);
+        r.rt = RES_CONTENT; r.res.resContent.fuzzy = 0x00010002;	/* FL_PREFIX | FL_IGNORECASE */
+        r.res.resContent.ulPropTag = PR_MESSAGE_CLASS_UNICODE;
+        r.res.resContent.lpProp.ulPropTag = PR_MESSAGE_CLASS_UNICODE;
+        r.res.resContent.lpProp.value.lpszW = "ipm.extendedrule";
+        CHECK(find_rule_with(session, fh->handle, NULL, &r) == MAPI_E_SUCCESS);
+        r.res.resContent.lpProp.value.lpszW = "IPM.Configuration";
+        CHECK(find_rule_with(session, fh->handle, NULL, &r) == MAPI_E_NOT_FOUND);
+        memset(&r, 0, sizeof r);
+        r.rt = RES_NOT;
+        not_inner = (struct mapi_SRestriction *) &r.res.resNot.res;	/* the IDL's wrap holds the inner one */
+        not_inner->rt = RES_EXIST; not_inner->res.resExist.ulPropTag = PR_MESSAGE_CLASS_UNICODE;
+        CHECK(find_rule_with(session, fh->handle, NULL, &r) == MAPI_E_NOT_FOUND);
+        memset(&r, 0, sizeof r);
+        r.rt = RES_SIZE; r.res.resSize.relop = RELOP_GE; r.res.resSize.ulPropTag = PR_MESSAGE_CLASS_UNICODE;
+        CHECK(find_rule_with(session, fh->handle, NULL, &r) == MAPI_E_NOT_FOUND);
+    }
 
     /* Cached mode uploads FAI messages instead (RopSynchronizationImportMessageChange). */
     {
