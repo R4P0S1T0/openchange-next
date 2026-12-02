@@ -283,6 +283,7 @@ _PUBLIC_ enum mapistore_error imap_create_context(TALLOC_CTX *mem_ctx, struct ma
 	}
 	ctx->oc_ctx = conn_info->oc_ctx;
 	ctx->replica_guid = conn_info->replica_guid;
+	ctx->nprops = conn_info->mstore_ctx ? conn_info->mstore_ctx->nprops_ctx : NULL;
 	if (ctx->oc_ctx) {
 		uint16_t repl_id;
 

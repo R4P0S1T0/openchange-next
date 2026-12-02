@@ -1789,6 +1789,30 @@ static bool copy_original(struct imap_message *m, struct imap_conn *conn, uint32
 	return copied;
 }
 
+/* The mailbox's ids for the named properties of a meeting response; 0 for one never mapped (then not set). */
+static void meeting_tags(struct namedprops_context *np, uint32_t tags[IMAP_MT_COUNT])
+{
+	static const struct { const char *guid; uint32_t lid; uint16_t type; } names[IMAP_MT_COUNT] = {
+		[IMAP_MT_GOID] = { PSETID_Meeting, 0x0003, PT_BINARY },
+		[IMAP_MT_START] = { PSETID_Appointment, 0x820D, PT_SYSTIME },
+		[IMAP_MT_END] = { PSETID_Appointment, 0x820E, PT_SYSTIME },
+		[IMAP_MT_SEQUENCE] = { PSETID_Appointment, 0x8201, PT_LONG },
+		[IMAP_MT_REPLACE_TIME] = { PSETID_Appointment, 0x8228, PT_SYSTIME },
+	};
+	struct MAPINAMEID nameid;
+	uint16_t id;
+	int i;
+
+	for (i = 0; i < IMAP_MT_COUNT; i++) {
+		memset(&nameid, 0, sizeof nameid);
+		nameid.ulKind = MNID_ID;
+		GUID_from_string(names[i].guid, &nameid.lpguid);
+		nameid.kind.lid = names[i].lid;
+		tags[i] = np && mapistore_namedprops_get_mapped_id(np, nameid, &id) == MAPISTORE_SUCCESS ?
+			  ((uint32_t)id << 16) | names[i].type : 0;
+	}
+}
+
 static enum mapistore_error save_draft(struct imap_message *m, struct imap_conn *conn)
 {
 	struct imap_folder	*f = m->folder;
@@ -1805,6 +1829,13 @@ static enum mapistore_error save_draft(struct imap_message *m, struct imap_conn 
 	}
 	if (!old_uid && d->sent && d->message_id && copy_original(m, conn, &validity, &uid)) {
 		goto saved;
+	}
+	{	/* a meeting response carries its iTIP REPLY (Outlook sets the class and ids before saving) */
+		uint32_t tags[IMAP_MT_COUNT];
+
+		meeting_tags(f->ctx->nprops, tags);
+		talloc_free(d->ical);
+		d->ical = imap_meeting_reply(d, d, tags, f->ctx->username, time(NULL));
 	}
 	raw = imap_compose(m, d, f->ctx->username, d->from_name, time(NULL), true, &len);
 	if (!raw) {
