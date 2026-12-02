@@ -3425,11 +3425,17 @@ static int test_cal_props_invite(void)
     CHECK(lv(cprop(ic, cal_tags.appointment_color)) == 0 && lv(cprop(ic, cal_tags.auxiliary_flags)) == 0);
     CHECK(!strcmp(cprop(ic, PidTagSentRepresentingName), "Ana Exemplo") && !strcmp(cprop(ic, PidTagSentRepresentingEmailAddress), "ana@example.invalid"));
     CHECK(!strcmp(cprop(ic, PidTagSentRepresentingAddressType), "SMTP") && !strcmp(cprop(ic, PidTagSenderEmailAddress), "ana@example.invalid"));
+    {   /* Outlook addresses a meeting response to the entry id: without it the answer went to the user (lab) */
+        struct Binary_r *e1 = cprop(ic, PidTagSentRepresentingEntryId), *e2 = cprop(ic, PidTagSenderEntryId);
+        struct OneOffEntryId *o = e1 ? get_OneOffEntryId(root, e1) : NULL;
+        CHECK(e2 && o && !strcmp(o->EmailAddress.lpszW, "ana@example.invalid") && !strcmp(o->DisplayName.lpszW, "Ana Exemplo"));
+    }
     CHECK((a = dav_cal_attendees(root, ic, &n)) && n == 12 && !strcmp(a[0].email, "pessoa00@example.invalid"));
     CHECK(!strcmp(a[11].name, "Pessoa Numero 11") && a[0].type == MAPI_TO);
     /* the organizer is the user: a meeting, not a received one, nothing "from" anybody else */
     CHECK(dav_cal_get_prop(root, ic, &cal_tags, other, cal_tags.state_flags, &v) == MAPISTORE_SUCCESS && *(uint32_t *)v == 1);
     CHECK(dav_cal_get_prop(root, ic, &cal_tags, other, PidTagSentRepresentingName, &v) == MAPISTORE_ERR_NOT_FOUND);
+    CHECK(dav_cal_get_prop(root, ic, &cal_tags, other, PidTagSentRepresentingEntryId, &v) == MAPISTORE_ERR_NOT_FOUND);
     return 0;
 }
 

@@ -1739,6 +1739,20 @@ static int test_draft_save_and_edit(void)
     CHECK(count_of(c, "Drafts") == before);                 /* nothing in IMAP before save */
     CHECK(imap_properties_get(msg, root, 2, tags, v) == MAPISTORE_SUCCESS);
     CHECK(!v[0].error && strcmp(v[0].data, "v1") == 0 && !v[1].error && (*(uint32_t *) v[1].data & MSGFLAG_UNSENT));
+    {   /* what Outlook set and the draft does not render reads back: a meeting response's search key
+           ("An object could not be found" without it) and its named properties */
+        static uint8_t key[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        struct SPropValue p[2] = { { .ulPropTag = PidTagSearchKey }, { .ulPropTag = 0x91900003 } };
+        struct SRow row = { .cValues = 2, .lpProps = p };
+        enum MAPITAGS t[2] = { PidTagSearchKey, 0x91900003 };
+        struct mapistore_property_data d[2];
+        p[0].value.bin.cb = sizeof key; p[0].value.bin.lpb = key; p[1].value.l = 3;
+        CHECK(ops()->properties.set_properties(msg, &row) == MAPISTORE_SUCCESS);
+        key[0] = 0xFF; p[1].value.l = 0;   /* a copy, not Outlook's buffer */
+        CHECK(imap_properties_get(msg, root, 2, t, d) == MAPISTORE_SUCCESS && !d[0].error && !d[1].error);
+        CHECK(((struct Binary_r *) d[0].data)->cb == 16 && ((struct Binary_r *) d[0].data)->lpb[0] == 1);
+        CHECK(*(uint32_t *) d[1].data == 3);
+    }
     CHECK(ops()->message.save(msg, root) == MAPISTORE_SUCCESS);
     CHECK(count_of(c, "Drafts") == before + 1);
     mid = mid_by_subject("Drafts", "v1", &drafts);
