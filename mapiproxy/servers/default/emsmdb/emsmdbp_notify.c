@@ -36,6 +36,8 @@ struct emsmdbp_notify_table {
 	struct emsmdbp_object		*table;
 	uint32_t			handle;
 	uint8_t				logon_id;
+	bool				contents;	/* a contents table of folder fid, not a hierarchy table */
+	uint64_t			fid;
 };
 
 struct emsmdbp_notify_entry {
@@ -71,21 +73,76 @@ static int emsmdbp_notify_table_destructor(struct emsmdbp_notify_table *t)
 	return 0;
 }
 
-_PUBLIC_ void emsmdbp_notify_track_table(struct emsmdbp_context *ctx, struct emsmdbp_object *table,
-					 uint32_t handle, uint8_t logon_id)
+static bool emsmdbp_notify_queue(struct emsmdbp_context *, struct emsmdbp_notify_entry *);
+
+static struct emsmdbp_notify_table *emsmdbp_notify_track(struct emsmdbp_context *ctx, struct emsmdbp_object *table,
+							  uint32_t handle, uint8_t logon_id)
 {
 	struct emsmdbp_notify_table *t;
 
-	if (!ctx || !table) return;
+	if (!ctx || !table) return NULL;
 	/* Owned by the table object: freed, and so untracked, when the table is released. */
 	t = talloc_zero(table, struct emsmdbp_notify_table);
-	if (!t) return;
+	if (!t) return NULL;
 	t->ctx = ctx;
 	t->table = table;
 	t->handle = handle;
 	t->logon_id = logon_id;
 	DLIST_ADD_END(ctx->notify_tables, t, struct emsmdbp_notify_table *);
 	talloc_set_destructor(t, emsmdbp_notify_table_destructor);
+	return t;
+}
+
+_PUBLIC_ void emsmdbp_notify_track_table(struct emsmdbp_context *ctx, struct emsmdbp_object *table,
+					 uint32_t handle, uint8_t logon_id)
+{
+	emsmdbp_notify_track(ctx, table, handle, logon_id);
+}
+
+/* A contents table Outlook keeps open (online mode's views): told when the folder's messages change. */
+_PUBLIC_ void emsmdbp_notify_track_contents(struct emsmdbp_context *ctx, struct emsmdbp_object *table,
+					    uint32_t handle, uint8_t logon_id, uint64_t fid)
+{
+	struct emsmdbp_notify_table *t = emsmdbp_notify_track(ctx, table, handle, logon_id);
+
+	if (t) {
+		t->contents = true;
+		t->fid = fid;
+	}
+}
+
+/**
+   \details Queue a RopNotify TableModified (TABLE_CHANGED) for every tracked contents table of the folder:
+   Outlook reads the table again (MS-OXCNOTIF 2.2.1.4.1.2). Simpler than a row event per message, and right
+   whatever the change (a message added, gone, moved, rewritten by the store).
+
+   \return the number of replies queued
+ */
+_PUBLIC_ int emsmdbp_notify_contents_changed(struct emsmdbp_context *ctx, uint64_t fid)
+{
+	struct emsmdbp_notify_table	*t;
+	struct emsmdbp_notify_entry	*entry;
+	int				queued = 0;
+
+	if (!ctx) return 0;
+	for (t = ctx->notify_tables; t; t = t->next) {
+		if (!t->contents || t->fid != fid) continue;
+		entry = talloc_zero(NULL, struct emsmdbp_notify_entry);
+		if (!entry) break;
+		entry->handle = t->handle;
+		entry->fid = fid;
+		entry->repl.opnum = op_MAPI_Notify;
+		entry->repl.u.mapi_Notify.NotificationHandle = t->handle;
+		entry->repl.u.mapi_Notify.LogonId = t->logon_id;
+		entry->repl.u.mapi_Notify.NotificationType = fnevTableModified | 0x8000;	/* contents table */
+		entry->repl.u.mapi_Notify.NotificationData.ContentsTableChange.TableEvent = TABLE_CHANGED;
+		if (!emsmdbp_notify_queue(ctx, entry)) {
+			talloc_free(entry);
+			continue;
+		}
+		queued++;
+	}
+	return queued;
 }
 
 static bool emsmdbp_notify_in_subtree(struct emsmdbp_object *folder, struct emsmdbp_object *base)
@@ -177,6 +234,7 @@ _PUBLIC_ int emsmdbp_notify_folder_changed(struct emsmdbp_context *ctx, uint64_t
 
 	if (!ctx) return 0;
 	for (t = ctx->notify_tables; t; t = t->next) {
+		if (t->contents) continue;
 		entry = talloc_zero(NULL, struct emsmdbp_notify_entry);
 		if (!entry) break;
 		entry->handle = t->handle;
@@ -464,7 +522,8 @@ _PUBLIC_ int emsmdbp_notify_poll_changes(struct emsmdbp_context *ctx)
 		if (changes[i].kind != MAPISTORE_CHANGE_CONTENTS) {
 			q = emsmdbp_notify_hierarchy_changed(ctx, fid);
 		} else {
-			q = emsmdbp_notify_folder_changed(ctx, fid, EMSMDBP_FOLDER_MODIFIED);
+			q = emsmdbp_notify_folder_changed(ctx, fid, EMSMDBP_FOLDER_MODIFIED) +
+			    emsmdbp_notify_contents_changed(ctx, fid);
 		}
 		OC_DEBUG(3, "poll: change %d on %s (fid 0x%"PRIx64"): %d notification(s)\n", changes[i].kind, changes[i].uri, fid, q);
 		queued += q;

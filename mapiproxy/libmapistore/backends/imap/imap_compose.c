@@ -346,9 +346,18 @@ static struct mailmime *body_tree(TALLOC_CTX *mem_ctx, const struct imap_draft *
 		}
 		html = rel;
 	}
-	if (text && html) {
+	if ((text && html) || d->ical) {
+		/* The calendar part is the last alternative: what calendar-aware clients act on (RFC 6047 2.4). */
+		struct mailmime *cal = d->ical ? text_part("text/calendar", "utf-8", d->ical, strlen(d->ical)) : NULL;
+		struct mailmime_parameter *method = cal ? mailmime_param_new_with_data("method", "REPLY") : NULL;
+
 		alt = mailmime_multiple_new("multipart/alternative");
-		if (!alt || !add(alt, text) || !add(alt, html)) {
+		if (cal && (!method || clist_append(cal->mm_content_type->ct_parameters, method) < 0)) {
+			if (method) mailmime_parameter_free(method);
+			mailmime_free(cal);
+			cal = NULL;
+		}
+		if (!alt || (text && !add(alt, text)) || (html && !add(alt, html)) || (d->ical && !add(alt, cal))) {
 			if (alt) mailmime_free(alt);
 			return NULL;
 		}
@@ -372,6 +381,148 @@ static struct mailmime *body_tree(TALLOC_CTX *mem_ctx, const struct imap_draft *
 		return NULL;
 	}
 	return mixed;
+}
+
+static const struct SPropValue *draft_prop(const struct imap_draft *d, uint32_t tag)
+{
+	uint32_t i;
+
+	for (i = 0; tag && d->props && i < d->props->cValues; i++) {
+		if ((uint32_t)d->props->lpProps[i].ulPropTag == tag) return &d->props->lpProps[i];
+	}
+	return NULL;
+}
+
+/* "DTSTART:20261217T180000Z\r\n"; NULL without the property */
+static char *ical_time(TALLOC_CTX *mem_ctx, const char *name, const struct SPropValue *p)
+{
+	struct tm tm;
+	time_t t;
+	char buf[20];
+
+	if (!p || (p->ulPropTag & 0xFFFF) != PT_SYSTIME) return NULL;
+	t = nt_time_to_unix(((uint64_t)p->value.ft.dwHighDateTime << 32) | p->value.ft.dwLowDateTime);
+	if (!gmtime_r(&t, &tm) || !strftime(buf, sizeof buf, "%Y%m%dT%H%M%SZ", &tm)) return NULL;
+	return talloc_asprintf(mem_ctx, "%s:%s\r\n", name, buf);
+}
+
+/* RFC 5545 3.3.11 TEXT; control characters dropped (they would end the line) */
+static char *ical_text(TALLOC_CTX *mem_ctx, const char *s)
+{
+	char *out = talloc_strdup(mem_ctx, "");
+
+	for (; out && s && *s; s++) {
+		if (*s == '\n') out = talloc_strdup_append_buffer(out, "\\n");
+		else if (*s == '\\' || *s == ';' || *s == ',') out = talloc_asprintf_append_buffer(out, "\\%c", *s);
+		else if ((unsigned char)*s >= 0x20 && *s != 0x7f) out = talloc_asprintf_append_buffer(out, "%c", *s);
+	}
+	return out;
+}
+
+/* a quoted parameter value (RFC 5545 3.2): no DQUOTE, no control characters */
+static char *ical_param(TALLOC_CTX *mem_ctx, const char *s)
+{
+	char *out = talloc_strdup(mem_ctx, s), *w = out;
+
+	for (; out && *s; s++) {
+		if ((unsigned char)*s >= 0x20 && *s != 0x7f && *s != '"') *w++ = *s;
+	}
+	if (w) *w = 0;
+	return out;
+}
+
+/* RFC 5545 3.1: lines over 75 octets go on with CRLF + space, not inside a UTF-8 character */
+static char *ical_fold(TALLOC_CTX *mem_ctx, const char *s)
+{
+	char *out = talloc_strdup(mem_ctx, "");
+	size_t col = 0;
+
+	for (; out && *s; s++) {
+		if (*s == '\r' || *s == '\n') col = 0;
+		else if (col >= 74 && ((unsigned char)*s & 0xC0) != 0x80) {
+			out = talloc_strdup_append_buffer(out, "\r\n ");
+			col = 1;
+		}
+		out = out ? talloc_asprintf_append_buffer(out, "%c", *s) : NULL;
+		if (*s != '\r' && *s != '\n') col++;
+	}
+	return out;
+}
+
+/* The meeting's iCalendar UID from PidLidGlobalObjectId ([MS-OXCICAL] 2.1.3.1.1.20.26): the vCal-Uid
+   it carries, or the hex of the object id with its instance date cleared. */
+static char *goid_uid(TALLOC_CTX *mem_ctx, const struct SPropValue *p, bool *instance)
+{
+	static const char vcal[12] = "vCal-Uid\x01\x00\x00\x00";
+	const struct Binary_r *g = p && (p->ulPropTag & 0xFFFF) == PT_BINARY ? &p->value.bin : NULL;
+	char *out;
+	uint32_t i;
+
+	if (!g || g->cb < 40) return NULL;
+	*instance = g->lpb[16] || g->lpb[17] || g->lpb[18] || g->lpb[19];
+	if (g->cb >= 52 && memcmp(g->lpb + 40, vcal, 12) == 0) {
+		out = talloc_strndup(mem_ctx, (const char *)g->lpb + 52, strnlen((const char *)g->lpb + 52, g->cb - 52));
+		for (i = 0; out && out[i]; i++) {
+			if ((unsigned char)out[i] < 0x20 || out[i] == 0x7f) return NULL;	/* would inject lines */
+		}
+		return out;
+	}
+	out = talloc_array(mem_ctx, char, 2 * g->cb + 1);
+	for (i = 0; out && i < g->cb; i++) {
+		sprintf(out + 2 * i, "%02X", (i >= 16 && i < 20) ? 0 : g->lpb[i]);
+	}
+	return out;
+}
+
+_PUBLIC_ char *imap_meeting_reply(TALLOC_CTX *mem_ctx, const struct imap_draft *d, const uint32_t tags[IMAP_MT_COUNT],
+				  const char *attendee, time_t now)
+{
+	const struct SPropValue	*cls = d ? draft_prop(d, PidTagMessageClass) : NULL;
+	const struct SPropValue	*seq = d ? draft_prop(d, tags[IMAP_MT_SEQUENCE]) : NULL;
+	const char		*partstat, *organizer = NULL, *subject;
+	TALLOC_CTX		*tmp;
+	const char		*cn = NULL, *klass = NULL;
+	char			*uid, *v, *rid = NULL, *start, *end, stamp[20];
+	struct tm		tm;
+	bool			instance = false;
+	uint32_t		i;
+
+	if (!cls && d) cls = draft_prop(d, (PidTagMessageClass & 0xFFFF0000) | PT_STRING8);
+	if (cls) klass = (cls->ulPropTag & 0xFFFF) == PT_UNICODE ? cls->value.lpszW : cls->value.lpszA;
+	if (!klass || !valid_address(attendee)) return NULL;
+	if (!strcasecmp(klass, "IPM.Schedule.Meeting.Resp.Pos")) partstat = "ACCEPTED";
+	else if (!strcasecmp(klass, "IPM.Schedule.Meeting.Resp.Tent")) partstat = "TENTATIVE";
+	else if (!strcasecmp(klass, "IPM.Schedule.Meeting.Resp.Neg")) partstat = "DECLINED";
+	else return NULL;
+	for (i = 0; !organizer && i < d->recipient_count; i++) {
+		if (d->recipients[i].type == MAPI_TO && valid_address(d->recipients[i].address)) organizer = d->recipients[i].address;
+	}
+	tmp = talloc_new(NULL);
+	uid = tmp ? goid_uid(tmp, draft_prop(d, tags[IMAP_MT_GOID]), &instance) : NULL;
+	if (!organizer || !uid || !gmtime_r(&now, &tm) || !strftime(stamp, sizeof stamp, "%Y%m%dT%H%M%SZ", &tm)) {
+		talloc_free(tmp);
+		return NULL;
+	}
+	if (instance) {	/* one occurrence: named by its original start */
+		rid = ical_time(tmp, "RECURRENCE-ID", draft_prop(d, tags[IMAP_MT_REPLACE_TIME]));
+		if (!rid) rid = ical_time(tmp, "RECURRENCE-ID", draft_prop(d, tags[IMAP_MT_START]));
+		if (!rid) { talloc_free(tmp); return NULL; }	/* a reply to the whole series would be wrong */
+	}
+	subject = d->normalized_subject ? d->normalized_subject : d->subject;
+	start = ical_time(tmp, "DTSTART", draft_prop(d, tags[IMAP_MT_START]));
+	end = ical_time(tmp, "DTEND", draft_prop(d, tags[IMAP_MT_END]));
+	if (d->from_name && *d->from_name) cn = ical_param(tmp, d->from_name);
+	v = talloc_asprintf(tmp, "BEGIN:VCALENDAR\r\nPRODID:-//OpenChange//openchange-next//EN\r\nVERSION:2.0\r\n"
+			    "METHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:%s\r\nDTSTAMP:%s\r\nSEQUENCE:%u\r\n%s%s%s"
+			    "SUMMARY:%s\r\nORGANIZER:mailto:%s\r\nATTENDEE;PARTSTAT=%s%s%s%s:mailto:%s\r\n"
+			    "END:VEVENT\r\nEND:VCALENDAR\r\n",
+			    uid, stamp, seq && (seq->ulPropTag & 0xFFFF) == PT_LONG ? seq->value.l : 0,
+			    rid ? rid : "", start ? start : "", end ? end : "",
+			    ical_text(tmp, subject ? subject : ""), organizer, partstat,
+			    cn ? ";CN=\"" : "", cn ? cn : "", cn ? "\"" : "", attendee);
+	v = v ? ical_fold(mem_ctx, v) : NULL;
+	talloc_free(tmp);
+	return v;
 }
 
 _PUBLIC_ char *imap_compose(TALLOC_CTX *mem_ctx, const struct imap_draft *d, const char *from_address,

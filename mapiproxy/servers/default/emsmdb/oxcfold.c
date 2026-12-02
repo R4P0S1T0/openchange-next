@@ -322,6 +322,10 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopGetContentsTable(TALLOC_CTX *mem_ctx,
 	/* notifications */
 	if ((mapi_req->u.mapi_GetContentsTable.TableFlags & TableFlags_NoNotifications)) {
 		OC_DEBUG(5, "  notifications skipped\n");
+	} else if (table_type == MAPISTORE_MESSAGE_TABLE) {
+		/* online Outlook keeps its folder views open and redraws them on TABLE_CHANGED */
+		emsmdbp_notify_track_contents(emsmdbp_ctx, object, rec->handle, mapi_req->logon_id,
+					      parent_object->object.folder->folderID);
 	}
 
 end:
@@ -629,7 +633,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopDeleteMessages(TALLOC_CTX *mem_ctx,
 	char			*owner;
 	enum MAPISTATUS		retval;
 	uint32_t		contextID;
-	int 			i;
+	int			i = 0;
 
 	/* RopHardDeleteMessages (0x91): the same request and reply, deleting permanently (Outlook online, when it
 	   replaces a meeting with its answered copy) */
@@ -698,6 +702,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopDeleteMessages(TALLOC_CTX *mem_ctx,
 	}
 
 delete_message_response:
+	if (i > 0) {
+		emsmdbp_notify_contents_changed(emsmdbp_ctx, parent_object->object.folder->folderID);
+	}
 	*size += libmapiserver_RopDeleteMessage_size(mapi_repl);
 
 	return MAPI_E_SUCCESS;
@@ -1191,6 +1198,10 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopMoveCopyMessages(TALLOC_CTX *mem_ctx,
 						      mapi_req->u.mapi_MoveCopyMessages.WantCopy);
 		}
 		talloc_free(targetMIDs);
+		emsmdbp_notify_contents_changed(emsmdbp_ctx, destination_object->object.folder->folderID);
+		if (!mapi_req->u.mapi_MoveCopyMessages.WantCopy) {
+			emsmdbp_notify_contents_changed(emsmdbp_ctx, source_object->object.folder->folderID);
+		}
 		/* A move the store refused (quota, folder gone) must not look done. */
 		if (ret != MAPISTORE_SUCCESS) {
 			mapi_repl->error_code = mapistore_error_to_mapi(ret);

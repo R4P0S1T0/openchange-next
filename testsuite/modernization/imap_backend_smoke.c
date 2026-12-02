@@ -1679,6 +1679,72 @@ static int test_compose_round_trip(void)
     return 0;
 }
 
+/* An accepted meeting answered from Outlook goes out as an iTIP REPLY (RFC 5546): the organizer's client
+   updates the attendee's status from it. The UID comes back out of the GlobalObjectId Outlook copied. */
+static int test_meeting_reply(void)
+{
+    static const uint8_t head[40] = { 0x04, 0x00, 0x00, 0x00, 0x82, 0x00, 0xE0, 0x00, 0x74, 0xC5, 0xB7, 0x10,
+                                      0x1A, 0x82, 0xE0, 0x08, 0, 0, 0, 0 };
+    uint32_t tags[IMAP_MT_COUNT] = { 0x80010102, 0x80020040, 0x80030040, 0x80040003, 0x80050040 };
+    struct imap_draft *d = talloc_zero(root, struct imap_draft);
+    struct SPropValue *p;
+    uint8_t *goid;
+    char *ics, *raw;
+    size_t len = 0;
+    const char uid[] = "m17-reuniao";
+    uint64_t start = 11644473600ULL * 10000000ULL + 1797530400ULL * 10000000ULL;	/* 2026-12-17 18:00 UTC */
+    CHECK(d != NULL);
+    d->subject = talloc_strdup(d, "Accepted: M17 Reuni\xc3\xa3o, sala 4");
+    d->normalized_subject = talloc_strdup(d, "M17 Reuni\xc3\xa3o, sala 4");
+    d->from_name = talloc_strdup(d, "Teste \"T\"");
+    d->body = talloc_strdup(d, "");
+    d->recipient_count = 1;
+    d->recipients = talloc_zero_array(d, struct imap_recipient, 1);
+    d->recipients[0] = (struct imap_recipient) { MAPI_TO, "Bruno", "bruno@example.invalid" };
+    d->props = talloc_zero(d, struct SRow);
+    d->props->lpProps = p = talloc_zero_array(d->props, struct SPropValue, 4);
+    d->props->cValues = 4;
+    goid = talloc_zero_array(d, uint8_t, 52 + sizeof uid);
+    memcpy(goid, head, 40);
+    goid[36] = 12 + sizeof uid;
+    memcpy(goid + 40, "vCal-Uid\x01\x00\x00\x00", 12);
+    memcpy(goid + 52, uid, sizeof uid);
+    p[0].ulPropTag = PidTagMessageClass; p[0].value.lpszW = "IPM.Schedule.Meeting.Resp.Pos";
+    p[1].ulPropTag = tags[IMAP_MT_GOID]; p[1].value.bin.cb = 52 + sizeof uid; p[1].value.bin.lpb = goid;
+    p[2].ulPropTag = tags[IMAP_MT_START];
+    p[2].value.ft.dwLowDateTime = (uint32_t)start; p[2].value.ft.dwHighDateTime = start >> 32;
+    p[3].ulPropTag = tags[IMAP_MT_SEQUENCE]; p[3].value.l = 2;
+    ics = imap_meeting_reply(root, d, tags, "teste@example.invalid", 1793000000);
+    CHECK(ics && strstr(ics, "METHOD:REPLY\r\n") && strstr(ics, "\r\nUID:m17-reuniao\r\n"));
+    CHECK(strstr(ics, "\r\nSEQUENCE:2\r\n") && strstr(ics, "\r\nDTSTART:20261217T180000Z\r\n"));
+    CHECK(strstr(ics, "\r\nORGANIZER:mailto:bruno@example.invalid\r\n"));
+    CHECK(strstr(ics, "ATTENDEE;PARTSTAT=ACCEPTED;CN=\"Teste T\":mailto:teste@example.invalid\r\n"));
+    CHECK(strstr(ics, "SUMMARY:M17 Reuni\xc3\xa3o\\, sala 4\r\n") && !strstr(ics, "RECURRENCE-ID"));
+    /* in the message: the last alternative, text/calendar; method=REPLY */
+    d->ical = ics;
+    raw = imap_compose(root, d, "teste@example.invalid", NULL, 1793000000, false, &len);
+    CHECK(raw && strstr(raw, "multipart/alternative") && strstr(raw, "text/calendar") && strstr(raw, "method=\"REPLY\""));
+    /* one occurrence: RECURRENCE-ID; an Outlook-made UID: the hex object id with the instance date cleared */
+    goid = talloc_memdup(d, head, 40);
+    goid[16] = 0x07; goid[17] = 0xEA; goid[18] = 12; goid[19] = 17; goid[39] = 0xAB;
+    p[1].value.bin.cb = 40; p[1].value.bin.lpb = goid;
+    p[0].value.lpszW = "IPM.Schedule.Meeting.Resp.Neg";
+    ics = imap_meeting_reply(root, d, tags, "teste@example.invalid", 1793000000);
+    CHECK(ics && strstr(ics, "PARTSTAT=DECLINED") && strstr(ics, "\r\nRECURRENCE-ID:20261217T180000Z\r\n"));
+    {   /* folded at 75 octets (RFC 5545 3.1): unfold to compare */
+        char *u = talloc_strdup(d, ics), *r, *w;
+        for (r = w = u; *r; r++) { if (r[0] == '\r' && r[1] == '\n' && r[2] == ' ') { r += 2; continue; } *w++ = *r; }
+        *w = 0;
+        CHECK(strstr(u, "\r\nUID:040000008200E00074C5B7101A82E0080000000000000000000000000000000000000000000000AB\r\n"));
+        for (r = ics; (w = strstr(r, "\r\n")); r = w + 2) CHECK(w - r <= 75);
+    }
+    /* anything else gets none */
+    p[0].value.lpszW = "IPM.Note";
+    CHECK(imap_meeting_reply(root, d, tags, "teste@example.invalid", 1793000000) == NULL);
+    talloc_free(d);
+    return 0;
+}
+
 /* M4 Task 6: drafts and Outbox. */
 
 static int set_string(void *object, uint32_t tag, const char *value)
@@ -2999,7 +3065,7 @@ int main(int argc, char **argv)
         test_uid_move_copy() || test_expunge_only_given_uid() || test_append_and_flags() || test_mailbox_lifecycle() ||
         test_backend_move_binds_target_mid() || test_backend_hard_delete() || test_read_and_follow_up_flags() ||
         test_refused_move_keeps_index() || test_create_folder_named_utf8() || test_rename_keeps_mids() ||
-        test_delete_folder_rules() || test_compose_round_trip() || test_draft_save_and_edit() ||
+        test_delete_folder_rules() || test_compose_round_trip() || test_meeting_reply() || test_draft_save_and_edit() ||
         test_fai_create_denied() || test_outbox_provisioned() || test_submit_sends_and_files() ||
         test_submit_refusal_keeps_outbox() || test_submit_delete_after() || test_submit_size_refused() ||
         test_reopened_draft_attachments() || test_long_attachment_name() || test_submit_unresolved_recipient() ||

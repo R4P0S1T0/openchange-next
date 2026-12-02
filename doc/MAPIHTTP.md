@@ -299,6 +299,23 @@ Outlook's Calendar to error (sync issues) until the option is set again; the
 appointments are not lost, they stay in SOGo. Mail and contacts are not
 affected.
 
+Meeting responses: Accept, Tentative and Decline store the attendee's PARTSTAT
+in SOGo, and "Send the response now" sends Outlook's response with an iTIP
+`METHOD:REPLY` part (`text/calendar`), which the organizer's client acts on.
+SOGo also mails its own REPLY whenever a CalDAV client changes a PARTSTAT, even
+when the user chose "Don't send a response". For Outlook users, turn SOGo's off
+so the organizer gets one answer, and none on "Don't send" (the organizer's copy
+in SOGo is still updated). Per user, keeping their other Calendar settings:
+
+```sh
+sogo-tool user-preferences get settings user@example.invalid Calendar
+# add "InvitationNotificationsOnCalDavDisabled":1 to that JSON, then:
+sogo-tool user-preferences set settings user@example.invalid Calendar '<the JSON>'
+```
+
+It applies to every CalDAV client of that user: answers given from a phone or
+Thunderbird no longer mail the organizer either (web UI answers still do).
+
 The struct of mapistore backends changed in M6: reinstall `libmapistore` and
 every backend together (`make install` does), and copy `liboc_emsmdb.so` and
 `bin/openchange-mapihttpd`, which `make install` does not install.

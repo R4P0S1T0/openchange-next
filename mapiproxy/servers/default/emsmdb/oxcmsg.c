@@ -621,6 +621,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSaveChangesMessage(TALLOC_CTX *mem_ctx,
 		}
 		owner = emsmdbp_get_owner(object);
 		mapistore_indexing_record_add_mid(emsmdbp_ctx->mstore_ctx, contextID, owner, messageID);
+		if (object->parent_object && object->parent_object->type == EMSMDBP_OBJECT_FOLDER) {
+			emsmdbp_notify_contents_changed(emsmdbp_ctx, object->parent_object->object.folder->folderID);
+		}
 		break;
 	}
 
