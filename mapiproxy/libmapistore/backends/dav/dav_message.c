@@ -1543,6 +1543,24 @@ static enum mapistore_error event_save(struct dav_message *m)
 		}
 	}
 	if (m->ical && blob_rule(tmp, m->ical, row, t, &rule, &w.starts, &w.nstarts)) w.sent = true;
+	/* Outlook's answer to someone else's meeting in online mode writes a new item with the meeting's UID before
+	   it deletes the one it had (lab; SOGo refuses a second event with that UID): it is the meeting, changed. The
+	   new item takes its href, and the delete of the old one then finds nothing to remove. */
+	if (!m->path && !m->ical) {
+		const struct SPropValue	*goid = dav_prop_find(row, t->global_object_id);
+		char			*uid = goid ? dav_cal_uid(tmp, &goid->value.bin) : NULL;
+		struct dav_item		*same = uid && *uid ? dav_item_by_uid(ctx, uid) : NULL;
+
+		if (same && same->ical && dav_cal_organized_by_other(same->ical, dav_context_user_addrs(ctx))) {
+			/* as open_message fills them */
+			if (!(m->href = talloc_strdup(m, same->norm)) || !(m->etag = talloc_strdup(m, same->etag)) ||
+			    !(m->path = talloc_strdup(m, same->href)) || !talloc_reference(m, same->ical)) {
+				talloc_free(tmp);
+				return MAPISTORE_ERR_NO_MEMORY;
+			}
+			m->ical = same->ical;
+		}
+	}
 	path = m->path;
 	/* changed again meanwhile (412): merged again, at most 3 times */
 	for (attempt = 0; path && attempt < 4; attempt++) {

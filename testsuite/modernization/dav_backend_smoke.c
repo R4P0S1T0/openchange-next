@@ -4585,6 +4585,45 @@ static int test_cal_accept_delete_recreate(void)
     return 0;
 }
 
+/* Outlook online answers the other way round: the new item with the meeting's GlobalObjectId first, then the delete
+   of its copy, through another context (lab, Tentative). The new item is the meeting, answered; the delete removes
+   nothing. */
+static int test_cal_online_answer_create_first(void)
+{
+    static const char *const ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:conv-2\r\nSUMMARY:Convite 2\r\n"
+        "DTSTART:20261204T170000Z\r\nDTEND:20261204T180000Z\r\nORGANIZER;CN=Bruno:mailto:bruno@example.invalid\r\n"
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=U:mailto:u\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    struct dav_folder *f, *f2;
+    const struct dav_cal_tags *t;
+    struct Binary_r *goid = dav_cal_goid(root, "conv-2");
+    uint32_t tentative = 2;
+    uint64_t mid, mid2 = 0x99980101;
+    size_t count;
+    char *body;
+    void *msg;
+
+    CHECK(!cal_up() && goid);
+    if (cal_put(WCAL "conv-2.ics", ev)) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Convite 2")));
+    CHECK((f2 = calendar("personal")) && f2->ctx != f->ctx && cal_mid(f2, "Convite 2") == mid);
+    t = &f2->ctx->cal_tags;
+    CHECK(B.folder.create_message(f2, root, mid2, 0, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, props(6, PidTagMessageClass, "IPM.Appointment", PidTagSubject, "Convite 2",
+                                                 t->start_whole, ft_at(ft_utc(2026, 12, 4, 17, 0)), t->end_whole, ft_at(ft_utc(2026, 12, 4, 18, 0)),
+                                                 t->global_object_id, goid, t->response_status, &tentative)) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    CHECK(cal_stored_with("UID:conv-2\r\n", &count) && count == 1 && (body = cal_stored("conv-2.ics")));
+    CHECK(strstr(body, "ORGANIZER;CN=Bruno:mailto:bruno@example.invalid\r\n") && strstr(body, "PARTSTAT=TENTATIVE"));
+    CHECK(cal_mid(f2, "Convite 2") == mid2);
+    /* the old copy's delete, from the other context and from this one: the meeting stays */
+    CHECK(B.folder.delete_message(f, mid, 0) == MAPISTORE_SUCCESS);
+    CHECK(B.folder.delete_message(f2, mid, 0) == MAPISTORE_SUCCESS);
+    CHECK(cal_stored_with("UID:conv-2\r\n", &count) && count == 1 && (body = cal_stored("conv-2.ics")) && strstr(body, "PARTSTAT=TENTATIVE"));
+    CHECK(cal_mid(f, "Convite 2") == mid2);
+    backend_down();
+    return 0;
+}
+
 /* ... while the user's own fields are written, attendees and organizer kept. */
 static int test_cal_invite_reminder_allowed(void)
 {
@@ -5580,7 +5619,7 @@ int main(int argc, char **argv)
         || test_cal_save_new_put() || test_cal_save_patch_only_touched() || test_cal_merge_move_vs_rename()
         || test_cal_merge_both_move_newer_wins_line() || test_cal_merge_rule_vs_override_rule_newer()
         || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_outlook_exception_sequence() || test_cal_save_exception_from_outlook() || test_cal_exception_concurrent_edit_line()
-        || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_accept_delete_recreate() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
+        || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_accept_delete_recreate() || test_cal_online_answer_create_first() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
         || test_cal_dismiss_acknowledged() || test_cal_dismiss_without_signal() || test_cal_series_reminder_after_dismiss() || test_cal_reminder_off_before_fire_written()
         || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()
         || test_cal_merge_server_rule_newer() || test_cal_merge_outlook_override_newer() || test_cal_merge_locked_server_wins_silent()

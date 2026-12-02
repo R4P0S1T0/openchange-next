@@ -476,6 +476,20 @@ struct dav_item *dav_item_by_mid(struct dav_context *ctx, uint64_t mid)
 	return NULL;
 }
 
+struct dav_item *dav_item_by_uid(struct dav_context *ctx, const char *uid)
+{
+	struct dav_icomp	*m;
+	struct dav_line		*l;
+	size_t			i;
+
+	if (!uid || dav_context_fetch(ctx) != MAPISTORE_SUCCESS) return NULL;
+	for (i = 0; i < ctx->nitems; i++) {
+		m = ctx->items[i].ical ? dav_ical_master(ctx->items[i].ical) : NULL;
+		if (m && (l = dav_icomp_find(m, "UID", 0)) && !strcmp(l->value, uid)) return &ctx->items[i];
+	}
+	return NULL;
+}
+
 static bool deleted_add(struct dav_context *ctx, uint64_t mid)
 {
 	size_t i;
@@ -760,6 +774,16 @@ enum mapistore_error dav_item_put(struct dav_context *ctx, uint64_t mid, const c
 	/* a card recreated at a new href: the old one leaves the list without being reported deleted */
 	for (i = ctx->nitems; i > 0; i--) {
 		if (ctx->items[i - 1].mid == mid && strcmp(ctx->items[i - 1].norm, norm) != 0) item_free(ctx, i - 1);
+	}
+	/* an href another MID holds passes to this one (Outlook online writes its answer to a meeting as a new item
+	   before deleting its copy): the old MID is gone, so its delete then finds nothing to remove */
+	if ((it = item_find(ctx, norm, NULL)) && it->mid != mid) {
+		if (ictx->del_fmid(ictx, ctx->username, it->mid, MAPISTORE_PERMANENT_DELETE) != MAPISTORE_SUCCESS ||
+		    !deleted_add(ctx, it->mid)) {
+			talloc_free(tmp);
+			return MAPISTORE_ERR_DATABASE_OPS;
+		}
+		it->mid = mid;
 	}
 	if (ictx->get_uri(ictx, ctx->username, tmp, mid, &old, &soft) != MAPISTORE_SUCCESS) {
 		ret = ictx->add_fmid(ictx, ctx->username, mid, uri);
@@ -1118,6 +1142,19 @@ static enum mapistore_error remove_card(struct dav_folder *f, uint64_t mid, cons
 	if (!norm) {
 		talloc_free(tmp);
 		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	/* another context passed the href to a newer MID (dav_item_put): this MID is gone already */
+	{
+		uint64_t	now;
+		bool		soft = false;
+		char		*uri = dav_item_uri(tmp, ctx, norm);
+
+		if (uri && ctx->ictx->get_fmid(ctx->ictx, ctx->username, uri, false, &now, &soft) == MAPISTORE_SUCCESS &&
+		    now != mid) {
+			it->mid = now;
+			talloc_free(tmp);
+			return deleted_add(ctx, mid) ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+		}
 	}
 	if (pcl) {
 		if (dav_fp_version_get(ctx->fp, tmp, ctx->username, norm, pcl, fp, &etag) != MAPISTORE_SUCCESS) etag = NULL;
