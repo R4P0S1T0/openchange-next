@@ -1275,7 +1275,7 @@ static inline int emsmdbp_copy_message_attachments_mapistore(struct emsmdbp_cont
 
 		dest_attach = emsmdbp_object_attachment_init(mem_ctx, emsmdbp_ctx, dest_object->object.message->messageID, dest_object);
 		if (!dest_attach
-		    || mapistore_message_create_attachment(emsmdbp_ctx->mstore_ctx, contextID, dest_object->backend_object, dest_attach, &dest_attach->backend_object, &dest_num)) {
+		    || mapistore_message_create_attachment(emsmdbp_ctx->mstore_ctx, emsmdbp_get_contextID(dest_object), dest_object->backend_object, dest_attach, &dest_attach->backend_object, &dest_num)) {
 			talloc_free(mem_ctx);
 			return MAPISTORE_ERROR;
 		}

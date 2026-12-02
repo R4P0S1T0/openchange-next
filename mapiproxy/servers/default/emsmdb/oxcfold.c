@@ -1057,6 +1057,52 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopEmptyFolder(TALLOC_CTX *mem_ctx,
 /**
 
  */
+/* A store refuses another store's messages (online, Outlook moves a declined meeting from the calendar, DAV,
+   to Deleted Items, IMAP): each is copied there, and on a move leaves its own store only once the copy is saved. */
+static enum mapistore_error move_copy_across_stores(struct emsmdbp_context *emsmdbp_ctx, struct emsmdbp_object *dst,
+						    struct emsmdbp_object *src, uint32_t count, uint64_t *mids,
+						    uint64_t *target_mids, bool want_copy)
+{
+	struct mapistore_context	*mstore = emsmdbp_ctx->mstore_ctx;
+	uint32_t			dst_ctx = emsmdbp_get_contextID(dst), src_ctx = emsmdbp_get_contextID(src);
+	const char			*owner = emsmdbp_get_owner(dst);
+	enum mapistore_error		ret = MAPISTORE_SUCCESS;
+	uint32_t			i;
+
+	for (i = 0; ret == MAPISTORE_SUCCESS && i < count; i++) {
+		TALLOC_CTX		*tmp = talloc_new(NULL);
+		struct emsmdbp_object	*from = tmp ? emsmdbp_object_message_init(tmp, emsmdbp_ctx, mids[i], src) : NULL;
+		struct emsmdbp_object	*to = from ? emsmdbp_object_message_init(tmp, emsmdbp_ctx, target_mids[i], dst) : NULL;
+
+		if (!to) {
+			talloc_free(tmp);
+			return MAPISTORE_ERR_NO_MEMORY;
+		}
+		to->object.message->read_write = true;
+		ret = mapistore_folder_open_message(mstore, src_ctx, src->backend_object, from, mids[i], false, &from->backend_object);
+		if (ret == MAPISTORE_SUCCESS) {
+			ret = mapistore_folder_create_message(mstore, dst_ctx, dst->backend_object, to, target_mids[i], false, &to->backend_object);
+		}
+		if (ret == MAPISTORE_SUCCESS && emsmdbp_object_copy_properties(emsmdbp_ctx, from, to, NULL, true) != MAPI_E_SUCCESS) {
+			ret = MAPISTORE_ERROR;
+		}
+		if (ret == MAPISTORE_SUCCESS) {
+			ret = mapistore_message_save(mstore, dst_ctx, to->backend_object, tmp);
+		}
+		if (ret == MAPISTORE_SUCCESS) {
+			mapistore_indexing_record_add_mid(mstore, dst_ctx, owner, target_mids[i]);
+			if (!want_copy) {
+				ret = emsmdbp_folder_delete_message(emsmdbp_ctx, src, mids[i], MAPISTORE_SOFT_DELETE);
+				if (ret == MAPISTORE_SUCCESS) {
+					ret = mapistore_indexing_record_del_mid(mstore, src_ctx, owner, mids[i], MAPISTORE_SOFT_DELETE);
+				}
+			}
+		}
+		talloc_free(tmp);
+	}
+	return ret;
+}
+
 _PUBLIC_ enum MAPISTATUS EcDoRpc_RopMoveCopyMessages(TALLOC_CTX *mem_ctx,
 						     struct emsmdbp_context *emsmdbp_ctx,
 						     struct EcDoRpc_MAPI_REQ *mapi_req,
@@ -1137,6 +1183,13 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopMoveCopyMessages(TALLOC_CTX *mem_ctx,
 
 		/* We invoke the backend method */
 		ret = mapistore_folder_move_copy_messages(emsmdbp_ctx->mstore_ctx, contextID, destination_object->backend_object, source_object->backend_object, mem_ctx, mapi_req->u.mapi_MoveCopyMessages.count, mapi_req->u.mapi_MoveCopyMessages.message_id, targetMIDs, NULL, NULL, mapi_req->u.mapi_MoveCopyMessages.WantCopy);
+		if (ret == MAPISTORE_ERR_DENIED && emsmdbp_is_mapistore(destination_object) &&
+		    contextID != emsmdbp_get_contextID(source_object)) {
+			ret = move_copy_across_stores(emsmdbp_ctx, destination_object, source_object,
+						      mapi_req->u.mapi_MoveCopyMessages.count,
+						      mapi_req->u.mapi_MoveCopyMessages.message_id, targetMIDs,
+						      mapi_req->u.mapi_MoveCopyMessages.WantCopy);
+		}
 		talloc_free(targetMIDs);
 		/* A move the store refused (quota, folder gone) must not look done. */
 		if (ret != MAPISTORE_SUCCESS) {

@@ -1962,6 +1962,154 @@ static int test_fasttransfer_exception_attachment(void)
     return 0;
 }
 
+/* Online, Outlook moves a declined meeting from the calendar (DAV) to Deleted Items (IMAP) with
+   RopMoveCopyMessages; the target store refuses another store's message, so emsmdb copies it there and takes
+   it out of its own store only once the copy is saved. */
+#define XS_MID ((0x4242ULL << 16) | 1)
+struct xs_obj { int folder; char subject[32]; };
+static struct xs_obj xs_src = { 1, "" }, xs_dst = { 2, "" };
+static char xs_saved[32];
+static bool xs_fail_save;
+static uint64_t xs_deleted;
+static bool xs_deleted_after_save;
+static enum mapistore_error xs_contexts(const char *user, struct indexing_context *ictx, TALLOC_CTX *mem,
+                                        struct mapistore_contexts_list **list)
+{
+    struct mapistore_contexts_list *a = talloc_zero(mem, struct mapistore_contexts_list);
+    struct mapistore_contexts_list *b = a ? talloc_zero(a, struct mapistore_contexts_list) : NULL;
+    if (b == NULL) return MAPISTORE_ERR_NO_MEMORY;
+    a->url = talloc_strdup(a, "xsfake://src/"); a->name = talloc_strdup(a, "XsSrc"); a->role = MAPISTORE_MAIL_ROLE;
+    b->url = talloc_strdup(b, "xsfake://dst/"); b->name = talloc_strdup(b, "XsDst"); b->role = MAPISTORE_MAIL_ROLE;
+    a->next = b; b->prev = a; a->prev = b;  /* DLIST head: prev is the tail */
+    *list = a;
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error xs_create_context(TALLOC_CTX *mem, struct mapistore_connection_info *ci,
+                                              struct indexing_context *ictx, const char *uri, void **ctx)
+{ *ctx = strstr(uri, "src") ? &xs_src : &xs_dst; return MAPISTORE_SUCCESS; }
+static enum mapistore_error xs_root_folder(void *ctx, TALLOC_CTX *mem, uint64_t fid, void **folder)
+{ *folder = ctx; return MAPISTORE_SUCCESS; }
+static enum mapistore_error xs_move_copy(void *t, void *s, TALLOC_CTX *mem, uint32_t n, uint64_t *mids, uint64_t *tmids,
+                                         struct Binary_r **ck, struct Binary_r **pcl, uint8_t copy)
+{ return MAPISTORE_ERR_DENIED; }
+static enum mapistore_error xs_open_message(void *folder, TALLOC_CTX *mem, uint64_t mid, bool rw, void **msg)
+{
+    struct xs_obj *m;
+    if (folder != &xs_src || mid != XS_MID) return MAPISTORE_ERR_NOT_FOUND;
+    if ((m = talloc_zero(mem, struct xs_obj)) == NULL) return MAPISTORE_ERR_NO_MEMORY;
+    strcpy(m->subject, "Recusada");
+    *msg = m;
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error xs_create_message(void *folder, TALLOC_CTX *mem, uint64_t mid, uint8_t fai, void **msg)
+{
+    if (folder != &xs_dst) return MAPISTORE_ERR_DENIED;
+    *msg = talloc_zero(mem, struct xs_obj);
+    return *msg ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+}
+static enum mapistore_error xs_available(void *obj, TALLOC_CTX *mem, struct SPropTagArray **props)
+{
+    *props = set_SPropTagArray(mem, 1, PR_SUBJECT_UNICODE);
+    return *props ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+}
+static enum mapistore_error xs_props(void *obj, TALLOC_CTX *mem, uint16_t n, enum MAPITAGS *tags,
+                                     struct mapistore_property_data *d)
+{
+    uint16_t i;
+    for (i = 0; i < n; i++) {
+        d[i].data = tags[i] == PR_SUBJECT_UNICODE && ((struct xs_obj *) obj)->subject[0]
+                    ? talloc_strdup(mem, ((struct xs_obj *) obj)->subject) : NULL;
+        d[i].error = d[i].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
+    }
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error xs_set_props(void *obj, struct SRow *row)
+{
+    uint32_t i;
+    for (i = 0; i < row->cValues; i++) {
+        if (row->lpProps[i].ulPropTag == PR_SUBJECT_UNICODE) {
+            snprintf(((struct xs_obj *) obj)->subject, sizeof xs_saved, "%s", row->lpProps[i].value.lpszW);
+        }
+    }
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error xs_message_data(void *msg, TALLOC_CTX *mem, struct mapistore_message **data)
+{ *data = talloc_zero(mem, struct mapistore_message); return *data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY; }
+static enum mapistore_error xs_attachments(void *msg, TALLOC_CTX *mem, void **table, uint32_t *count)
+{ *table = &xs_src; *count = 0; return MAPISTORE_SUCCESS; }
+static enum mapistore_error xs_save(void *msg, TALLOC_CTX *mem)
+{
+    if (xs_fail_save) return MAPISTORE_ERR_CONN_REFUSED;
+    strcpy(xs_saved, ((struct xs_obj *) msg)->subject);
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error xs_delete(void *folder, uint64_t mid, uint8_t flags)
+{
+    if (folder != &xs_src) return MAPISTORE_ERR_NOT_FOUND;
+    xs_deleted = mid; xs_deleted_after_save = xs_saved[0] != 0;
+    return MAPISTORE_SUCCESS;
+}
+
+static uint32_t xs_move(oc_emsmdb_session *session, struct mapi_handles *src, struct mapi_handles *dst, uint8_t copy)
+{
+    uint64_t mid = XS_MID;
+    struct EcDoRpc_MAPI_REQ req = { .opnum = op_MAPI_MoveCopyMessages, .handle_idx = 0 };
+    struct EcDoRpc_MAPI_REPL repl = {0};
+    uint32_t handles[2] = { src->handle, dst->handle };
+    uint16_t size = 0;
+    req.u.mapi_MoveCopyMessages.handle_idx = 1;
+    req.u.mapi_MoveCopyMessages.count = 1; req.u.mapi_MoveCopyMessages.message_id = &mid;
+    req.u.mapi_MoveCopyMessages.WantCopy = copy;
+    xs_saved[0] = 0; xs_deleted = 0; xs_deleted_after_save = false;
+    if (EcDoRpc_RopMoveCopyMessages(session, session->ctx, &req, &repl, handles, &size) != MAPI_E_SUCCESS) return 0xFFFFFFFF;
+    return repl.error_code;
+}
+
+static int test_move_across_stores_copies_then_deletes(void)
+{
+    struct mapistore_backend fake;
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct emsmdbp_object *mailbox, *src = NULL, *dst = NULL;
+    struct mapi_handles *sh, *dh;
+    uint64_t sfid = 0, dfid = 0;
+
+    memset(&fake, 0, sizeof fake);
+    CHECK(mapistore_backend_init_defaults(&fake) == MAPISTORE_SUCCESS);
+    fake.backend.name = "xsfake"; fake.backend.description = "test"; fake.backend.namespace = "xsfake://";
+    fake.backend.init = fake_backend_init; fake.backend.list_contexts = xs_contexts;
+    fake.backend.create_context = xs_create_context; fake.context.get_root_folder = xs_root_folder;
+    fake.folder.move_copy_messages = xs_move_copy; fake.folder.open_message = xs_open_message;
+    fake.folder.create_message = xs_create_message; fake.folder.delete_message = xs_delete;
+    fake.properties.get_available_properties = xs_available; fake.properties.get_properties = xs_props;
+    fake.properties.set_properties = xs_set_props; fake.message.get_message_data = xs_message_data;
+    fake.message.get_attachment_table = xs_attachments; fake.message.save = xs_save;
+    CHECK(mapistore_backend_register(&fake) == MAPISTORE_SUCCESS);
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
+    CHECK(openchangedb_get_fid(session->ctx->oc_ctx, "xsfake://src/", &sfid) == MAPI_E_SUCCESS && sfid);
+    CHECK(openchangedb_get_fid(session->ctx->oc_ctx, "xsfake://dst/", &dfid) == MAPI_E_SUCCESS && dfid);
+    mailbox = emsmdbp_object_mailbox_init(session, session->ctx, ORG_OU "alice-0001", true);
+    CHECK(mailbox && mapi_handles_add(session->ctx->handles_ctx, 0, &sh) == MAPI_E_SUCCESS);
+    CHECK(mapi_handles_add(session->ctx->handles_ctx, 0, &dh) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_object_open_folder(sh, session->ctx, mailbox, sfid, &src) == MAPISTORE_SUCCESS);
+    CHECK(emsmdbp_object_open_folder(dh, session->ctx, mailbox, dfid, &dst) == MAPISTORE_SUCCESS);
+    CHECK(mapi_handles_set_private_data(sh, src) == MAPI_E_SUCCESS && mapi_handles_set_private_data(dh, dst) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_get_contextID(src) != emsmdbp_get_contextID(dst));
+
+    /* the copy not saved: the meeting stays in the calendar and Outlook hears the move failed */
+    xs_fail_save = true;
+    CHECK(xs_move(session, sh, dh, 0) != MAPI_E_SUCCESS && xs_deleted == 0);
+    xs_fail_save = false;
+    /* a copy keeps the original */
+    CHECK(xs_move(session, sh, dh, 1) == MAPI_E_SUCCESS && strcmp(xs_saved, "Recusada") == 0 && xs_deleted == 0);
+    /* a move: copied with its properties, then deleted from its own store */
+    CHECK(xs_move(session, sh, dh, 0) == MAPI_E_SUCCESS && strcmp(xs_saved, "Recusada") == 0);
+    CHECK(xs_deleted == XS_MID && xs_deleted_after_save);
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) { fprintf(stderr, "usage: %s smb.conf\n", argv[0]); return 2; }
@@ -1979,7 +2127,7 @@ int main(int argc, char **argv)
         test_provision_backend_takes_over_drafts() || test_outbox_taken_over() ||
         test_fai_in_backend_root_kept_in_openchangedb() || test_unread_count_from_backend() || test_native_message_without_freebusy_subject_opens() ||
         test_connect_fails_closed() || test_connect_passes_credentials() || test_execute() || test_fid_for_mailbox_utf7() || test_ffi_folder_changed() || test_ffi_poll_changes() || test_notify_new_top_level_mailbox() ||
-        test_fasttransfer_exception_attachment() ||
+        test_fasttransfer_exception_attachment() || test_move_across_stores_copies_then_deletes() ||
         test_ffi_watch_params(argv[1])) return 1;  /* last: it leaves mapistore:imap_* options set */
     talloc_free(oc_root);
     printf("oc_emsmdb null handles, directory connect checks and bounded execute: OK\n");
