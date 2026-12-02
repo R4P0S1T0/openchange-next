@@ -141,6 +141,9 @@ struct dav_message {
 	struct dav_exc_write	*exc_w;
 	size_t			nexc_w;
 	uint32_t		nnew_att;
+	/* the recipients Outlook gave a message not saved yet (online answer: CopyTo of the meeting) */
+	struct dav_cal_attendee	*rcpt;
+	size_t			nrcpt;
 };
 
 struct dav_attachment {

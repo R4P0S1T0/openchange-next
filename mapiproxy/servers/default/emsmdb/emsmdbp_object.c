@@ -1201,10 +1201,13 @@ static inline int emsmdbp_copy_message_recipients_mapistore(struct emsmdbp_conte
 			msg_data->recipients[i].data = new_data;
 		}
 		msg_data->columns = new_columns;
+	}
 
-		/* Copy data into dest message */
-		ret = mapistore_message_modify_recipients(emsmdbp_ctx->mstore_ctx, contextID, dest_object->backend_object, msg_data->columns, msg_data->recipients_count, msg_data->recipients);
-		OPENCHANGE_RETVAL_IF(ret != MAPISTORE_SUCCESS, mapistore_error_to_mapi(ret), mem_ctx);
+	/* Copy data into dest message (also when the columns already lead with name and address); a backend
+	   without recipients keeps the copy's other properties */
+	if (msg_data->recipients_count > 0) {
+		ret = mapistore_message_modify_recipients(emsmdbp_ctx->mstore_ctx, emsmdbp_get_contextID(dest_object), dest_object->backend_object, msg_data->columns, msg_data->recipients_count, msg_data->recipients);
+		OPENCHANGE_RETVAL_IF(ret != MAPISTORE_SUCCESS && ret != MAPISTORE_ERR_NOT_IMPLEMENTED, mapistore_error_to_mapi(ret), mem_ctx);
 	}
 
 	talloc_free(mem_ctx);
