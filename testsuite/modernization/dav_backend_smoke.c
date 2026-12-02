@@ -4615,11 +4615,22 @@ static int test_cal_online_answer_create_first(void)
     CHECK(cal_stored_with("UID:conv-2\r\n", &count) && count == 1 && (body = cal_stored("conv-2.ics")));
     CHECK(strstr(body, "ORGANIZER;CN=Bruno:mailto:bruno@example.invalid\r\n") && strstr(body, "PARTSTAT=TENTATIVE"));
     CHECK(cal_mid(f2, "Convite 2") == mid2);
+    /* Outlook still holds its copy until it deletes it: the old MID opens, in both contexts */
+    {
+        void *old;
+        CHECK(B.folder.open_message(f2, root, mid, false, &old) == MAPISTORE_SUCCESS);
+        CHECK(B.folder.open_message(f, root, mid, false, &old) == MAPISTORE_SUCCESS);
+    }
     /* the old copy's delete, from the other context and from this one: the meeting stays */
     CHECK(B.folder.delete_message(f, mid, 0) == MAPISTORE_SUCCESS);
     CHECK(B.folder.delete_message(f2, mid, 0) == MAPISTORE_SUCCESS);
     CHECK(cal_stored_with("UID:conv-2\r\n", &count) && count == 1 && (body = cal_stored("conv-2.ics")) && strstr(body, "PARTSTAT=TENTATIVE"));
     CHECK(cal_mid(f, "Convite 2") == mid2);
+    {
+        void *gone;
+        CHECK(B.folder.open_message(f2, root, mid, false, &gone) == MAPISTORE_ERR_NOT_FOUND);
+        CHECK(B.folder.open_message(f2, root, mid2, false, &gone) == MAPISTORE_SUCCESS);
+    }
     backend_down();
     return 0;
 }

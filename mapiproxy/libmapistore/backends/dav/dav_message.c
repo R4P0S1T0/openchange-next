@@ -271,7 +271,7 @@ static enum mapistore_error open_message(void *folder, TALLOC_CTX *mem_ctx, uint
 	if (!(it = dav_item_by_mid(ctx, mid))) {
 		ret = dav_context_resync(ctx);
 		if (ret != MAPISTORE_SUCCESS) return ret;
-		if (!(it = dav_item_by_mid(ctx, mid))) return MAPISTORE_ERR_NOT_FOUND;
+		if (!(it = dav_item_by_mid(ctx, mid)) && !(it = dav_item_by_alias(ctx, mid))) return MAPISTORE_ERR_NOT_FOUND;
 	}
 	if (!it->card && !it->ical) {
 		h = dav_context_http(ctx, ctx);

@@ -453,6 +453,8 @@ static enum mapistore_error mysql_record_add(struct indexing_context *ictx,
 	  MAPISTORE_ERR_INVALID_PARAMETER in case other parameters are not valid
 	  MAPISTORE_ERR_DATABASE_OPS in case of MySQL error
  */
+static enum mapistore_error mysql_record_get_uri(struct indexing_context *, const char *, TALLOC_CTX *, uint64_t, char **, bool *);
+
 static enum mapistore_error mysql_record_update(struct indexing_context *ictx,
 						const char *username,
 						uint64_t fmid,
@@ -472,6 +474,17 @@ static enum mapistore_error mysql_record_update(struct indexing_context *ictx,
 
 	mem_ctx = talloc_new(NULL);
 	MAPISTORE_RETVAL_IF(!mem_ctx, MAPISTORE_ERR_NO_MEMORY, NULL);
+
+	/* the cache maps a URI to its fmid: the fmid's old URI must not keep naming it (get_fmid reads the cache first) */
+	{
+		char	*old_uri = NULL;
+		bool	soft;
+
+		if (mysql_record_get_uri(ictx, username, mem_ctx, fmid, &old_uri, &soft) == MAPISTORE_SUCCESS && old_uri &&
+		    strcmp(old_uri, mapistore_URI) != 0) {
+			_memcached_delete_record(ictx, old_uri);
+		}
+	}
 
 	escaped_mapistore_URI = _sql(mem_ctx, mapistore_URI);
 	escaped_username = _sql(mem_ctx, username);
