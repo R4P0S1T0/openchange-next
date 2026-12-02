@@ -631,7 +631,13 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopDeleteMessages(TALLOC_CTX *mem_ctx,
 	uint32_t		contextID;
 	int 			i;
 
-	OC_DEBUG(4, "exchange_emsmdb: [OXCFOLD] DeleteMessage (0x1e)\n");
+	/* RopHardDeleteMessages (0x91): the same request and reply, deleting permanently (Outlook online, when it
+	   replaces a meeting with its answered copy) */
+	bool			hard = mapi_req && mapi_req->opnum == op_MAPI_HardDeleteMessages;
+	uint16_t		count;
+	uint64_t		*ids;
+
+	OC_DEBUG(4, "exchange_emsmdb: [OXCFOLD] %sDeleteMessages\n", hard ? "Hard" : "");
 
 	/* Sanity checks */
 	OPENCHANGE_RETVAL_IF(!emsmdbp_ctx, MAPI_E_NOT_INITIALIZED, NULL);
@@ -642,7 +648,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopDeleteMessages(TALLOC_CTX *mem_ctx,
 
 	mapi_repl->opnum = mapi_req->opnum;
 	mapi_repl->error_code = MAPI_E_SUCCESS;
-	mapi_repl->u.mapi_DeleteMessages.PartialCompletion = false;
+	mapi_repl->u.mapi_DeleteMessages.PartialCompletion = false;	/* HardDeleteMessages_repl: the same layout */
+	count = hard ? mapi_req->u.mapi_HardDeleteMessages.MessageIdCount : mapi_req->u.mapi_DeleteMessages.cn_ids;
+	ids = hard ? mapi_req->u.mapi_HardDeleteMessages.MessageIds : mapi_req->u.mapi_DeleteMessages.message_ids;
 
 	parent_folder_handle = handles[mapi_req->handle_idx];
 	retval = mapi_handles_search(emsmdbp_ctx->handles_ctx, parent_folder_handle, &parent_folder);
@@ -666,11 +674,11 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopDeleteMessages(TALLOC_CTX *mem_ctx,
 
 	contextID = emsmdbp_get_contextID(parent_object);
 	owner = emsmdbp_get_owner(parent_object);
-	for (i = 0; i < mapi_req->u.mapi_DeleteMessages.cn_ids; ++i) {
+	for (i = 0; i < count; ++i) {
 		int ret;
-		uint64_t mid = mapi_req->u.mapi_DeleteMessages.message_ids[i];
+		uint64_t mid = ids[i];
 		OC_DEBUG(0, "MID %i to delete: 0x%.16"PRIx64"\n", i, mid);
-		ret = emsmdbp_folder_delete_message(emsmdbp_ctx, parent_object, mid, MAPISTORE_SOFT_DELETE);
+		ret = emsmdbp_folder_delete_message(emsmdbp_ctx, parent_object, mid, hard ? MAPISTORE_PERMANENT_DELETE : MAPISTORE_SOFT_DELETE);
 		if (ret != MAPISTORE_SUCCESS && ret != MAPISTORE_ERR_NOT_FOUND) {
 			if (ret == MAPISTORE_ERR_DENIED) {
 				mapi_repl->error_code = MAPI_E_NO_ACCESS;
@@ -681,6 +689,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopDeleteMessages(TALLOC_CTX *mem_ctx,
 			goto delete_message_response;
 		}
 
+		/* soft in the indexing either way: ICS still reports the deletion to the user's other clients */
 		ret = mapistore_indexing_record_del_mid(emsmdbp_ctx->mstore_ctx, contextID, owner, mid, MAPISTORE_SOFT_DELETE);
 		if (ret != MAPISTORE_SUCCESS) {
 			mapi_repl->error_code = MAPI_E_CALL_FAILED;
