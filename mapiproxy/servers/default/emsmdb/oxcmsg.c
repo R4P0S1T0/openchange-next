@@ -1180,7 +1180,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopGetMessageStatus(TALLOC_CTX *mem_ctx,
 	struct emsmdbp_object	*folder_object = NULL;
 	void			*folder_private_data;
 
-	OC_DEBUG(4, "exchange_emsmdb: [OXCMSG] GetMessageStatus (0x1c)\n");
+	OC_DEBUG(4, "exchange_emsmdb: [OXCMSG] GetMessageStatus (0x1f)\n");
 
 	/* Sanity checks */
 	OPENCHANGE_RETVAL_IF(!emsmdbp_ctx, MAPI_E_NOT_INITIALIZED, NULL);
@@ -1189,7 +1189,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopGetMessageStatus(TALLOC_CTX *mem_ctx,
 	OPENCHANGE_RETVAL_IF(!handles, MAPI_E_INVALID_PARAMETER, NULL);
 	OPENCHANGE_RETVAL_IF(!size, MAPI_E_INVALID_PARAMETER, NULL);
 
-	mapi_repl->opnum = mapi_req->opnum;
+	/* MS-OXCROPS: the response's RopId is RopSetMessageStatus' (0x20), with the same layout; Outlook online
+	   aborts a meeting answer with E_UNEXPECTED on 0x1F (its ETL log, lab) */
+	mapi_repl->opnum = op_MAPI_SetMessageStatus;
 	mapi_repl->error_code = MAPI_E_SUCCESS;
 	mapi_repl->handle_idx = mapi_req->handle_idx;
 
@@ -1222,7 +1224,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopGetMessageStatus(TALLOC_CTX *mem_ctx,
 		break;
 	case true:
 		/* TODO: Retrieve the PidTagMessageStatus property from the message */
-		mapi_repl->u.mapi_GetMessageStatus.MessageStatusFlags = 0x0;
+		mapi_repl->u.mapi_SetMessageStatus.ulOldStatus = 0x0;
 		break;
 	}
 

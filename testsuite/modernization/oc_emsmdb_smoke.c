@@ -476,6 +476,22 @@ static int test_address_types_locale_fallback(void)
     return 0;
 }
 
+/* RopGetMessageStatus answers with RopId 0x20 (MS-OXCROPS; Outlook online aborts on 0x1F with E_UNEXPECTED). */
+static int test_get_message_status_reply_ropid(void)
+{
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct EcDoRpc_MAPI_REQ req = { .opnum = op_MAPI_GetMessageStatus };
+    struct EcDoRpc_MAPI_REPL repl = {0};
+    uint32_t handles[1] = { 0xdeadbeef };	/* no such handle: the error reply carries the RopId too */
+    uint16_t size = 0;
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK(EcDoRpc_RopGetMessageStatus(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.opnum == op_MAPI_SetMessageStatus && repl.error_code != MAPI_E_SUCCESS);
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
 /* A backend offering only the mail role: it must take over the native Inbox, keeping its folder ID. */
 static enum mapistore_error fake_list_contexts(const char *user, struct indexing_context *ictx, TALLOC_CTX *mem,
                                                struct mapistore_contexts_list **list)
@@ -1259,6 +1275,32 @@ static enum mapistore_error unread_props(void *obj, TALLOC_CTX *mem, uint16_t n,
     return MAPISTORE_SUCCESS;
 }
 
+static uint64_t deleted_mid;
+static uint8_t deleted_flags;
+static enum mapistore_error record_delete(void *folder, uint64_t mid, uint8_t flags)
+{
+    deleted_mid = mid; deleted_flags = flags;
+    return MAPISTORE_SUCCESS;
+}
+
+/* RopDeleteMessages soft-deletes; RopHardDeleteMessages (Outlook online replacing an answered meeting) deletes for good. */
+static int delete_messages(oc_emsmdb_session *session, struct mapi_handles *fh, uint8_t opnum, uint64_t mid)
+{
+    struct EcDoRpc_MAPI_REQ req = { .opnum = opnum };
+    struct EcDoRpc_MAPI_REPL repl = {0};
+    uint32_t handles[1] = { fh->handle };
+    uint16_t size = 0;
+    if (opnum == op_MAPI_HardDeleteMessages) {
+        req.u.mapi_HardDeleteMessages.MessageIdCount = 1; req.u.mapi_HardDeleteMessages.MessageIds = &mid;
+    } else {
+        req.u.mapi_DeleteMessages.cn_ids = 1; req.u.mapi_DeleteMessages.message_ids = &mid;
+    }
+    deleted_mid = 0; deleted_flags = 0;
+    CHECK(EcDoRpc_RopDeleteMessages(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.error_code == MAPI_E_SUCCESS && repl.opnum == opnum && deleted_mid == mid);
+    return 0;
+}
+
 static int test_unread_count_from_backend(void)
 {
     struct mapistore_backend fake;
@@ -1277,6 +1319,7 @@ static int test_unread_count_from_backend(void)
     fake.backend.init = fake_backend_init; fake.backend.list_contexts = trash_contexts;
     fake.backend.create_context = fai_create_context; fake.context.get_root_folder = fai_root_folder;
     fake.properties.get_properties = unread_props;
+    fake.folder.delete_message = record_delete;
     CHECK(mapistore_backend_register(&fake) == MAPISTORE_SUCCESS);
     CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
     CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
@@ -1287,6 +1330,11 @@ static int test_unread_count_from_backend(void)
     CHECK(emsmdbp_is_mapistore(trash));
     v = emsmdbp_object_get_properties(session, session->ctx, trash, &props, &rv);
     CHECK(v && rv && rv[0] == MAPI_E_SUCCESS && v[0] && *(uint32_t *) v[0] == 7);
+    CHECK(mapi_handles_set_private_data(fh, trash) == MAPI_E_SUCCESS);
+    if (delete_messages(session, fh, op_MAPI_DeleteMessages, 0x1234000000000001ULL)) return 1;
+    CHECK(deleted_flags == MAPISTORE_SOFT_DELETE);
+    if (delete_messages(session, fh, op_MAPI_HardDeleteMessages, 0x1235000000000001ULL)) return 1;
+    CHECK(deleted_flags == MAPISTORE_PERMANENT_DELETE);
     oc_emsmdb_disconnect(session);
     return 0;
 }
@@ -1925,6 +1973,7 @@ int main(int argc, char **argv)
         test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_table_cursor_end_and_backward() || test_table_instance_props() || test_import_hierarchy_change_without_class() ||
         test_notify_row_modified() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
         test_address_types_locale_fallback() ||
+        test_get_message_status_reply_ropid() ||
         test_logon_private_mailbox() || test_logon_other_users_dn() ||
         test_provision_backend_takes_over_inbox() || test_provision_fallback_after_native() || test_provision_store_down_keeps_folders() ||
         test_provision_backend_takes_over_drafts() || test_outbox_taken_over() ||

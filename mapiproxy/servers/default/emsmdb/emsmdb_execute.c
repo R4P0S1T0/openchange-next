@@ -667,7 +667,12 @@ enum MAPISTATUS EcDoRpc_process_transaction(TALLOC_CTX *mem_ctx,
 		/* op_MAPI_SetSyncNotificationGuid: 0x88 */
 		/* op_MAPI_FreeBookmark: 0x89 */
 		/* op_MAPI_WriteAndCommitStream: 0x90 */
-		/* op_MAPI_HardDeleteMessages: 0x91 */
+		case op_MAPI_HardDeleteMessages: /* 0x91 */
+			retval = EcDoRpc_RopDeleteMessages(mem_ctx, emsmdbp_ctx,
+							   &(mapi_request->mapi_req[i]),
+							   &(mapi_response->mapi_repl[idx]),
+							   mapi_response->handles, &size);
+			break;
 		/* op_MAPI_HardDeleteMessagesAndSubfolders: 0x92 */
 		case op_MAPI_SetLocalReplicaMidsetDeleted: /* 0x93 */
 			retval = EcDoRpc_RopSetLocalReplicaMidsetDeleted(mem_ctx, emsmdbp_ctx,
