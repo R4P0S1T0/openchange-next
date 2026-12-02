@@ -821,7 +821,7 @@ check-imap-backend: libmapistore $(MAPISTORE_IMAP_SO) bin/imap-backend-test
 #################################################################
 # Optional CardDAV contacts mapistore backend (M6, libcurl + expat; ./configure --enable-mapistore-dav)
 #################################################################
-MAPISTORE_DAV_OBJS = mapiproxy/libmapistore/backends/dav/mapistore_dav.po mapiproxy/libmapistore/backends/dav/dav_vcard.po mapiproxy/libmapistore/backends/dav/dav_map.po mapiproxy/libmapistore/backends/dav/dav_http.po mapiproxy/libmapistore/backends/dav/dav_cred.po mapiproxy/libmapistore/backends/dav/dav_fpstore.po mapiproxy/libmapistore/backends/dav/dav_folder.po mapiproxy/libmapistore/backends/dav/dav_message.po mapiproxy/libmapistore/backends/dav/dav_merge.po
+MAPISTORE_DAV_OBJS = mapiproxy/libmapistore/backends/dav/mapistore_dav.po mapiproxy/libmapistore/backends/dav/dav_vcard.po mapiproxy/libmapistore/backends/dav/dav_ical.po mapiproxy/libmapistore/backends/dav/dav_tz.po mapiproxy/libmapistore/backends/dav/dav_tzmap.po mapiproxy/libmapistore/backends/dav/dav_recur.po mapiproxy/libmapistore/backends/dav/dav_cal.po mapiproxy/libmapistore/backends/dav/dav_map.po mapiproxy/libmapistore/backends/dav/dav_http.po mapiproxy/libmapistore/backends/dav/dav_cred.po mapiproxy/libmapistore/backends/dav/dav_fpstore.po mapiproxy/libmapistore/backends/dav/dav_folder.po mapiproxy/libmapistore/backends/dav/dav_message.po mapiproxy/libmapistore/backends/dav/dav_merge.po
 MAPISTORE_DAV_SO = mapiproxy/libmapistore/backends/mapistore_dav.$(SHLIBEXT)
 
 $(MAPISTORE_DAV_OBJS): CFLAGS += $(DAV_CFLAGS) $(MYSQL_CFLAGS)
@@ -871,6 +871,7 @@ mapiproxy/libmapistore.$(SHLIBEXT).$(PACKAGE_VERSION):  mapiproxy/libmapistore/m
 							mapiproxy/libmapistore/mapistore_processing.po			\
 							mapiproxy/libmapistore/mapistore_backend.po			\
 							mapiproxy/libmapistore/mapistore_backend_defaults.po		\
+							mapiproxy/libmapistore/mapistore_restriction.po			\
 							mapiproxy/libmapistore/mapistore_tdb_wrap.po			\
 							mapiproxy/libmapistore/mapistore_indexing.po			\
 							mapiproxy/libmapistore/mapistore_changes.po			\
@@ -1649,7 +1650,7 @@ check-oc-emsmdb: setup/mapistore/mapistore_namedprops.ldif libmapi libmapiproxy 
 	PYTHONPATH=python python3 testsuite/modernization/oc_emsmdb_openchangedb.py $(OC_EMSMDB_TEST)/private/openchange.ldb > /dev/null
 	LD_LIBRARY_PATH=.:mapiproxy:mapiproxy/servers:$(LD_LIBRARY_PATH) ./bin/oc-emsmdb $(OC_EMSMDB_TEST)/smb.conf
 
-bin/oc-emsmdb: testsuite/modernization/oc_emsmdb_smoke.c mapiproxy/servers/default/emsmdb/oc_emsmdb.c mapiproxy/servers/default/emsmdb/oc_emsmdb.h mapiproxy/servers/default/emsmdb/dcesrv_exchange_emsmdb.h mapiproxy/servers/default/emsmdb/emsmdbp_identity.h mapiproxy/servers/liboc_emsmdb.$(SHLIBEXT)
+bin/oc-emsmdb: testsuite/modernization/oc_emsmdb_smoke.c mapiproxy/servers/default/emsmdb/oc_emsmdb.c mapiproxy/servers/default/emsmdb/oxcfxics.c mapiproxy/servers/default/emsmdb/oc_emsmdb.h mapiproxy/servers/default/emsmdb/dcesrv_exchange_emsmdb.h mapiproxy/servers/default/emsmdb/emsmdbp_identity.h mapiproxy/servers/liboc_emsmdb.$(SHLIBEXT)
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS) -Wl,--wrap=emsmdbp_init mapiproxy/servers/liboc_emsmdb.$(SHLIBEXT) $(EMSMDB_PROVIDER_LIBS) $(LIBS) $(SAMBASERVER_LIBS)
 

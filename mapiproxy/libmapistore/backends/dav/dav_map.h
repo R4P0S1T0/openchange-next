@@ -54,6 +54,15 @@ struct dav_member {
 };
 
 enum mapistore_error dav_named_tags_resolve(struct namedprops_context *, struct dav_named_tags *);
+/* Shared with the calendar: one named property's full tag (mapped id << 16 | type), created when missing. */
+enum mapistore_error dav_map_nameid(struct namedprops_context *, struct MAPINAMEID, uint16_t type, uint32_t *tag);
+/* Helpers for props_to_fields: the property as UTF-8 (STRING8 and UNICODE; *tag as UNICODE), CRLF as LF
+   and trimmed (NULL when empty), the row's value of a tag. */
+const char *dav_prop_string(const struct SPropValue *, uint32_t *tag);
+char *dav_text_clean(TALLOC_CTX *, const char *);
+const struct SPropValue *dav_prop_find(const struct SRow *, uint32_t tag);
+/* A one-off EntryID (MS-OXCDATA 2.2.5.1) for name and SMTP address; NULL without an address. */
+struct Binary_r *dav_one_off(TALLOC_CTX *, const char *name, const char *email);
 
 /* Normalized value (NULL when absent or empty). ADR: the 7 components, each still
    vCard-escaped so the "\n" separator is unambiguous, extended address always empty. */

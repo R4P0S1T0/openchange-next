@@ -37,7 +37,7 @@ static char *dupn(TALLOC_CTX *mem, const char *s, size_t n)
 }
 
 /* Parses one unfolded line into l; raw is the physical (folded) text. */
-static void parse_line(TALLOC_CTX *mem, struct dav_line *l, const char *u, size_t n, const char *raw, size_t rawlen)
+void dav_line_parse(TALLOC_CTX *mem, struct dav_line *l, const char *u, size_t n, const char *raw, size_t rawlen)
 {
 	size_t i = 0, start, nm;
 	bool quoted = false;
@@ -109,7 +109,7 @@ struct dav_card *dav_card_parse(TALLOC_CTX *mem, const char *text, size_t len)
 			} else {
 				c->lines = talloc_realloc(c, c->lines, struct dav_line, c->nlines + 1);
 				if (!c->lines) { ok = false; break; }
-				parse_line(c, &c->lines[c->nlines++], un, unlen, rw, rwlen);
+				dav_line_parse(c, &c->lines[c->nlines++], un, unlen, rw, rwlen);
 			}
 			talloc_free(un); talloc_free(rw);
 			un = rw = NULL; unlen = rwlen = 0;
@@ -170,24 +170,29 @@ static char *append_folded(TALLOC_CTX *mem, char *out, const char *s)
 	return out;
 }
 
+/* Appends one line to out: verbatim when untouched, else rebuilt and folded. NULL on failure (out freed). */
+char *dav_line_render(TALLOC_CTX *mem, char *out, const struct dav_line *l)
+{
+	size_t k;
+	char *s;
+
+	if (!out) return NULL;
+	if (!l->touched) return talloc_asprintf_append_buffer(out, "%s\r\n", l->raw);
+	s = talloc_asprintf(mem, "%s%s%s", l->group ? l->group : "", l->group ? "." : "", l->name);
+	for (k = 0; s && k < l->nparams; k++) s = talloc_asprintf_append_buffer(s, ";%s", l->params[k]);
+	if (s) s = talloc_asprintf_append_buffer(s, ":%s", l->value);
+	if (!s) { talloc_free(out); return NULL; }
+	out = append_folded(mem, out, s);
+	talloc_free(s);
+	return out;
+}
+
 char *dav_card_render(TALLOC_CTX *mem, const struct dav_card *c)
 {
 	char *out = talloc_asprintf(mem, "BEGIN:%s\r\n", c->kind);
-	size_t i, k;
+	size_t i;
 
-	for (i = 0; out && i < c->nlines; i++) {
-		const struct dav_line *l = &c->lines[i];
-		if (!l->touched) {
-			out = talloc_asprintf_append_buffer(out, "%s\r\n", l->raw);
-		} else {
-			char *s = talloc_asprintf(mem, "%s%s%s", l->group ? l->group : "", l->group ? "." : "", l->name);
-			for (k = 0; s && k < l->nparams; k++) s = talloc_asprintf_append_buffer(s, ";%s", l->params[k]);
-			if (s) s = talloc_asprintf_append_buffer(s, ":%s", l->value);
-			if (!s) { talloc_free(out); return NULL; }
-			out = append_folded(mem, out, s);
-			talloc_free(s);
-		}
-	}
+	for (i = 0; out && i < c->nlines; i++) out = dav_line_render(mem, out, &c->lines[i]);
 	if (out) out = talloc_asprintf_append_buffer(out, "END:%s\r\n", c->kind);
 	return out;
 }

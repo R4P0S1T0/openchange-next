@@ -18,8 +18,9 @@
 
 struct dav_fpstore;
 
-/* HMAC-SHA-256 over field_id || 0x00 || value (absent: field_id || 0x01), first 8 bytes big-endian. */
-uint64_t dav_fp(const uint8_t *key, size_t key_len, enum dav_field, const char *value);
+/* field_id: an enum dav_field (contacts) or 0x100 + enum dav_cfield (calendar).
+   HMAC-SHA-256 over field_id || 0x00 || value (absent: field_id || 0x01), first 8 bytes big-endian. */
+uint64_t dav_fp(const uint8_t *key, size_t key_len, unsigned field_id, const char *value);
 /* Every field's fingerprint of a card. */
 void dav_fp_card(const uint8_t *key, size_t key_len, const struct dav_card *, uint64_t fp[DAV_F_COUNT]);
 
@@ -32,7 +33,10 @@ enum mapistore_error dav_fp_get(struct dav_fpstore *, TALLOC_CTX *, const char *
 				uint64_t fp[DAV_F_COUNT], char **etag);
 enum mapistore_error dav_fp_put(struct dav_fpstore *, const char *user, const char *href,
 				const uint64_t fp[DAV_F_COUNT], const char *etag);
+/* Also removes the item's override rows ("<href>#YYYYMMDDTHHMMSSZ"). */
 enum mapistore_error dav_fp_delete(struct dav_fpstore *, const char *user, const char *href);
+/* Only the override rows of the event at href. */
+enum mapistore_error dav_fp_delete_overrides(struct dav_fpstore *, const char *user, const char *href);
 /* The item is gone: its row stays as a tombstone (see dav_fp_prune) so every client of the user learns it. */
 enum mapistore_error dav_fp_tombstone(struct dav_fpstore *, const char *user, const char *href);
 
@@ -46,7 +50,8 @@ enum mapistore_error dav_fp_version_get(struct dav_fpstore *, TALLOC_CTX *, cons
 					const struct Binary_r *pcl, uint64_t fp[DAV_F_COUNT], char **etag);
 /* The book's items with a row that are not in live: *gone (in mem_ctx) lists their hrefs, items a client
    of the user was given that no longer exist. Their rows stay as tombstones (reported on every full
-   listing, so each client learns the deletion) until the href is listed again. */
+   listing, so each client learns the deletion) until the href is listed again. An event's override rows
+   ("<href>#YYYYMMDDTHHMMSSZ", the RECURRENCE-ID in UTC) go with their event, and are never listed as gone. */
 enum mapistore_error dav_fp_prune(struct dav_fpstore *, const char *user, const char *book_href, char **live, size_t n,
 				  TALLOC_CTX *, char ***gone, size_t *ngone);
 

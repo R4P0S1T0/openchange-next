@@ -47,21 +47,28 @@ struct dav_fpstore {
 	struct fp_version	*versions;
 };
 
-uint64_t dav_fp(const uint8_t *key, size_t key_len, enum dav_field f, const char *value)
+uint64_t dav_fp(const uint8_t *key, size_t key_len, unsigned field_id, const char *value)
 {
-	size_t		len = value ? strlen(value) : 0;
-	uint8_t		*msg = malloc(len + 2), digest[32];
+	size_t		len = value ? strlen(value) : 0, hl = field_id > 0xFF ? 3 : 1;
+	uint8_t		*msg = malloc(len + hl + 1), digest[32];
 	uint64_t	fp = 0;
 	int		i;
 
 	if (!msg) return 0;
-	msg[0] = (uint8_t) f;
-	msg[1] = value ? 0x00 : 0x01;
-	if (len) memcpy(msg + 2, value, len);
-	if (gnutls_hmac_fast(GNUTLS_MAC_SHA256, key, key_len, msg, len + 2, digest) == 0) {
+	/* contacts ids (< 0x100) are one byte, as always; calendar ids (0x100 + field) get an 0xFF marker */
+	if (hl == 1) {
+		msg[0] = (uint8_t) field_id;
+	} else {
+		msg[0] = 0xFF;
+		msg[1] = (uint8_t)(field_id >> 8);
+		msg[2] = (uint8_t) field_id;
+	}
+	msg[hl] = value ? 0x00 : 0x01;
+	if (len) memcpy(msg + hl + 1, value, len);
+	if (gnutls_hmac_fast(GNUTLS_MAC_SHA256, key, key_len, msg, len + hl + 1, digest) == 0) {
 		for (i = 0; i < 8; i++) fp = (fp << 8) | digest[i];
 	}
-	explicit_bzero(msg, len + 2);
+	explicit_bzero(msg, len + hl + 1);
 	free(msg);
 	return fp;
 }
@@ -216,6 +223,39 @@ enum mapistore_error dav_fp_put(struct dav_fpstore *s, const char *user, const c
 	return ret;
 }
 
+static size_t override_base(const char *href);
+
+enum mapistore_error dav_fp_delete_overrides(struct dav_fpstore *s, const char *user, const char *href)
+{
+	TALLOC_CTX		*tmp;
+	const char		*eu, *eh;
+	char			*sql;
+	struct fp_row		*r, *next;
+	enum mapistore_error	ret;
+	size_t			n;
+
+	if (!s || !user || !href) return MAPISTORE_ERR_INVALID_PARAMETER;
+	if (!s->conn) {
+		n = strlen(href);
+		for (r = s->rows; r; r = next) {
+			next = r->next;
+			if (strcmp(r->user, user) || override_base(r->href) != n || strncmp(r->href, href, n)) continue;
+			DLIST_REMOVE(s->rows, r);
+			talloc_free(r);
+		}
+		return MAPISTORE_SUCCESS;
+	}
+	tmp = talloc_new(NULL);
+	eu = tmp ? _sql(tmp, user) : NULL;
+	eh = tmp ? _sql(tmp, href) : NULL;
+	/* exactly "<href>#YYYYMMDDTHHMMSSZ": an item named "<href>#..." is not one */
+	sql = eu && eh ? talloc_asprintf(tmp, "DELETE FROM " FP_TABLE " WHERE user = '%s' AND LEFT(href, CHAR_LENGTH('%s')) = '%s' "
+					 "AND SUBSTRING(href, CHAR_LENGTH('%s') + 1) REGEXP '^#[0-9]{8}T[0-9]{6}Z$'", eu, eh, eh, eh) : NULL;
+	ret = !sql ? MAPISTORE_ERR_NO_MEMORY : execute_query(s->conn, sql) == MYSQL_SUCCESS ? MAPISTORE_SUCCESS : MAPISTORE_ERR_DATABASE_OPS;
+	talloc_free(tmp);
+	return ret;
+}
+
 enum mapistore_error dav_fp_delete(struct dav_fpstore *s, const char *user, const char *href)
 {
 	TALLOC_CTX		*tmp;
@@ -238,7 +278,7 @@ enum mapistore_error dav_fp_delete(struct dav_fpstore *s, const char *user, cons
 			DLIST_REMOVE(s->versions, v);
 			talloc_free(v);
 		}
-		return MAPISTORE_SUCCESS;
+		return dav_fp_delete_overrides(s, user, href);
 	}
 	tmp = talloc_new(NULL);
 	eu = tmp ? _sql(tmp, user) : NULL;
@@ -250,21 +290,39 @@ enum mapistore_error dav_fp_delete(struct dav_fpstore *s, const char *user, cons
 		ret = !sql ? MAPISTORE_ERR_NO_MEMORY : execute_query(s->conn, sql) == MYSQL_SUCCESS ? MAPISTORE_SUCCESS : MAPISTORE_ERR_DATABASE_OPS;
 	}
 	talloc_free(tmp);
-	return ret;
+	return ret == MAPISTORE_SUCCESS ? dav_fp_delete_overrides(s, user, href) : ret;
 }
 
-enum { NOT_MEMBER, LIVE, GONE };
+enum { NOT_MEMBER, LIVE, GONE, PART_GONE };
 
-/* Where href (normalized) stands for book (normalized, no trailing '/') and its live hrefs. */
+/* The length of the event href of an override row ("<href>#YYYYMMDDTHHMMSSZ"), or 0 for any other href. */
+static size_t override_base(const char *href)
+{
+	const char	*h = strrchr(href, '#');
+	size_t		i;
+
+	if (!h || strlen(h + 1) != 16 || h[9] != 'T' || h[16] != 'Z') return 0;
+	for (i = 1; i < 16; i++) {
+		if (i != 9 && (h[i] < '0' || h[i] > '9')) return 0;
+	}
+	return (size_t) (h - href);
+}
+
+/* Where href (normalized) stands for book (normalized, no trailing '/') and its live hrefs. An event's override
+   row is PART_GONE with its event, else left alone; a live href is LIVE whatever it holds (a decoded %23). */
 static int classify(const char *book, const char *href, char **live, size_t n)
 {
-	size_t bl = strlen(book), i;
+	size_t bl = strlen(book), hl, i;
 
 	if (strncmp(href, book, bl) != 0 || href[bl] != '/') return NOT_MEMBER;
 	for (i = 0; i < n; i++) {
 		if (strcmp(live[i], href) == 0) return LIVE;
 	}
-	return GONE;
+	if (!(hl = override_base(href))) return GONE;
+	for (i = 0; i < n; i++) {
+		if (strncmp(live[i], href, hl) == 0 && live[i][hl] == '\0') return NOT_MEMBER;
+	}
+	return PART_GONE;
 }
 
 static bool href_add(TALLOC_CTX *mem_ctx, char ***list, size_t *k, const char *href)
@@ -453,7 +511,7 @@ enum mapistore_error dav_fp_prune(struct dav_fpstore *s, const char *user, const
 			if (where == GONE) {
 				TALLOC_FREE(r->etag);
 				if (!href_add(mem_ctx, &gone, &k, r->href)) ret = MAPISTORE_ERR_NO_MEMORY;
-			} else if (where == LIVE && !r->etag && !href_add(tmp, &drop, &ndrop, r->href)) {
+			} else if (((where == LIVE && !r->etag) || where == PART_GONE) && !href_add(tmp, &drop, &ndrop, r->href)) {
 				ret = MAPISTORE_ERR_NO_MEMORY;
 			}
 		}
@@ -468,7 +526,7 @@ enum mapistore_error dav_fp_prune(struct dav_fpstore *s, const char *user, const
 				if (!row[0]) continue;
 				where = classify(book_href, row[0], live, n);
 				if ((where == GONE && (!href_add(mem_ctx, &gone, &k, row[0]) || (!dead && !href_add(tmp, &mark, &nmark, row[0])))) ||
-				    (where == LIVE && dead && !href_add(tmp, &drop, &ndrop, row[0]))) {
+				    (((where == LIVE && dead) || where == PART_GONE) && !href_add(tmp, &drop, &ndrop, row[0]))) {
 					ret = MAPISTORE_ERR_NO_MEMORY;
 				}
 			}

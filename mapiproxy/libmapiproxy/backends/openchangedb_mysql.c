@@ -3151,6 +3151,8 @@ static const char *_table_fetch_message_attribute(MYSQL *conn,
 		char		*sql;
 
 		attr = openchangedb_property_get_attribute(proptag);
+		/* stored under this name by message_set_properties: Outlook's own tags (its configuration messages) */
+		if (!attr) attr = _unknown_property(table->res, proptag);
 		if (!attr) return NULL;
 		sql = talloc_asprintf(NULL,
 			"SELECT mp.value FROM messages_properties mp "
@@ -3188,6 +3190,7 @@ static const char *_table_fetch_folder_attribute(MYSQL *conn,
 		char		*sql;
 
 		attr = openchangedb_property_get_attribute(proptag);
+		if (!attr) attr = _unknown_property(table->res, proptag);
 		if (!attr) return NULL;
 		sql = talloc_asprintf(NULL,
 			"SELECT fp.value FROM folders_properties fp "

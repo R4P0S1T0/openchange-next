@@ -23,6 +23,7 @@
 #define DAV_MAX_TEXT	(32u * 1024 * 1024)
 #define NS_DAV		"DAV: "
 #define NS_CARD		"urn:ietf:params:xml:ns:carddav "
+#define NS_CAL		"urn:ietf:params:xml:ns:caldav "
 
 struct dav_http {
 	CURL		*curl;
@@ -245,7 +246,9 @@ static enum mapistore_error dav_do(struct dav_http *h, const char *method, const
 
 struct resp {
 	char	*href, *etag, *displayname, *token, *data;
-	bool	book, dir;
+	char	*princ, **addrs;	/* current-user-principal href; calendar-user-address-set hrefs */
+	size_t	naddr;
+	bool	book, dir, cal, has_set, vevent;
 	int	status;
 };
 
@@ -257,7 +260,7 @@ struct pst {
 	char		*token;		/* of the multistatus itself */
 	struct resp	cur, ps;
 	int		ps_status, bad;
-	bool		in_resp, in_ps, in_rt, err;
+	bool		in_resp, in_ps, in_rt, in_cup, in_cuas, in_set, err;
 	const char	*collect;	/* element whose text is gathered */
 	char		*text;
 	size_t		tlen;
@@ -265,7 +268,7 @@ struct pst {
 
 static const char *const leaves[] = {
 	NS_DAV "href", NS_DAV "status", NS_DAV "getetag", NS_DAV "displayname", NS_DAV "sync-token",
-	NS_CARD "address-data", NULL
+	NS_CARD "address-data", NS_CAL "calendar-data", NULL
 };
 
 static void XMLCALL on_doctype(void *ud, const XML_Char *n, const XML_Char *s, const XML_Char *p, int i)
@@ -293,6 +296,19 @@ static void XMLCALL on_start(void *ud, const XML_Char *name, const XML_Char **at
 		s->ps.book = true;
 	} else if (s->in_rt && !strcmp(name, NS_CARD "directory")) {
 		s->ps.dir = true;
+	} else if (s->in_rt && !strcmp(name, NS_CAL "calendar")) {
+		s->ps.cal = true;
+	} else if (!strcmp(name, NS_DAV "current-user-principal")) {
+		s->in_cup = true;
+	} else if (!strcmp(name, NS_CAL "calendar-user-address-set")) {
+		s->in_cuas = true;
+	} else if (!strcmp(name, NS_CAL "supported-calendar-component-set")) {
+		s->in_set = true;
+		s->ps.has_set = true;
+	} else if (s->in_set && !strcmp(name, NS_CAL "comp")) {
+		for (i = 0; attrs[i]; i += 2) {
+			if (!strcmp(attrs[i], "name") && !strcasecmp(attrs[i + 1], "VEVENT")) s->ps.vevent = true;
+		}
 	} else if (!s->collect) {
 		for (i = 0; leaves[i]; i++) {
 			if (!strcmp(name, leaves[i])) {
@@ -330,7 +346,13 @@ static void leaf_done(struct pst *s, const char *name)
 	int code = 0;
 
 	if (!v) { s->err = true; return; }
-	if (name == leaves[0]) {
+	if (name == leaves[0] && s->in_cup) {
+		s->ps.princ = v;
+	} else if (name == leaves[0] && s->in_cuas) {
+		s->ps.addrs = talloc_realloc(s->mem, s->ps.addrs, char *, s->ps.naddr + 1);
+		if (!s->ps.addrs) { s->err = true; return; }
+		s->ps.addrs[s->ps.naddr++] = v;
+	} else if (name == leaves[0]) {
 		if (s->in_resp && !s->cur.href) s->cur.href = v;
 	} else if (name == leaves[1]) {
 		sscanf(v, "%*s %d", &code);
@@ -357,6 +379,12 @@ static void XMLCALL on_end(void *ud, const XML_Char *name)
 		s->collect = NULL;
 	} else if (!strcmp(name, NS_DAV "resourcetype")) {
 		s->in_rt = false;
+	} else if (!strcmp(name, NS_DAV "current-user-principal")) {
+		s->in_cup = false;
+	} else if (!strcmp(name, NS_CAL "calendar-user-address-set")) {
+		s->in_cuas = false;
+	} else if (!strcmp(name, NS_CAL "supported-calendar-component-set")) {
+		s->in_set = false;
 	} else if (!strcmp(name, NS_DAV "propstat")) {
 		s->in_ps = false;
 		if (!s->ps_status || (s->ps_status >= 200 && s->ps_status < 300)) {
@@ -366,6 +394,11 @@ static void XMLCALL on_end(void *ud, const XML_Char *name)
 			if (s->ps.data) s->cur.data = s->ps.data;
 			s->cur.book |= s->ps.book;
 			s->cur.dir |= s->ps.dir;
+			s->cur.cal |= s->ps.cal;
+			s->cur.has_set |= s->ps.has_set;
+			s->cur.vevent |= s->ps.vevent;
+			if (s->ps.princ) s->cur.princ = s->ps.princ;
+			if (s->ps.addrs) { s->cur.addrs = s->ps.addrs; s->cur.naddr = s->ps.naddr; }
 		} else if (!s->bad) {
 			s->bad = s->ps_status;
 		}
@@ -435,10 +468,11 @@ static enum mapistore_error report(struct dav_http *h, TALLOC_CTX *mem, const ch
 	return err;
 }
 
-enum mapistore_error dav_list_books(struct dav_http *h, TALLOC_CTX *mem_ctx, struct dav_book **books, size_t *n)
+enum mapistore_error dav_list_books(struct dav_http *h, TALLOC_CTX *mem_ctx, enum dav_kind kind, struct dav_book **books, size_t *n)
 {
-	static const char body[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?><propfind xmlns=\"DAV:\"><prop>"
-		"<resourcetype/><displayname/><sync-token/></prop></propfind>";
+	static const char body[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?><propfind xmlns=\"DAV:\" "
+		"xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><prop><resourcetype/><displayname/><sync-token/>"
+		"<C:supported-calendar-component-set/></prop></propfind>";
 	TALLOC_CTX *tmp = talloc_new(NULL);
 	struct pst s;
 	struct dav_book *out = NULL;
@@ -455,7 +489,9 @@ enum mapistore_error dav_list_books(struct dav_http *h, TALLOC_CTX *mem_ctx, str
 	if (!out || !home) { err = MAPISTORE_ERR_NO_MEMORY; goto done; }
 	for (i = 0; i < s.n; i++) {
 		struct resp *r = &s.r[i];
-		if (!r->book || r->dir || !r->href) continue;
+		/* a calendar without a component set takes every component (RFC 4791 5.2.3) */
+		if (!r->href || r->dir) continue;
+		if (kind == DAV_KIND_CALENDAR ? !(r->cal && (!r->has_set || r->vevent)) : !r->book) continue;
 		norm = dav_href_norm(tmp, r->href);
 		if (!is_member(home, norm)) continue;
 		out[k].href = talloc_strdup(out, href_path(r->href));
@@ -522,7 +558,7 @@ done:
 	return err;
 }
 
-enum mapistore_error dav_multiget(struct dav_http *h, TALLOC_CTX *mem_ctx, const char *book_href, char **hrefs, size_t n,
+enum mapistore_error dav_multiget(struct dav_http *h, TALLOC_CTX *mem_ctx, enum dav_kind kind, const char *book_href, char **hrefs, size_t n,
 				  char ***bodies, char ***etags)
 {
 	TALLOC_CTX *tmp = talloc_new(NULL);
@@ -533,13 +569,16 @@ enum mapistore_error dav_multiget(struct dav_http *h, TALLOC_CTX *mem_ctx, const
 
 	*bodies = NULL;
 	*etags = NULL;
-	body = talloc_strdup(tmp, "<?xml version=\"1.0\" encoding=\"utf-8\"?><C:addressbook-multiget xmlns=\"DAV:\" "
+	body = talloc_strdup(tmp, kind == DAV_KIND_CALENDAR ?
+			     "<?xml version=\"1.0\" encoding=\"utf-8\"?><C:calendar-multiget xmlns=\"DAV:\" "
+			     "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><prop><getetag/><C:calendar-data/></prop>" :
+			     "<?xml version=\"1.0\" encoding=\"utf-8\"?><C:addressbook-multiget xmlns=\"DAV:\" "
 			     "xmlns:C=\"urn:ietf:params:xml:ns:carddav\"><prop><getetag/><C:address-data/></prop>");
 	for (i = 0; body && i < n; i++) {
 		e = xml_escape(tmp, href_path(hrefs[i]));
 		body = e ? talloc_asprintf_append(body, "<href>%s</href>", e) : NULL;
 	}
-	body = body ? talloc_strdup_append(body, "</C:addressbook-multiget>") : NULL;
+	body = body ? talloc_strdup_append(body, kind == DAV_KIND_CALENDAR ? "</C:calendar-multiget>" : "</C:addressbook-multiget>") : NULL;
 	if (!body) { err = MAPISTORE_ERR_NO_MEMORY; goto done; }
 	err = report(h, tmp, "REPORT", book_href, xml_hdrs, body, &s, NULL);
 	if (err) goto done;
@@ -654,12 +693,19 @@ enum mapistore_error dav_delete(struct dav_http *h, const char *href, const char
 	return err;
 }
 
-enum mapistore_error dav_mkcol_book(struct dav_http *h, const char *href, const char *displayname)
+enum mapistore_error dav_mkcol_book(struct dav_http *h, enum dav_kind kind, const char *href, const char *displayname)
 {
 	TALLOC_CTX *tmp = talloc_new(NULL);
 	char *name = xml_escape(tmp, displayname), *body;
 	enum mapistore_error err = MAPISTORE_ERR_NO_MEMORY;
 
+	if (name && kind == DAV_KIND_CALENDAR) {
+		body = talloc_asprintf(tmp, "<?xml version=\"1.0\" encoding=\"utf-8\"?><C:mkcalendar xmlns=\"DAV:\" "
+			"xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><set><prop><displayname>%s</displayname></prop></set></C:mkcalendar>", name);
+		if (body) err = simple(h, "MKCALENDAR", href, xml_hdrs, body);
+		talloc_free(tmp);
+		return err;
+	}
 	body = name ? talloc_asprintf(tmp, "<?xml version=\"1.0\" encoding=\"utf-8\"?><mkcol xmlns=\"DAV:\" "
 		"xmlns:C=\"urn:ietf:params:xml:ns:carddav\"><set><prop><resourcetype><collection/><C:addressbook/>"
 		"</resourcetype><displayname>%s</displayname></prop></set></mkcol>", name) : NULL;
@@ -684,4 +730,43 @@ enum mapistore_error dav_rename_book(struct dav_http *h, const char *href, const
 enum mapistore_error dav_delete_book(struct dav_http *h, const char *href)
 {
 	return simple(h, "DELETE", href, NULL, NULL);
+}
+
+/* A PROPFIND Depth 0 of href asking for one property; *r is the first response (NULL when none). */
+static enum mapistore_error prop0(struct dav_http *h, TALLOC_CTX *mem, const char *href, const char *prop, struct pst *s)
+{
+	char *body = talloc_asprintf(mem, "<?xml version=\"1.0\" encoding=\"utf-8\"?><propfind xmlns=\"DAV:\" "
+				     "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><prop>%s</prop></propfind>", prop);
+
+	return body ? report(h, mem, "PROPFIND", href, depth0_hdrs, body, s, NULL) : MAPISTORE_ERR_NO_MEMORY;
+}
+
+/* The user's own calendar addresses (RFC 6638, read-only). Any failure is "none known". */
+enum mapistore_error dav_user_addresses(struct dav_http *h, TALLOC_CTX *mem_ctx, char ***addrs, size_t *n)
+{
+	TALLOC_CTX *tmp = talloc_new(NULL);
+	struct pst s;
+	char *princ = NULL;
+	size_t i, k = 0;
+
+	*addrs = NULL;
+	*n = 0;
+	if (!tmp) return MAPISTORE_SUCCESS;
+	if (prop0(h, tmp, h->base_path, "<current-user-principal/>", &s) == MAPISTORE_SUCCESS) {
+		for (i = 0; i < s.n && !princ; i++) princ = s.r[i].princ;
+	}
+	if (!princ || prop0(h, tmp, href_path(princ), "<C:calendar-user-address-set/>", &s) != MAPISTORE_SUCCESS) goto done;
+	for (i = 0; i < s.n; i++) {
+		if (!s.r[i].naddr) continue;
+		*addrs = talloc_zero_array(mem_ctx, char *, s.r[i].naddr);
+		if (!*addrs) goto done;
+		for (k = 0; k < s.r[i].naddr; k++) {
+			if (!((*addrs)[k] = talloc_strdup(*addrs, s.r[i].addrs[k]))) { talloc_free(*addrs); *addrs = NULL; goto done; }
+		}
+		*n = k;
+		break;
+	}
+done:
+	talloc_free(tmp);
+	return MAPISTORE_SUCCESS;
 }

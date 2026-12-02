@@ -421,6 +421,13 @@ bool		mapistore_backend_run_init(init_backend_fn *);
 /* definitions from mapistore_backend_defaults */
 enum mapistore_error mapistore_backend_init_defaults(struct mapistore_backend *);
 
+/* definitions from mapistore_restriction.c */
+/* One property of row `row` (NULL when it has none), allocated on the given context. */
+typedef void *(*mapistore_row_value_fn)(TALLOC_CTX *, void *priv, uint32_t row, enum MAPITAGS);
+bool mapistore_restriction_supported(const struct mapi_SRestriction *);
+bool mapistore_row_matches(TALLOC_CTX *, mapistore_row_value_fn, void *, uint32_t, const struct mapi_SRestriction *);
+enum mapistore_error mapistore_rows_sort(uint32_t *, uint32_t, const struct SSortOrder *, uint16_t, mapistore_row_value_fn, void *);
+
 /* definitions from mapistore_indexing.c */
 enum mapistore_error mapistore_indexing_record_add_fid(struct mapistore_context *, uint32_t, const char *, uint64_t);
 enum mapistore_error mapistore_indexing_record_del_fid(struct mapistore_context *, uint32_t, const char *, uint64_t, uint8_t);

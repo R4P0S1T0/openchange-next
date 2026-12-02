@@ -654,9 +654,26 @@ static void oxcfxics_push_messageChange_attachment_embedded_message(struct emsmd
 		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, sync_data->ndr->offset);
 
 
-		properties = &synccontext->properties;
+		/* skip the messageChangeHeader props (Mid, ChangeNumber, ChangeKey...) as the parent's propList does:
+		   Outlook drops the whole message when the embedded one carries them */
+		if (synccontext->properties.cValues <= message_properties_shift) {
+			goto end_embed;
+		}
+		properties = talloc_zero(mem_ctx, struct SPropTagArray);
+		properties->cValues = synccontext->properties.cValues - message_properties_shift;
+		properties->aulPropTag = synccontext->properties.aulPropTag + message_properties_shift;
 
+		{
+			/* an embedded message opens with PidTagMid 0, as gromox sends it (icsdownctx trim_embedded):
+			   without it Outlook failed every series with exceptions, MAPI_E_BAD_VALUE (lab 2026-11-30) */
+			static const uint64_t zero_mid = 0;
+			enum MAPITAGS mid_tag = PidTagMid;
+			struct SPropTagArray mid_props = { 1, &mid_tag };
+			void *mid_data = (void *) &zero_mid;
+			enum MAPISTATUS mid_ret = MAPI_E_SUCCESS;
 
+			oxcfxics_ndr_push_properties(sync_data->ndr, sync_data->cutmarks_ndr, emsmdbp_ctx->mstore_ctx->nprops_ctx, &mid_props, &mid_data, &mid_ret);
+		}
 		/* ret = mapistore_properties_get_available_properties(emsmdbp_ctx->mstore_ctx, contextID, embedded_message, mem_ctx, &available_properties); */
 		prop_data = talloc_array(mem_ctx, struct mapistore_property_data, properties->cValues);
 		memset(prop_data, 0, sizeof(struct mapistore_property_data) * properties->cValues);
@@ -681,6 +698,7 @@ static void oxcfxics_push_messageChange_attachment_embedded_message(struct emsmd
 			}
 		}
 		oxcfxics_ndr_push_properties(sync_data->ndr, sync_data->cutmarks_ndr, emsmdbp_ctx->mstore_ctx->nprops_ctx, properties, data_pointers, retvals);
+	end_embed:
 		ndr_push_uint32(sync_data->ndr, NDR_SCALARS, MetaTagFXDelProp);
 		ndr_push_uint32(sync_data->ndr, NDR_SCALARS, PidTagMessageRecipients);
 		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, 0);
@@ -692,8 +710,8 @@ static void oxcfxics_push_messageChange_attachment_embedded_message(struct emsmd
 		ndr_push_uint32(sync_data->ndr, NDR_SCALARS, EndEmbed);
 		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, 0);
 		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, sync_data->ndr->offset);
-
-		RAWIDSET_push_guid_glob(sync_data->eid_set, &sync_data->replica_guid, (messageID >> 16) & 0x0000ffffffffffff);
+		/* no IdsetGiven entry: an embedded message is no folder item, and Outlook failed the folder's sync
+		   (0x80040807, "no current item") when one was listed (lab 2026-11-30) */
 	}
 
 	talloc_free(mem_ctx);

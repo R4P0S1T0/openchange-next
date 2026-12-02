@@ -62,12 +62,13 @@ static bool read_key(TALLOC_CTX *mem_ctx, const char *path, struct dav_settings 
 struct dav_settings *dav_settings_load(TALLOC_CTX *mem_ctx, struct loadparm_context *lp)
 {
 	struct dav_settings	*s;
-	const char		*url, *key_file;
+	const char		*url, *key_file, *cal;
 
 	url = lp ? lpcfg_parm_string(lp, NULL, "mapistore", "dav_url") : NULL;
 	if (!url || !*url) {
 		return NULL;
 	}
+	cal = lpcfg_parm_string(lp, NULL, "mapistore", "dav_calendar_url");
 	key_file = lpcfg_parm_string(lp, NULL, "mapistore", "dav_fingerprint_key_file");
 	if (!key_file) {
 		OC_DEBUG(0, "DAV backend: set mapistore:dav_fingerprint_key_file\n");
@@ -78,7 +79,10 @@ struct dav_settings *dav_settings_load(TALLOC_CTX *mem_ctx, struct loadparm_cont
 		return NULL;
 	}
 	s->url_template = talloc_strdup(s, url);
-	if (!s->url_template || !read_key(mem_ctx, key_file, s)) {
+	if (cal && *cal) {
+		s->cal_template = talloc_strdup(s, cal);
+	}
+	if (!s->url_template || (cal && *cal && !s->cal_template) || !read_key(mem_ctx, key_file, s)) {
 		talloc_free(s);
 		return NULL;
 	}
@@ -90,7 +94,7 @@ static enum mapistore_error dav_init(void)
 	if (!settings) {
 		settings = dav_settings_load(NULL, mapistore_backend_lp_ctx());
 		if (!settings) {
-			OC_DEBUG(0, "DAV backend: not configured or configuration unusable; contacts are not offered\n");
+			OC_DEBUG(0, "DAV backend: not configured or configuration unusable; contacts and calendars are not offered\n");
 		}
 	}
 	/* A failed init would fail every logon: the backend stays loaded and inert. */
@@ -122,7 +126,7 @@ _PUBLIC_ enum mapistore_error mapistore_init_backend(void)
 		return retval;
 	}
 	backend.backend.name = "dav";
-	backend.backend.description = "CardDAV contacts (SOGo)";
+	backend.backend.description = "CardDAV contacts and CalDAV calendars (SOGo)";
 	backend.backend.namespace = DAV_NAMESPACE;
 	dav_backend_fill(&backend);
 	return mapistore_backend_register(&backend);

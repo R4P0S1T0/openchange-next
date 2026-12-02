@@ -566,7 +566,7 @@ static bool tag_field(const struct dav_named_tags *t, uint32_t tag, enum dav_fie
 	return false;
 }
 
-static struct Binary_r *one_off(TALLOC_CTX *mem, const char *name, const char *email)
+struct Binary_r *dav_one_off(TALLOC_CTX *mem, const char *name, const char *email)
 {
 	struct OneOffEntryId o;
 	struct Binary_r *b;
@@ -620,8 +620,8 @@ static bool list_entries(TALLOC_CTX *mem, const struct dav_card *c, const struct
 		if (!member_visible(mem, l, key, r, &eid)) continue;	/* nothing Outlook could send to */
 		email = param_value(mem, l, "EMAIL");
 		name = param_value(mem, l, "FN");
-		ob = one_off(o->lpbin, name, email);
-		mb = eid ? wrapped(m->lpbin, eid) : one_off(m->lpbin, name, email);
+		ob = dav_one_off(o->lpbin, name, email);
+		mb = eid ? wrapped(m->lpbin, eid) : dav_one_off(m->lpbin, name, email);
 		if (!ob || !mb) return false;
 		m->lpbin[m->cValues++] = *mb;
 		o->lpbin[o->cValues++] = *ob;
@@ -730,7 +730,7 @@ _PUBLIC_ enum mapistore_error dav_card_get_prop(TALLOC_CTX *mem, const struct da
 			if (!(s = dav_field_get(mem, c, DAV_F_EMAIL1 + i))) return MAPISTORE_ERR_NOT_FOUND;
 			s2 = dav_field_get(mem, c, DAV_F_FN);
 			if (tg == t->email_original_entryid[i]) {
-				if (!(v = one_off(mem, s2, s))) return MAPISTORE_ERR_NO_MEMORY;
+				if (!(v = dav_one_off(mem, s2, s))) return MAPISTORE_ERR_NO_MEMORY;
 			} else if (tg == t->email_original_display_name[i]) {
 				v = s;
 			} else {
@@ -755,7 +755,7 @@ _PUBLIC_ enum mapistore_error dav_card_get_prop(TALLOC_CTX *mem, const struct da
 }
 
 /* A string property's UTF-8 value with CRLF as LF, and its tag with the PT_UNICODE type. */
-static const char *prop_string(const struct SPropValue *p, uint32_t *tag)
+const char *dav_prop_string(const struct SPropValue *p, uint32_t *tag)
 {
 	*tag = p->ulPropTag;
 	switch (p->ulPropTag & 0xFFFF) {
@@ -769,7 +769,7 @@ static const char *prop_string(const struct SPropValue *p, uint32_t *tag)
 	}
 }
 
-static char *clean(TALLOC_CTX *mem, const char *s)
+char *dav_text_clean(TALLOC_CTX *mem, const char *s)
 {
 	char *out = talloc_array(mem, char, strlen(s) + 1), *o = out;
 
@@ -779,7 +779,7 @@ static char *clean(TALLOC_CTX *mem, const char *s)
 	return nonempty(trim(mem, out));
 }
 
-static const struct SPropValue *find_prop(const struct SRow *row, uint32_t tag)
+const struct SPropValue *dav_prop_find(const struct SRow *row, uint32_t tag)
 {
 	uint32_t i;
 
@@ -790,7 +790,7 @@ static const struct SPropValue *find_prop(const struct SRow *row, uint32_t tag)
 _PUBLIC_ bool dav_props_members(TALLOC_CTX *mem, struct SRow *props, const struct dav_named_tags *t,
 				const struct dav_member_resolver *r, struct dav_member **membersp, size_t *countp)
 {
-	const struct SPropValue *mp = find_prop(props, t->dl_members), *op = find_prop(props, t->dl_one_off_members);
+	const struct SPropValue *mp = dav_prop_find(props, t->dl_members), *op = dav_prop_find(props, t->dl_one_off_members);
 	const struct BinaryArray_r *ma = mp ? &mp->value.MVbin : NULL, *oa = op ? &op->value.MVbin : NULL;
 	struct dav_member *out;
 	uint32_t i, n;
@@ -850,14 +850,14 @@ _PUBLIC_ void dav_props_to_fields(TALLOC_CTX *mem, struct SRow *props, const str
 	}
 	for (i = 0; i < props->cValues; i++) {
 		const struct SPropValue *p = &props->lpProps[i];
-		const char *s = prop_string(p, &tag);
+		const char *s = dav_prop_string(p, &tag);
 
 		if (s && tag_field(t, tag, &f, &comp)) {
 			if (comp < 0) {
-				values[f] = clean(mem, s);
+				values[f] = dav_text_clean(mem, s);
 				present[f] = true;
 			} else {
-				char *v = clean(mem, s);
+				char *v = dav_text_clean(mem, s);
 				k = f == DAV_F_ADR_WORK ? 0 : 1;
 				adr[k][comp] = v ? dav_text_escape(mem, v) : talloc_strdup(mem, "");
 				adr_comp[k][comp] = adr_present[k] = true;
@@ -899,17 +899,12 @@ _PUBLIC_ void dav_props_to_fields(TALLOC_CTX *mem, struct SRow *props, const str
 	}
 }
 
-/* Maps one PSETID_Address LID, creating the mapping when the store has none yet. */
-static enum mapistore_error map_lid(struct namedprops_context *np, uint32_t lid, uint16_t type, uint32_t *tag)
+/* Maps one named property, creating the mapping when the store has none yet. */
+enum mapistore_error dav_map_nameid(struct namedprops_context *np, struct MAPINAMEID nameid, uint16_t type, uint32_t *tag)
 {
-	struct MAPINAMEID nameid;
 	enum mapistore_error ret;
 	uint16_t id;
 
-	memset(&nameid, 0, sizeof nameid);
-	nameid.ulKind = MNID_ID;
-	GUID_from_string(PSETID_Address, &nameid.lpguid);
-	nameid.kind.lid = lid;
 	ret = mapistore_namedprops_get_mapped_id(np, nameid, &id);
 	if (ret == MAPISTORE_ERR_NOT_FOUND) {
 		ret = mapistore_namedprops_transaction_start(np);
@@ -929,6 +924,18 @@ static enum mapistore_error map_lid(struct namedprops_context *np, uint32_t lid,
 	}
 	if (ret == MAPISTORE_SUCCESS) *tag = ((uint32_t)id << 16) | type;
 	return ret;
+}
+
+/* PSETID_Address LID */
+static enum mapistore_error map_lid(struct namedprops_context *np, uint32_t lid, uint16_t type, uint32_t *tag)
+{
+	struct MAPINAMEID nameid;
+
+	memset(&nameid, 0, sizeof nameid);
+	nameid.ulKind = MNID_ID;
+	GUID_from_string(PSETID_Address, &nameid.lpguid);
+	nameid.kind.lid = lid;
+	return dav_map_nameid(np, nameid, type, tag);
 }
 
 _PUBLIC_ enum mapistore_error dav_named_tags_resolve(struct namedprops_context *np, struct dav_named_tags *t)

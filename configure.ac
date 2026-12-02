@@ -673,7 +673,8 @@ dnl ##########################################################################
 dnl --------------------------------------------------------------------------
 dnl Check for libical                                                        
 dnl --------------------------------------------------------------------------
-PKG_CHECK_MODULES([ICAL], [libical], [have_libical="yes"], [have_libical="no"])
+dnl exchange2ical does not build against libical 3 (is_utc gone): only older ones switch it on; the DAV backend checks libical itself
+PKG_CHECK_MODULES([ICAL], [libical < 3], [have_libical="yes"], [have_libical="no"])
 AC_SUBST(ICAL_CFLAGS)
 AC_SUBST(ICAL_LIBS)
 PKG_CHECK_MODULES([ICAL_0_46], [libical >= 0.46], [have_libical_0_46="1"], [have_libical_0_46="0"])
@@ -817,15 +818,15 @@ fi
 AC_SUBST(LIBETPAN_CFLAGS)
 AC_SUBST(LIBETPAN_LIBS)
 
-dnl Optional CardDAV contacts backend (M6): off by default, needs libcurl, expat and GnuTLS (fingerprint HMAC).
+dnl Optional CardDAV contacts backend (M6): off by default, needs libcurl, expat, GnuTLS (fingerprint HMAC) and libical (calendar).
 AC_ARG_ENABLE(mapistore-dav,
               AS_HELP_STRING([--enable-mapistore-dav],
-                             [Build the CardDAV contacts mapistore backend (needs libcurl, expat and GnuTLS)]),
+                             [Build the CardDAV/CalDAV mapistore backend (needs libcurl, expat, GnuTLS and libical)]),
               enable_mapistore_dav=$enableval,
               enable_mapistore_dav="no")
 if test x"$enable_mapistore_dav" = x"yes"; then
-   PKG_CHECK_MODULES([DAV], [libcurl expat gnutls], [],
-                     [AC_MSG_ERROR([--enable-mapistore-dav needs libcurl, expat and GnuTLS (libcurl4-openssl-dev, libexpat1-dev, libgnutls28-dev)])])
+   PKG_CHECK_MODULES([DAV], [libcurl expat gnutls libical], [],
+                     [AC_MSG_ERROR([--enable-mapistore-dav needs libcurl, expat, GnuTLS and libical (libcurl4-openssl-dev, libexpat1-dev, libgnutls28-dev, libical-dev)])])
    OC_MAPISTORE="$OC_MAPISTORE mapistore_dav"
    OC_MAPISTORE_CLEAN="$OC_MAPISTORE_CLEAN mapistore_dav-clean"
    OC_MAPISTORE_INSTALL="$OC_MAPISTORE_INSTALL mapistore_dav-install"

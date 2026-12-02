@@ -37,6 +37,9 @@ struct dav_line *dav_card_find(const struct dav_card *, const char *name, const 
 void dav_card_set(struct dav_card *, const char *name, const char *type_param, unsigned index, const char *value);
 /* TYPE=a,b or bare a;b parameters, case-insensitive */
 bool dav_line_has_type(const struct dav_line *, const char *type);
+/* shared with dav_ical.c */
+void dav_line_parse(TALLOC_CTX *, struct dav_line *, const char *unfolded, size_t n, const char *raw, size_t rawlen);
+char *dav_line_render(TALLOC_CTX *, char *out, const struct dav_line *);
 char *dav_text_unescape(TALLOC_CTX *, const char *);
 char *dav_text_escape(TALLOC_CTX *, const char *);
 

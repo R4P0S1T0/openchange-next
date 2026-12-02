@@ -402,11 +402,6 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopCreateFolder(TALLOC_CTX *mem_ctx,
 		goto end;
 	}
 
-	if (parent_object->type == EMSMDBP_OBJECT_MAILBOX) {
-		mapi_repl->error_code = MAPI_E_NO_SUPPORT;
-		goto end;
-	}
-
 	if (parent_object->type != EMSMDBP_OBJECT_FOLDER && parent_object->type != EMSMDBP_OBJECT_MAILBOX) {
 		OC_DEBUG(4, "exchange_emsmdb: [OXCFOLD] CreateFolder wrong object type: 0x%x\n", parent_object->type);
 		mapi_repl->error_code = MAPI_E_NO_SUPPORT;
@@ -453,7 +448,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopCreateFolder(TALLOC_CTX *mem_ctx,
 		}
 	} else {
 		/* Step 3. Turn CreateFolder parameters into MAPI property array */
-		parent_fid = parent_object->object.folder->folderID;
+		parent_fid = parent_object->type == EMSMDBP_OBJECT_MAILBOX ? parent_object->object.mailbox->folderID
+										  : parent_object->object.folder->folderID;
 		if (openchangedb_is_public_folder_id(emsmdbp_ctx->oc_ctx, parent_fid)) {
 			retval = openchangedb_get_new_public_folderID(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, &fid);
 		} else {
@@ -478,8 +474,23 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopCreateFolder(TALLOC_CTX *mem_ctx,
 		cnValue.value.d = cn;
 		SRow_addprop(aRow, cnValue);
 
-		retval = emsmdbp_object_create_folder(emsmdbp_ctx, parent_object, rec, fid,
-						      aRow, true, &object);
+		if (!emsmdbp_is_mapistore(parent_object) &&
+		    (parent_object->type == EMSMDBP_OBJECT_MAILBOX || request->ulFolderType == FOLDER_SEARCH)) {
+			/* Outlook's online-mode folders at the mailbox root and its search folders (Reminders, To-Do
+			   Search): native in openchangedb, never a backend's (an IMAP folder).
+			   shortcut: search criteria are not run; a search folder stays empty */
+			OC_DEBUG(3, "exchange_emsmdb: [OXCFOLD] CreateFolder '%s' (type %u) native in openchangedb\n",
+				 request->FolderName.lpszW ? request->FolderName.lpszW : "", request->ulFolderType);
+			retval = openchangedb_create_folder(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, parent_fid, fid, cn, NULL, -1);
+			if (retval == MAPI_E_SUCCESS) {
+				retval = openchangedb_set_folder_properties(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, fid, aRow);
+			}
+			object = retval == MAPI_E_SUCCESS ? emsmdbp_object_folder_init(rec, emsmdbp_ctx, fid, parent_object) : NULL;
+			if (retval == MAPI_E_SUCCESS && !object) retval = MAPI_E_NOT_ENOUGH_MEMORY;
+		} else {
+			retval = emsmdbp_object_create_folder(emsmdbp_ctx, parent_object, rec, fid,
+							      aRow, true, &object);
+		}
 		if (retval != MAPI_E_SUCCESS) {
 			OC_DEBUG(5, "folder creation failed\n");
 			mapi_handles_delete(emsmdbp_ctx->handles_ctx, rec->handle);
@@ -684,6 +695,44 @@ delete_message_response:
 }
 
 
+
+/* A search folder's criteria as Outlook set them (RopSetSearchCriteria), kept per user and folder for the process.
+   shortcut: in memory, not in openchangedb: after a restart GetSearchCriteria answers MAPI_E_NOT_INITIALIZED and
+   Outlook sets them again; the search itself is not run (the folder stays empty). */
+struct search_criteria {
+	struct search_criteria	*prev, *next;
+	char			*user;
+	uint64_t		fid;
+	DATA_BLOB		res;		/* the restriction, as the request carried it */
+	uint16_t		nfolders;
+	uint64_t		*folders;
+	uint32_t		flags;
+};
+static struct search_criteria *search_criteria_list;
+
+static struct search_criteria *search_criteria_find(const char *user, uint64_t fid)
+{
+	struct search_criteria *c;
+
+	for (c = search_criteria_list; c; c = c->next) {
+		if (c->fid == fid && !strcmp(c->user, user)) return c;
+	}
+	return NULL;
+}
+
+/* The folder a search criteria ROP addresses, or 0. */
+static uint64_t search_folder_id(struct emsmdbp_context *emsmdbp_ctx, uint32_t handle)
+{
+	struct mapi_handles	*rec;
+	void			*data = NULL;
+	struct emsmdbp_object	*object;
+
+	if (mapi_handles_search(emsmdbp_ctx->handles_ctx, handle, &rec) != MAPI_E_SUCCESS ||
+	    mapi_handles_get_private_data(rec, &data) != MAPI_E_SUCCESS || !data) return 0;
+	object = data;
+	return object->type == EMSMDBP_OBJECT_FOLDER ? object->object.folder->folderID : 0;
+}
+
 /**
    \details EcDoRpc SetSearchCriteria (0x30) Rop. This operation sets
    the search criteria for a search folder.
@@ -718,8 +767,47 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSetSearchCriteria(TALLOC_CTX *mem_ctx,
 	mapi_repl->handle_idx = mapi_req->handle_idx;
 	mapi_repl->error_code = MAPI_E_SUCCESS;
 
-	/* TODO: actually implement this */
+	{
+		struct SetSearchCriteria_req	*req = &mapi_req->u.mapi_SetSearchCriteria;
+		uint64_t			fid = search_folder_id(emsmdbp_ctx, handles[mapi_req->handle_idx]);
+		struct search_criteria		*c;
+		struct ndr_push			*ndr;
 
+		if (!fid) {
+			mapi_repl->error_code = MAPI_E_INVALID_OBJECT;
+			goto end;
+		}
+		c = search_criteria_find(emsmdbp_ctx->username, fid);
+		if (!c) {
+			c = talloc_zero(NULL, struct search_criteria);
+			if (!c || !(c->user = talloc_strdup(c, emsmdbp_ctx->username))) {
+				talloc_free(c);
+				mapi_repl->error_code = MAPI_E_NOT_ENOUGH_MEMORY;
+				goto end;
+			}
+			c->fid = fid;
+			DLIST_ADD(search_criteria_list, c);
+		}
+		ndr = ndr_push_init_ctx(c);
+		if (ndr) {
+			ndr->flags |= LIBNDR_FLAG_NOALIGN;
+			if (ndr_push_mapi_SRestriction(ndr, NDR_SCALARS | NDR_BUFFERS, &req->res) == NDR_ERR_SUCCESS) {
+				talloc_free(c->res.data);
+				c->res = ndr_push_blob(ndr);
+				talloc_steal(c, c->res.data);
+			}
+		}
+		talloc_free(ndr);
+		if (req->FolderIdCount) {
+			talloc_free(c->folders);
+			c->folders = talloc_memdup(c, req->FolderIds, req->FolderIdCount * sizeof (uint64_t));
+			c->nfolders = c->folders ? req->FolderIdCount : 0;
+		}
+		c->flags = req->SearchFlags;
+		OC_DEBUG(3, "exchange_emsmdb: [OXCFOLD] SetSearchCriteria fid 0x%.16"PRIx64": %zu bytes of restriction, %u folders, flags 0x%x\n",
+			 fid, c->res.length, c->nfolders, c->flags);
+	}
+end:
 	*size += libmapiserver_RopSetSearchCriteria_size(mapi_repl);
 
 	return MAPI_E_SUCCESS;
@@ -762,15 +850,41 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopGetSearchCriteria(TALLOC_CTX *mem_ctx,
 	mapi_repl->handle_idx = mapi_req->handle_idx;
 	mapi_repl->error_code = MAPI_E_SUCCESS;
 
-	/* res = NULL; */
 	mapi_repl->u.mapi_GetSearchCriteria.RestrictionDataSize = 0;
 	mapi_repl->u.mapi_GetSearchCriteria.LogonId = mapi_req->logon_id;
 	mapi_repl->u.mapi_GetSearchCriteria.FolderIdCount = 0;
 	mapi_repl->u.mapi_GetSearchCriteria.FolderIds = NULL;
 	mapi_repl->u.mapi_GetSearchCriteria.SearchFlags = 0;
 
-	/* TODO: actually implement this */
+	{
+		struct GetSearchCriteria_req	*req = &mapi_req->u.mapi_GetSearchCriteria;
+		struct GetSearchCriteria_repl	*repl = &mapi_repl->u.mapi_GetSearchCriteria;
+		uint64_t			fid = search_folder_id(emsmdbp_ctx, handles[mapi_req->handle_idx]);
+		struct search_criteria		*c = fid ? search_criteria_find(emsmdbp_ctx->username, fid) : NULL;
+		struct ndr_pull			*ndr;
 
+		if (!c) {
+			/* a search folder never given criteria ([MS-OXCFOLD] 3.2.5.5); Outlook sets them */
+			mapi_repl->error_code = fid ? MAPI_E_NOT_INITIALIZED : MAPI_E_INVALID_OBJECT;
+			goto end;
+		}
+		if (req->IncludeRestriction && c->res.length && c->res.length <= 0xFFFF &&
+		    (ndr = ndr_pull_init_blob(&c->res, mem_ctx))) {
+			ndr->flags |= LIBNDR_FLAG_NOALIGN;
+			if (ndr_pull_mapi_SRestriction(ndr, NDR_SCALARS | NDR_BUFFERS, &repl->RestrictionData) == NDR_ERR_SUCCESS) {
+				repl->RestrictionDataSize = c->res.length;
+			}
+		}
+		if (req->IncludeFolders && c->nfolders) {
+			repl->FolderIdCount = c->nfolders;
+			repl->FolderIds = talloc_memdup(mem_ctx, c->folders, c->nfolders * sizeof (uint64_t));
+			if (!repl->FolderIds) repl->FolderIdCount = 0;
+		}
+		/* SEARCH_COMPLETE, SEARCH_RECURSIVE when asked, SEARCH_STATIC for a static search */
+		repl->SearchFlags = 0x00001000 | (c->flags & RECURSIVE_SEARCH) | ((c->flags & STATIC_SEARCH) ? 0x00010000 : 0);
+	}
+
+end:
 	*size += libmapiserver_RopGetSearchCriteria_size(mapi_repl);
 
 	return MAPI_E_SUCCESS;

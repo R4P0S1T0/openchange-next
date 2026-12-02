@@ -31,6 +31,8 @@
 #include "dcesrv_exchange_emsmdb.h"
 #include "libmapi/libmapi_private.h"
 
+static enum MAPISTATUS oxctabl_openchangedb_sort_view(struct emsmdbp_context *, struct emsmdbp_object *);
+
 /**
    \details EcDoRpc SetColumns (0x12) Rop. This operation sets the
    properties to be included in the table.
@@ -218,6 +220,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSortTable(TALLOC_CTX *mem_ctx,
 
 	/* If parent folder has a mapistore context */
 	request = &mapi_req->u.mapi_SortTable;
+	/* shortcut: categories (Outlook's grouped views) are not built; the rows come back flat */
+	OC_DEBUG(3, "exchange_emsmdb: [OXCTABL] SortTable: %u keys, %u categories, %u expanded\n",
+		 request->lpSortCriteria.cSorts, request->lpSortCriteria.cCategories, request->lpSortCriteria.cExpanded);
 	if (emsmdbp_is_mapistore(object)) {
 		status = TBLSTAT_COMPLETE;
 		mretval = mapistore_table_set_sort_order(emsmdbp_ctx->mstore_ctx, emsmdbp_get_contextID(object), object->backend_object, &request->lpSortCriteria, &status);
@@ -235,6 +240,11 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSortTable(TALLOC_CTX *mem_ctx,
 			mapi_repl->error_code = retval;
 			goto end;
 		}
+		talloc_free(table->sort);
+		table->sort = request->lpSortCriteria.cSorts ? talloc_memdup(table, request->lpSortCriteria.aSort,
+				request->lpSortCriteria.cSorts * sizeof (struct SSortOrder)) : NULL;
+		table->sort_count = table->sort ? request->lpSortCriteria.cSorts : 0;
+		mapi_repl->error_code = oxctabl_openchangedb_sort_view(emsmdbp_ctx, object);
 	}
         
 end:
@@ -247,107 +257,48 @@ end:
 /* openchangedb tables take a single property restriction (LDB, MySQL): FindRow evaluates Outlook's
    compound lookups, such as its junk e-mail rule search (AND of class, EXIST and name), row by row.
    Unsupported terms match nothing, as the backends did. */
-/* Whether oxctabl_openchangedb_row_matches evaluates every term of a restriction. */
-static bool oxctabl_openchangedb_supported(struct mapi_SRestriction *res, int depth)
-{
-	uint32_t i;
+/* A row's value for mapistore_row_matches, as openchangedb gives it. */
+struct oxctabl_openchangedb_rows {
+	struct emsmdbp_context	*ctx;
+	void			*table;
+};
 
-	if (!res || depth > 8) {
-		return false;
-	}
-	switch (res->rt) {
-	case RES_AND:
-		for (i = 0; i < res->res.resAnd.cRes; i++) {
-			if (!oxctabl_openchangedb_supported((struct mapi_SRestriction *) &res->res.resAnd.res[i], depth + 1)) {
-				return false;
-			}
-		}
-		return true;
-	case RES_OR:
-		for (i = 0; i < res->res.resOr.cRes; i++) {
-			if (!oxctabl_openchangedb_supported((struct mapi_SRestriction *) &res->res.resOr.res[i], depth + 1)) {
-				return false;
-			}
-		}
-		return true;
-	case RES_EXIST:
-		return true;
-	case RES_PROPERTY:
-		switch (res->res.resProperty.ulPropTag & 0xFFFF) {
-		case PT_UNICODE:
-		case PT_STRING8:
-		case PT_LONG:
-			return res->res.resProperty.relop <= RELOP_NE;
-		default:
-			return false;
-		}
-	default:
-		return false;
-	}
+static void *oxctabl_openchangedb_value(TALLOC_CTX *mem_ctx, void *priv, uint32_t row, enum MAPITAGS tag)
+{
+	struct oxctabl_openchangedb_rows	*r = priv;
+	void					*data = NULL;
+
+	return openchangedb_table_get_property(mem_ctx, r->ctx->oc_ctx, r->table, tag, row, false, &data) == MAPI_E_SUCCESS
+		? data : NULL;
 }
 
-static bool oxctabl_openchangedb_row_matches(TALLOC_CTX *mem_ctx, struct emsmdbp_context *emsmdbp_ctx, void *table,
-					     uint32_t row, struct mapi_SRestriction *res, int depth)
+/* openchangedb keeps a SortTable order but never applies it (MySQL, LDB): its rows are sorted here, through the
+   table's position view. Outlook walks its configuration messages in class order from a FindRow (IPM.Configuration.)
+   and wrote a new one each start without it (lab). */
+static enum MAPISTATUS oxctabl_openchangedb_sort_view(struct emsmdbp_context *emsmdbp_ctx, struct emsmdbp_object *object)
 {
-	struct mapi_SPropertyRestriction	*prop;
-	void					*data = NULL;
+	struct emsmdbp_object_table		*table = object->object.table;
+	struct oxctabl_openchangedb_rows	rows = { emsmdbp_ctx, object->backend_object };
 	uint32_t				i;
-	int					cmp;
 
-	if (!res || depth > 8) {
-		return false;
+	if (!table->sort_count) return MAPI_E_SUCCESS;
+	if (!table->view) {
+		table->row_count = table->denominator;
+		table->view = talloc_array(table, uint32_t, table->row_count ? table->row_count : 1);
+		OPENCHANGE_RETVAL_IF(!table->view, MAPI_E_NOT_ENOUGH_MEMORY, NULL);
+		for (i = 0; i < table->row_count; i++) table->view[i] = i;
 	}
-	switch (res->rt) {
-	case RES_AND:
-		for (i = 0; i < res->res.resAnd.cRes; i++) {
-			if (!oxctabl_openchangedb_row_matches(mem_ctx, emsmdbp_ctx, table, row,
-							      (struct mapi_SRestriction *) &res->res.resAnd.res[i], depth + 1)) {
-				return false;
-			}
-		}
-		return true;
-	case RES_OR:
-		for (i = 0; i < res->res.resOr.cRes; i++) {
-			if (oxctabl_openchangedb_row_matches(mem_ctx, emsmdbp_ctx, table, row,
-							     (struct mapi_SRestriction *) &res->res.resOr.res[i], depth + 1)) {
-				return true;
-			}
-		}
-		return false;
-	case RES_EXIST:
-		return openchangedb_table_get_property(mem_ctx, emsmdbp_ctx->oc_ctx, table, res->res.resExist.ulPropTag,
-						       row, false, &data) == MAPI_E_SUCCESS && data;
-	case RES_PROPERTY:
-		prop = &res->res.resProperty;
-		if (openchangedb_table_get_property(mem_ctx, emsmdbp_ctx->oc_ctx, table, prop->ulPropTag, row, false, &data)
-		    != MAPI_E_SUCCESS || !data) {
-			return false;
-		}
-		switch (prop->ulPropTag & 0xFFFF) {
-		case PT_UNICODE:
-			cmp = strcasecmp((const char *) data, prop->lpProp.value.lpszW ? prop->lpProp.value.lpszW : "");
-			break;
-		case PT_STRING8:
-			cmp = strcasecmp((const char *) data, prop->lpProp.value.lpszA ? prop->lpProp.value.lpszA : "");
-			break;
-		case PT_LONG:
-			cmp = *(uint32_t *) data == prop->lpProp.value.l ? 0 : (*(uint32_t *) data < prop->lpProp.value.l ? -1 : 1);
-			break;
-		default:
-			return false;
-		}
-		switch (prop->relop) {
-		case RELOP_LT: return cmp < 0;
-		case RELOP_LE: return cmp <= 0;
-		case RELOP_GT: return cmp > 0;
-		case RELOP_GE: return cmp >= 0;
-		case RELOP_EQ: return cmp == 0;
-		case RELOP_NE: return cmp != 0;
-		default: return false;
-		}
-	default:
-		return false;
-	}
+	return mapistore_rows_sort(table->view, table->denominator, table->sort, table->sort_count,
+				   oxctabl_openchangedb_value, &rows) == MAPISTORE_SUCCESS ? MAPI_E_SUCCESS : MAPI_E_NOT_ENOUGH_MEMORY;
+}
+
+/* Whether openchangedb row `row` matches; the caller checked mapistore_restriction_supported. */
+static bool oxctabl_openchangedb_row_matches(TALLOC_CTX *mem_ctx, struct emsmdbp_context *emsmdbp_ctx, void *table,
+					     uint32_t row, struct mapi_SRestriction *res)
+{
+	struct oxctabl_openchangedb_rows rows = { emsmdbp_ctx, table };
+
+	return mapistore_row_matches(mem_ctx, oxctabl_openchangedb_value, &rows, row, res);
 }
 
 /**
@@ -448,7 +399,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopRestrict(TALLOC_CTX *mem_ctx,
 		/* openchangedb tables take no compound restriction: keep the matching positions here. */
 		uint32_t i, n = 0;
 
-		if (!oxctabl_openchangedb_supported(&request.restrictions, 0)) {
+		if (!mapistore_restriction_supported(&request.restrictions)) {
 			/* As before: rows stay unfiltered rather than all hidden. */
 			OC_DEBUG(3, "Restrict on an openchangedb table: unsupported restriction type %u, ignored\n", request.restrictions.rt);
 			goto end;
@@ -464,12 +415,14 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopRestrict(TALLOC_CTX *mem_ctx,
 			goto end;
 		}
 		for (i = 0; i < table->row_count; i++) {
-			if (oxctabl_openchangedb_row_matches(mem_ctx, emsmdbp_ctx, object->backend_object, i, &request.restrictions, 0)) {
+			if (oxctabl_openchangedb_row_matches(mem_ctx, emsmdbp_ctx, object->backend_object, i, &request.restrictions)) {
 				table->view[n++] = i;
 			}
 		}
 		table->numerator = 0;
 		table->denominator = n;
+		/* the rows kept stay in the SortTable order */
+		mapi_repl->error_code = oxctabl_openchangedb_sort_view(emsmdbp_ctx, object);
 		mapi_repl->u.mapi_Restrict.TableStatus = TBLSTAT_COMPLETE;
 	}
 
@@ -566,18 +519,18 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 		goto finish;
 	}
 
-	/* Lookup the properties */
+	/* The cursor sits before row `numerator` (0..denominator): forward reads rows numerator.., backward the rows
+	   before it, numerator-1 down ([MS-OXCTABL] 3.2.5.5) */
+	if (table->numerator > table->denominator) {
+		table->numerator = table->denominator;
+	}
 	if (request->ForwardRead) {
 		end = table->numerator + request->RowCount;
 		if (end > table->denominator) {
 			end = table->denominator;
 		}
 	} else {
-		if (table->numerator < request->RowCount) {
-			end = -1;
-		} else {
-			end = table->numerator - request->RowCount;
-		}
+		end = table->numerator < request->RowCount ? -1 : (int64_t) table->numerator - request->RowCount - 1;
 	}
 
 	if (table->flags & TableFlags_Depth) {
@@ -602,7 +555,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 			break;
 		}
 	} else {
-		i = table->numerator;
+		i = request->ForwardRead ? table->numerator : (int64_t) table->numerator - 1;
 		while (i != end) {
 			data_pointers = emsmdbp_object_table_get_row_props(mem_ctx, emsmdbp_ctx, object, i, MAPISTORE_PREFILTERED_QUERY, &retvals);
 			if (data_pointers) {
@@ -613,6 +566,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 				talloc_free(data_pointers);
 				count++;
 			} else {
+				OC_DEBUG(3, "exchange_emsmdb: [OXCTABL] QueryRows: row %"PRId64" of %u unreadable, %u rows dropped\n",
+					 i, table->denominator, count);
 				count = 0;
 				goto finish;
 			}
@@ -622,12 +577,16 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 
 finish:
 	if ((request->QueryRowsFlags & TBL_NOADVANCE) != TBL_NOADVANCE) {
-		table->numerator = (i < 0) ? 0 : i;
+		/* backward: the cursor is before the last row read */
+		i = request->ForwardRead ? i : i + 1;
+		table->numerator = (i < 0) ? 0 : (i > table->denominator ? table->denominator : i);
 	}
 
 	/* QueryRows reply parameters */
 	mapi_repl->error_code = MAPI_E_SUCCESS;
 	response->RowCount = count;
+	OC_DEBUG(5, "  QueryRows: type %u, %u columns, rows %u of %u, %u returned, %u bytes\n", table->ulType, table->prop_count,
+		 table->numerator, table->denominator, count, response->RowData.length);
 	if (count) {
 		if (count < request->RowCount) {
 			response->Origin = (request->ForwardRead) ? BOOKMARK_END : BOOKMARK_BEGINNING;
@@ -788,7 +747,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSeekRow(TALLOC_CTX *mem_ctx,
 	struct emsmdbp_object		*object;
 	struct emsmdbp_object_table	*table;
 	void				*data;
-	int32_t                         next_position;
+	int64_t                         next_position;
 
 	OC_DEBUG(4, "exchange_emsmdb: [OXCTABL] SeekRow (0x18)\n");
 
@@ -839,7 +798,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSeekRow(TALLOC_CTX *mem_ctx,
                 next_position = table->numerator + mapi_req->u.mapi_SeekRow.offset;
 	}
 	else if (mapi_req->u.mapi_SeekRow.origin == BOOKMARK_END) {
-                next_position = table->denominator - 1 + mapi_req->u.mapi_SeekRow.offset;
+		/* the end is after the last row */
+                next_position = (int64_t) table->denominator + mapi_req->u.mapi_SeekRow.offset;
 	}
 	else {
                 next_position = 0;
@@ -852,8 +812,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSeekRow(TALLOC_CTX *mem_ctx,
 			next_position = 0;
 			mapi_repl->u.mapi_SeekRow.HasSoughtLess = 1;
 		}
-		else if (next_position >= table->denominator) {
-			next_position = table->denominator - 1;
+		else if (next_position > table->denominator) {
+			next_position = table->denominator;
 			mapi_repl->u.mapi_SeekRow.HasSoughtLess = 1;
 		}
 		if (mapi_req->u.mapi_SeekRow.WantRowMovedCount) {
@@ -902,10 +862,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopFindRow(TALLOC_CTX *mem_ctx,
 	void				**data_pointers;
 	uint32_t			handle;
 	DATA_BLOB			row;
-	uint32_t			property;
-	uint8_t				flagged;
 	uint8_t				status = 0;
-	uint32_t			i;
 	bool				found = false;
 
 	OC_DEBUG(4, "exchange_emsmdb: [OXCTABL] FindRow (0x4f)\n");
@@ -980,44 +937,13 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopFindRow(TALLOC_CTX *mem_ctx,
 		/* Lookup the properties and check if we need to flag the PropertyRow blob */
 
 		while (!found && table->numerator < table->denominator) {
-                        flagged = 0;
 
 			data_pointers = emsmdbp_object_table_get_row_props(NULL, emsmdbp_ctx, object, table->numerator, MAPISTORE_LIVEFILTERED_QUERY, &retvals);
 			if (data_pointers) {
 				found = true;
-				for (i = 0; i < table->prop_count; i++) {
-					if (retvals[i] != MAPI_E_SUCCESS) {
-						flagged = 1;
-					}
-				}
-
-				if (flagged) {
-					libmapiserver_push_property(mem_ctx, 
-								    0x0000000b, (const void *)&flagged,
-								    &row, 0, 0, 0);
-				}
-				else {
-					libmapiserver_push_property(mem_ctx, 
-								    0x00000000, (const void *)&flagged,
-								    &row, 0, 1, 0);
-				}
-                                
-				/* Push the properties */
-				for (i = 0; i < table->prop_count; i++) {
-					property = table->properties[i];
-					retval = retvals[i];
-					if (retval == MAPI_E_NOT_FOUND) {
-						property = (property & 0xFFFF0000) + PT_ERROR;
-						data = &retval;
-					}
-					else {
-						data = data_pointers[i];
-					}
-                                
-					libmapiserver_push_property(mem_ctx,
-								    property, data, &row,
-								    flagged?PT_ERROR:0, flagged, 0);
-				}
+				/* every failed column as PT_ERROR, whatever its error (as RopQueryRows) */
+				emsmdbp_fill_table_row_blob(mem_ctx, emsmdbp_ctx, &row, table->prop_count,
+							    table->properties, data_pointers, retvals);
 				talloc_free(retvals);
 				talloc_free(data_pointers);
                         }
@@ -1044,56 +970,31 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopFindRow(TALLOC_CTX *mem_ctx,
 
 		break;
 	case false:
-		/* Lookup the properties and check if we need to flag the PropertyRow blob */
+		/* a term not evaluated finds no row: never a wrong one (Outlook would write over it) */
+		if (!mapistore_restriction_supported(&request.res)) {
+			table->numerator = table->denominator;
+		}
 		while (!found && table->numerator < table->denominator) {
-                        flagged = 0;
-
 			if (!oxctabl_openchangedb_row_matches(mem_ctx, emsmdbp_ctx, object->backend_object,
-							      emsmdbp_table_row_position(table, table->numerator), &request.res, 0)) {
+							      emsmdbp_table_row_position(table, table->numerator), &request.res)) {
 				table->numerator++;
 				continue;
 			}
 			data_pointers = emsmdbp_object_table_get_row_props(NULL, emsmdbp_ctx, object, table->numerator, MAPISTORE_PREFILTERED_QUERY, &retvals);
 			if (data_pointers) {
 				found = true;
-				for (i = 0; i < table->prop_count; i++) {
-					if (retvals[i] != MAPI_E_SUCCESS) {
-						flagged = 1;
-					}
-				}
-
-				if (flagged) {
-					libmapiserver_push_property(mem_ctx, 
-								    0x0000000b, (const void *)&flagged,
-								    &row, 0, 0, 0);
-				}
-				else {
-					libmapiserver_push_property(mem_ctx, 
-								    0x00000000, (const void *)&flagged,
-								    &row, 0, 1, 0);
-				}
-                                
-				/* Push the properties */
-				for (i = 0; i < table->prop_count; i++) {
-					property = table->properties[i];
-					retval = retvals[i];
-					if (retval == MAPI_E_NOT_FOUND) {
-						property = (property & 0xFFFF0000) + PT_ERROR;
-						data = &retval;
-					}
-					else {
-						data = data_pointers[i];
-					}
-                                
-					libmapiserver_push_property(mem_ctx,
-								    property, data, &row,
-								    flagged?PT_ERROR:0, flagged, 0);
-				}
+				/* every failed column as PT_ERROR, whatever its error (as RopQueryRows) */
+				emsmdbp_fill_table_row_blob(mem_ctx, emsmdbp_ctx, &row, table->prop_count,
+							    table->properties, data_pointers, retvals);
 				talloc_free(retvals);
 				talloc_free(data_pointers);
                         } else {
 				table->numerator++;
 			}
+		}
+		if (!found) {
+			OC_DEBUG(3, "FindRow on an openchangedb table (%u rows): no row matches %s\n", table->denominator,
+				 ndr_print_struct_string(mem_ctx, (ndr_print_fn_t) ndr_print_mapi_SRestriction, "res", &request.res));
 		}
 		/* Adjust parameters */
 		if (found) {

@@ -1,0 +1,15 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Example//Long//EN
+BEGIN:VEVENT
+UID:55555555-aaaa-bbbb-cccc-000000000005
+SUMMARY:Pauta longa
+DTSTART:20261202T120000Z
+DTEND:20261202T130000Z
+DTSTAMP:20261120T150000Z
+DESCRIPTION:Pauta: ação, decisão\; revisão de orçamento\, prazos e res
+ ponsáveis.\nSegunda linha: coração, atenção, não esquecer ç ã é 
+ ü ñ — fim da descrição muito longa para forçar dobras em várias li
+ nhas\nTerceira: último item\, com vírgula\; e ponto-e-vírgula.
+END:VEVENT
+END:VCALENDAR

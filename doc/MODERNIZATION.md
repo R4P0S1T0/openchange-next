@@ -659,6 +659,82 @@ Open:
 - the member FN Outlook writes is `Name (address)`; the indexing still allocates a second fid for
   some folders (also seen for IMAP folders before M6).
 
+
+## M6 slice 2: Outlook appointments in SOGo over CalDAV (2026-11-24)
+
+Branch `m6-calendar` (spec `docs/superpowers/specs/2026-11-23-m6-calendar-caldav-design.md`, plan
+`docs/superpowers/plans/2026-11-23-m6-calendar-caldav.md`). Configuration is `mapistore:dav_calendar_url`
+([MAPIHTTP.md](MAPIHTTP.md#caldav-calendar-m6-slice-2)); it needs libical with `--enable-mapistore-dav`.
+
+What it does:
+
+- every SOGo calendar is an Outlook calendar folder (`personal` is the default Calendar);
+- appointments in both directions: subject, location, start/end with time zone, all-day, body,
+  reminder, busy status, private flag, categories;
+- recurring series (daily, weekly, monthly by day and n-th weekday, yearly; end by count, date
+  or never) with exceptions and deleted occurrences, each exception an embedded message;
+- invites (an event with attendees) are read-only except reminder, categories, busy status,
+  class and description; Outlook's other edits to them are refused;
+- field-by-field merge as in slice 1; a true conflict keeps the later edit and writes the other
+  value as a conflict line in the description, also for series rule vs. exceptions;
+- a series SOGo can hold but this slice cannot map (RDATE, several RRULEs, a rule that cannot be
+  expanded) is shown with an "unsupported series" line and is not written back.
+
+Known shortcuts (`shortcut:` comments under `mapiproxy/libmapistore/backends/dav/`):
+
+- an exception's embedded message has no recipients, and its MID is the series' MID;
+- an exception that names no original start is dropped; exceptions beyond 55 years of a daily
+  series are treated as stale;
+- a dismissed reminder is told apart from "reminder off" by the signal time (absent or "never",
+  the stored reminder's); absolute and `RELATED=END` triggers read as no reminder;
+- an override's merge base is its row for the version Outlook was last shown, not the version its
+  PCL names;
+- a floating series reads values of other zones as UTC, and a floating DTSTART gets a UTC
+  RECURRENCE-ID;
+- monthly day 29-31 means "or the last day" in Outlook while iCal skips such months;
+- the ANSI copy of an exception's text is Latin-1 only (Outlook reads the Unicode copy);
+- time zones: the server's zone is described as the fixed offset it has at the event's date;
+  RDATE as DATE, UTC or PERIOD is not read; one standard and one daylight change per year; only
+  the relative (n-th weekday) rule form is accepted from Outlook; a multi-year rule assumes its
+  own previous rule;
+- an edit landing between the GET and the DELETE is lost (a server that honours If-Match closes it);
+- the server's listing order is taken as stable; another session open on the same calendar keeps
+  the old ID until it ends; tdb indexing keeps fingerprints in memory only;
+- reminders: a dismiss is kept as `ACKNOWLEDGED` (RFC 9074) on the alarm; a series' next reminder is
+  its first occurrence after that and after the series was last written (`LAST-MODIFIED`), so a
+  series made elsewhere does not come with an overdue reminder;
+- online mode: search folders (Reminders, To-Do, Contact Search) are created native in openchangedb
+  and stay empty (their criteria are kept in memory and not run), so online Outlook shows no
+  reminders.
+
+The branch passed `.build/labcheck.sh` (26 checks, all but `check-mysql-live`, which needs a
+database) at `e3e03351` and runs on the lab. Acceptance with Outlook (lab, terminal server, Outlook M365
+classic 16.0.19127, `teste@`, 2026-11-30 and 2026-12-01; "phone" is a CalDAV client writing to
+SOGo):
+
+| Test | Result |
+| --- | --- |
+| 1 Existing events and every calendar appear in Outlook at the right hour; a calendar created on either side appears on the other | partial: events at the right hour (Lisbon 10:00 shows 07:00, all-day, series); a calendar created in SOGo appears; one created in Outlook not tried |
+| 2 Outlook create/edit/delete (single, all-day, series) reaches webmail and phone | partial: create (single, cached and online) and moving an occurrence reach SOGo; delete not tried apart from a meeting's Accept |
+| 3 Webmail/phone create/edit/delete reaches Outlook in about a minute | ok for create (CalDAV-created events and invites show within about a minute); edit/delete not tried |
+| 4 Weekly series from the phone; one occurrence moved and another deleted in webmail match in Outlook, and the reverse | ok for moved and renamed occurrences both ways; a deleted occurrence not tried |
+| 5 A phone-only alarm and an `X-` property survive an Outlook edit; an invite keeps its attendees after an Outlook reminder change | covered by `check-dav-backend`; not tried in Outlook |
+| 6 Offline conflicts: move vs. rename keeps both; both move, the later wins and the other time goes to the description; delete offline + webmail edit keeps the event | pending (lab) |
+| 7 SOGo stopped: mail and contacts keep working, Calendar errors cleanly | pending (lab) |
+
+Meetings (2026-12-01): an invite from another SOGo user shows in Outlook with its organizer and the
+Accept/Tentative/Decline ribbon; Accept reaches the organizer (SOGo shows the attendee ACCEPTED).
+Outlook's Accept deletes the item and writes it again as a new one: the backend keeps the deleted
+meeting and writes it back with its organizer and attendees, then the answer (two PUTs, since SOGo
+passes an attendee's answer on only when it changes an event it has).
+
+Outlook in online mode (Cached Exchange Mode off, 2026-12-01) works: Inbox listed and messages
+open, contacts listed, calendar month and list views (series, moved occurrence), a new
+appointment reaches SOGo. What it took: table rows carry PidTagInstID/PidTagInstanceNum, table
+cursors (SeekRow end, backward QueryRows), search folders at the mailbox root and their criteria,
+FindRow and Restrict on native tables, native tables sorted, owner access/rights on DAV folders and
+the appointment properties Exchange always gives.
+
 ## Status on 2026-10-28
 
 The complete default native build and selected Python components now build/run with modern
