@@ -499,14 +499,12 @@ static const enum MAPITAGS recipient_columns[] = {
 	PidTagEntryId,
 };
 
-/* An appointment's ATTENDEE lines as its recipients (the organizer is its sender); none: no recipients. */
-static enum mapistore_error attendee_recipients(struct mapistore_message *msg, const struct dav_ical *ic)
+/* Attendees as recipients (the organizer is the sender); none: no recipients. */
+static enum mapistore_error attendee_recipients(struct mapistore_message *msg, const struct dav_cal_attendee *a, size_t n)
 {
-	struct dav_cal_attendee	*a;
-	size_t			n, i;
+	size_t			i;
 	void			**d;
 
-	a = dav_cal_attendees(msg, ic, &n);
 	if (!n) return MAPISTORE_SUCCESS;
 	msg->columns->aulPropTag = talloc_memdup(msg->columns, recipient_columns, sizeof recipient_columns);
 	msg->recipients = talloc_zero_array(msg, struct mapistore_message_recipient, n);
@@ -514,8 +512,8 @@ static enum mapistore_error attendee_recipients(struct mapistore_message *msg, c
 	msg->columns->cValues = sizeof recipient_columns / sizeof recipient_columns[0];
 	for (i = 0; i < n; i++) {
 		if (!(d = talloc_zero_array(msg->recipients, void *, msg->columns->cValues))) return MAPISTORE_ERR_NO_MEMORY;
-		d[0] = d[4] = a[i].name;
-		d[1] = d[3] = a[i].email;
+		d[0] = d[4] = talloc_strdup(d, a[i].name ? a[i].name : "");
+		d[1] = d[3] = talloc_strdup(d, a[i].email ? a[i].email : "");
 		d[2] = talloc_strdup(d, "SMTP");
 		d[5] = dav_one_off(d, a[i].name, a[i].email);
 		msg->recipients[i].type = a[i].type;
@@ -531,6 +529,8 @@ static enum mapistore_error get_message_data(void *object, TALLOC_CTX *mem_ctx, 
 	struct dav_message		*m = object;
 	struct mapistore_message	*msg;
 	void				*name = NULL;
+	size_t				n = 0;
+	struct dav_cal_attendee		*a;
 
 	if (!m || m->type != DAV_OBJ_MESSAGE || !msgp) {
 		return MAPISTORE_ERR_INVALID_PARAMETER;
@@ -549,11 +549,48 @@ static enum mapistore_error get_message_data(void *object, TALLOC_CTX *mem_ctx, 
 		return MAPISTORE_ERR_NO_MEMORY;
 	}
 	/* shortcut: an exception's embedded message has no recipients; give it the override's ATTENDEEs when the write path needs them */
-	if (m->ical && !m->ovr && attendee_recipients(msg, m->ical) != MAPISTORE_SUCCESS) {
+	a = m->ical ? (m->ovr ? NULL : dav_cal_attendees(msg, m->ical, &n)) : (n = m->nrcpt, m->rcpt);
+	if (attendee_recipients(msg, a, a ? n : 0) != MAPISTORE_SUCCESS) {
 		talloc_free(msg);
 		return MAPISTORE_ERR_NO_MEMORY;
 	}
 	*msgp = msg;
+	return MAPISTORE_SUCCESS;
+}
+
+/* Kept for the message not saved yet only: Outlook's online answer copies the meeting to a new item and reads
+   them back (ReloadCachedInformation). shortcut: a save writes no ATTENDEE from them (the answer merges into the
+   stored meeting); add that for meetings organized online. */
+static enum mapistore_error modify_recipients(void *object, struct SPropTagArray *columns, uint16_t count,
+					      struct mapistore_message_recipient *recipients)
+{
+	struct dav_message	*m = object;
+	struct dav_cal_attendee	*a;
+	int			smtp = -1;
+	uint32_t		i, j;
+
+	if (!m || m->type != DAV_OBJ_MESSAGE || !columns || columns->cValues < 2 || (count && !recipients)) {
+		return MAPISTORE_ERR_INVALID_PARAMETER;
+	}
+	for (j = 2; j < columns->cValues; j++) {
+		if (columns->aulPropTag[j] == PidTagSmtpAddress) smtp = j;
+	}
+	/* shortcut: the list replaces the previous one (CopyTo's whole list; ModifyRecipients' row ids ignored) */
+	if (!(a = talloc_zero_array(m, struct dav_cal_attendee, count ? count : 1))) return MAPISTORE_ERR_NO_MEMORY;
+	for (i = 0; i < count; i++) {
+		void **d = recipients[i].data;
+
+		a[i].name = talloc_strdup(a, d && d[0] ? d[0] : "");
+		a[i].email = talloc_strdup(a, d && smtp >= 0 && d[smtp] ? d[smtp] : d && d[1] ? d[1] : "");
+		a[i].type = recipients[i].type;
+		if (!a[i].name || !a[i].email) {
+			talloc_free(a);
+			return MAPISTORE_ERR_NO_MEMORY;
+		}
+	}
+	talloc_free(m->rcpt);
+	m->rcpt = a;
+	m->nrcpt = count;
 	return MAPISTORE_SUCCESS;
 }
 
@@ -1710,6 +1747,7 @@ void dav_message_fill(struct mapistore_backend *backend)
 	backend->message.create_attachment = create_attachment;
 	backend->properties.set_properties = set_properties;
 	backend->message.get_message_data = get_message_data;
+	backend->message.modify_recipients = modify_recipients;
 	backend->message.get_attachment_table = get_attachment_table;
 	backend->message.open_attachment = open_attachment;
 	backend->message.open_embedded_message = open_embedded_message;

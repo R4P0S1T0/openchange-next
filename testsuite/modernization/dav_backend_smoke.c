@@ -4608,6 +4608,20 @@ static int test_cal_online_answer_create_first(void)
     CHECK((f2 = calendar("personal")) && f2->ctx != f->ctx && cal_mid(f2, "Convite 2") == mid);
     t = &f2->ctx->cal_tags;
     CHECK(B.folder.create_message(f2, root, mid2, 0, &msg) == MAPISTORE_SUCCESS);
+    /* Outlook's CopyTo gives the new item the meeting's attendees and reads them back before the save */
+    {
+        enum MAPITAGS cols[] = { PidTagDisplayName, PidTagEmailAddress, PidTagSmtpAddress };
+        struct SPropTagArray columns = { .cValues = 3, .aulPropTag = cols };
+        void *row[] = { talloc_strdup(root, "U"), talloc_strdup(root, "/o=x/cn=u"), talloc_strdup(root, "u@example.invalid") };
+        struct mapistore_message_recipient r = { .type = MAPI_TO, .data = row };
+        struct mapistore_message *md;
+
+        CHECK(B.message.modify_recipients(msg, &columns, 1, &r) == MAPISTORE_SUCCESS);
+        talloc_free(row[0]);
+        CHECK(B.message.get_message_data(msg, root, &md) == MAPISTORE_SUCCESS && md->recipients_count == 1);
+        CHECK(md->recipients[0].type == MAPI_TO && !strcmp(md->recipients[0].data[0], "U") &&
+              !strcmp(md->recipients[0].data[1], "u@example.invalid"));
+    }
     CHECK(B.properties.set_properties(msg, props(6, PidTagMessageClass, "IPM.Appointment", PidTagSubject, "Convite 2",
                                                  t->start_whole, ft_at(ft_utc(2026, 12, 4, 17, 0)), t->end_whole, ft_at(ft_utc(2026, 12, 4, 18, 0)),
                                                  t->global_object_id, goid, t->response_status, &tentative)) == MAPISTORE_SUCCESS);
