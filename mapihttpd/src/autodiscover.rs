@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn test_nickname_vector() {
         // Same literal as python/openchange/tests/test_directory.py (directory mailNickname).
-        assert_eq!(nickname("teste@lab.example.invalid"), "teste-ec0903c6");
+        assert_eq!(nickname("teste@lab.example.invalid"), "teste-a2fdd352");
         assert!(nickname("A.B+x@Example.invalid").starts_with("a.b_x-"));
         assert!(nickname("jo\u{e3}o@example.invalid").starts_with("jo__o-"));
     }

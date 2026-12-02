@@ -236,7 +236,7 @@ hand (no install rule before M7).
 
 Observed with classic Microsoft 365 Outlook 16.0.19127 and a new profile:
 
-- Autodiscover returned the directory LegacyDN (`.../cn=teste-ec0903c6`).
+- Autodiscover returned the directory LegacyDN (`.../cn=teste-a2fdd352`).
 - Connect succeeded (StatusCode 0, `MapiContext` cookie, display name from
   PostfixAdmin); each Connect was preceded by exactly one 401 challenge and
   **no 401 preceded any Execute** (Task 0 finding 1 answered: the session

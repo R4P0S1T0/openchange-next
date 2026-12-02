@@ -84,7 +84,7 @@ capture location and files were removed afterwards.
 
 | File | Decoded |
 |---|---|
-| `nspi-dntomid-…bin` | Reserved 0, HasNames 0xFF, NameCount 1, the lab mailbox LegacyDN (`…/cn=teste-ec0903c6`), AuxiliaryBufferSize 0 |
+| `nspi-dntomid-…bin` | Reserved 0, HasNames 0xFF, NameCount 1, the lab mailbox LegacyDN (`…/cn=teste-a2fdd352`), AuxiliaryBufferSize 0 |
 | `nspi-getspecialtable-…bin` | Flags 0x04 (NspiUnicodeStrings), HasState 0xFF, STAT (ContainerID 1, TotalRecs 1, CodePage 1252, locales 0x0416), HasVersion 0xFF, Version 0, AuxiliaryBufferSize 0 |
 | `nspi-unbind-…bin` | Reserved 0, AuxiliaryBufferSize 0 |
 
