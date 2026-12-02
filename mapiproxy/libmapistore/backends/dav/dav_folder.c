@@ -490,6 +490,39 @@ struct dav_item *dav_item_by_uid(struct dav_context *ctx, const char *uid)
 	return NULL;
 }
 
+/* An older MID whose href passed to a newer one (dav_item_put) keeps it, with this suffix, until Outlook deletes it:
+   Outlook online writes its answer to someone else's meeting as a new item and still holds its copy meanwhile. */
+#define DAV_ALIAS "#was"
+
+static bool is_alias(const char *uri)
+{
+	size_t n = uri ? strlen(uri) : 0;
+
+	return n > strlen(DAV_ALIAS) && strcmp(uri + n - strlen(DAV_ALIAS), DAV_ALIAS) == 0;
+}
+
+/* The item an older MID still names (see DAV_ALIAS), or NULL. */
+struct dav_item *dav_item_by_alias(struct dav_context *ctx, uint64_t mid)
+{
+	struct dav_item	*found = NULL;
+	char		*uri = NULL, *u;
+	bool		soft;
+	size_t		i;
+
+	if (ctx->ictx->get_uri(ctx->ictx, ctx->username, NULL, mid, &uri, &soft) != MAPISTORE_SUCCESS || !is_alias(uri)) {
+		talloc_free(uri);
+		return NULL;
+	}
+	uri[strlen(uri) - strlen(DAV_ALIAS)] = '\0';
+	for (i = 0; i < ctx->nitems && !found; i++) {
+		u = dav_item_uri(NULL, ctx, ctx->items[i].norm);
+		if (u && strcmp(u, uri) == 0) found = &ctx->items[i];
+		talloc_free(u);
+	}
+	talloc_free(uri);
+	return found;
+}
+
 static bool deleted_add(struct dav_context *ctx, uint64_t mid)
 {
 	size_t i;
@@ -764,7 +797,7 @@ enum mapistore_error dav_item_put(struct dav_context *ctx, uint64_t mid, const c
 	char			*norm = tmp ? dav_href_norm(tmp, href) : NULL, *uri = norm ? dav_item_uri(tmp, ctx, norm) : NULL, *old;
 	struct dav_item		*it;
 	enum mapistore_error	ret;
-	bool			soft;
+	bool			soft, have, alias;
 	size_t			i;
 
 	if (!uri) {
@@ -775,17 +808,22 @@ enum mapistore_error dav_item_put(struct dav_context *ctx, uint64_t mid, const c
 	for (i = ctx->nitems; i > 0; i--) {
 		if (ctx->items[i - 1].mid == mid && strcmp(ctx->items[i - 1].norm, norm) != 0) item_free(ctx, i - 1);
 	}
+	have = ictx->get_uri(ictx, ctx->username, tmp, mid, &old, &soft) == MAPISTORE_SUCCESS;
+	alias = have && is_alias(old);
 	/* an href another MID holds passes to this one (Outlook online writes its answer to a meeting as a new item
-	   before deleting its copy): the old MID is gone, so its delete then finds nothing to remove */
-	if ((it = item_find(ctx, norm, NULL)) && it->mid != mid) {
-		if (ictx->del_fmid(ictx, ctx->username, it->mid, MAPISTORE_PERMANENT_DELETE) != MAPISTORE_SUCCESS ||
+	   before deleting its copy); the older MID stays an alias of it (DAV_ALIAS), so Outlook can still open its
+	   copy, and its delete then removes nothing. A save through that alias leaves the href with the newer MID. */
+	if (!alias && (it = item_find(ctx, norm, NULL)) && it->mid != mid) {
+		if (ictx->update_fmid(ictx, ctx->username, it->mid, talloc_asprintf(tmp, "%s%s", uri, DAV_ALIAS)) != MAPISTORE_SUCCESS ||
 		    !deleted_add(ctx, it->mid)) {
 			talloc_free(tmp);
 			return MAPISTORE_ERR_DATABASE_OPS;
 		}
 		it->mid = mid;
 	}
-	if (ictx->get_uri(ictx, ctx->username, tmp, mid, &old, &soft) != MAPISTORE_SUCCESS) {
+	if (alias) {
+		ret = MAPISTORE_SUCCESS;
+	} else if (!have) {
 		ret = ictx->add_fmid(ictx, ctx->username, mid, uri);
 	} else {
 		ret = strcmp(old, uri) == 0 ? MAPISTORE_SUCCESS : ictx->update_fmid(ictx, ctx->username, mid, uri);
@@ -795,7 +833,7 @@ enum mapistore_error dav_item_put(struct dav_context *ctx, uint64_t mid, const c
 		item_drop_card(ctx, it);
 		it->card = talloc_steal(ctx, card);
 		it->ical = talloc_steal(ctx, ical);
-		deleted_remove(ctx, mid);
+		if (!alias) deleted_remove(ctx, mid);
 	}
 	talloc_free(tmp);
 	return ret;
@@ -1132,6 +1170,27 @@ static enum mapistore_error remove_card(struct dav_folder *f, uint64_t mid, cons
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
 	ctx = f->ctx;
+	/* an older MID of an item a newer one took (DAV_ALIAS): Outlook drops its copy, the item stays */
+	{
+		char		*uri = NULL;
+		bool		soft;
+		uint64_t	now;
+
+		if (ctx->ictx->get_uri(ctx->ictx, ctx->username, NULL, mid, &uri, &soft) == MAPISTORE_SUCCESS && is_alias(uri)) {
+			uri[strlen(uri) - strlen(DAV_ALIAS)] = '\0';
+			/* this context may still list the item under the older MID */
+			if ((it = dav_item_by_mid(ctx, mid)) &&
+			    ctx->ictx->get_fmid(ctx->ictx, ctx->username, uri, false, &now, &soft) == MAPISTORE_SUCCESS) {
+				it->mid = now;
+			}
+			talloc_free(uri);
+			if (ctx->ictx->del_fmid(ctx->ictx, ctx->username, mid, MAPISTORE_PERMANENT_DELETE) != MAPISTORE_SUCCESS) {
+				return MAPISTORE_ERR_DATABASE_OPS;
+			}
+			return deleted_add(ctx, mid) ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+		}
+		talloc_free(uri);
+	}
 	if (!(it = dav_item_by_mid(ctx, mid))) {
 		ret = dav_context_resync(ctx);
 		if (ret != MAPISTORE_SUCCESS) return ret;
@@ -1142,19 +1201,6 @@ static enum mapistore_error remove_card(struct dav_folder *f, uint64_t mid, cons
 	if (!norm) {
 		talloc_free(tmp);
 		return MAPISTORE_ERR_NO_MEMORY;
-	}
-	/* another context passed the href to a newer MID (dav_item_put): this MID is gone already */
-	{
-		uint64_t	now;
-		bool		soft = false;
-		char		*uri = dav_item_uri(tmp, ctx, norm);
-
-		if (uri && ctx->ictx->get_fmid(ctx->ictx, ctx->username, uri, false, &now, &soft) == MAPISTORE_SUCCESS &&
-		    now != mid) {
-			it->mid = now;
-			talloc_free(tmp);
-			return deleted_add(ctx, mid) ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
-		}
 	}
 	if (pcl) {
 		if (dav_fp_version_get(ctx->fp, tmp, ctx->username, norm, pcl, fp, &etag) != MAPISTORE_SUCCESS) etag = NULL;

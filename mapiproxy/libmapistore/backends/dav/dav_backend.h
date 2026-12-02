@@ -176,6 +176,8 @@ enum mapistore_error dav_context_resync(struct dav_context *);
 struct dav_item *dav_item_by_mid(struct dav_context *, uint64_t mid);
 /* The calendar's event with this UID (its master's), or NULL. */
 struct dav_item *dav_item_by_uid(struct dav_context *, const char *uid);
+/* The item an older MID still names: Outlook online keeps its copy of a meeting it answered until it deletes it. */
+struct dav_item *dav_item_by_alias(struct dav_context *, uint64_t mid);
 /* Fetches the cards not cached yet (addressbook-multiget). */
 enum mapistore_error dav_context_fetch(struct dav_context *);
 char *dav_item_uri(TALLOC_CTX *, struct dav_context *, const char *norm);
