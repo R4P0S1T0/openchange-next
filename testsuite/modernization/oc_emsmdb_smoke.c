@@ -1430,6 +1430,35 @@ static int test_notify_row_modified(void)
     return 0;
 }
 
+/* Online Outlook keeps its folder views (contents tables) open: a changed folder tells them TABLE_CHANGED and
+   Outlook reads them again; a stale calendar view stayed otherwise (lab). Hierarchy tables do not hear of it. */
+static int test_notify_contents_changed(void)
+{
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct EcDoRpc_MAPI_REPL note;
+    struct mapi_handles *th;
+    uint32_t table;
+    void *data;
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK((table = open_hierarchy(session, 0)) != 0);	/* not deep: not tracked as a hierarchy table */
+    CHECK(mapi_handles_search(session->ctx->handles_ctx, table, &th) == MAPI_E_SUCCESS &&
+          mapi_handles_get_private_data(th, &data) == MAPI_E_SUCCESS && data);
+    emsmdbp_notify_track_contents(session->ctx, data, table, 0, first_fids[5]);
+    CHECK(emsmdbp_notify_folder_changed(session->ctx, first_fids[5], EMSMDBP_FOLDER_MODIFIED) == 0);
+    CHECK(emsmdbp_notify_contents_changed(session->ctx, first_fids[4]) == 0);
+    CHECK(emsmdbp_notify_contents_changed(session->ctx, first_fids[5]) == 1);
+    CHECK(emsmdbp_notify_contents_changed(session->ctx, first_fids[5]) == 1);	/* replaces the queued one */
+    CHECK(execute_notifies(session, 4096, &note) == 1);
+    CHECK(note.u.mapi_Notify.NotificationHandle == table);
+    CHECK(note.u.mapi_Notify.NotificationType == (fnevTableModified | 0x8000));
+    CHECK(note.u.mapi_Notify.NotificationData.ContentsTableChange.TableEvent == TABLE_CHANGED);
+    CHECK(mapi_handles_delete(session->ctx->handles_ctx, table) == MAPI_E_SUCCESS);	/* released: untracked */
+    CHECK(emsmdbp_notify_contents_changed(session->ctx, first_fids[5]) == 0);
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
 /* Online mode moves table cursors (RopSeekRow, backward RopQueryRows): the end is after the last row, a backward
    read returns the rows before the cursor, and an empty table keeps its cursor at 0 (was 0xFFFFFFFF). */
 static int seek(oc_emsmdb_session *session, uint32_t table, uint8_t origin, int32_t offset, struct SeekRow_repl *out)
@@ -2119,7 +2148,7 @@ int main(int argc, char **argv)
         test_connect_success() || test_connect_dn_case_insensitive() || test_connect_other_users_dn() ||
         test_connect_inactive() || test_connect_unknown_user() || test_connect_filter_metacharacters() ||
         test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_table_cursor_end_and_backward() || test_table_instance_props() || test_import_hierarchy_change_without_class() ||
-        test_notify_row_modified() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
+        test_notify_row_modified() || test_notify_contents_changed() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
         test_address_types_locale_fallback() ||
         test_get_message_status_reply_ropid() ||
         test_logon_private_mailbox() || test_logon_other_users_dn() ||
