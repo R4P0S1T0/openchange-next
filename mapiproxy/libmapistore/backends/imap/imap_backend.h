@@ -153,6 +153,7 @@ struct imap_draft {
 	uint32_t		recipient_count;
 	struct imap_attachment	*attachments;	/* content_id set: inline in the HTML */
 	uint32_t		attachment_count;
+	struct SRow		*props;		/* what Outlook set that the draft does not render: read back, not sent */
 	bool			dirty;
 };
 

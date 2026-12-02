@@ -437,7 +437,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopCreateMessage(TALLOC_CTX *mem_ctx,
 
 	/* Set default properties for message: MS-OXCMSG 3.2.5.2 */
 	aRow.ulAdrEntryPad = 0;
-	aRow.lpProps = talloc_array(mem_ctx, struct SPropValue, 23);
+	aRow.lpProps = talloc_array(mem_ctx, struct SPropValue, 24);
 	aRow.cValues = 0;
 
 	pt_long = 0x1;
@@ -507,7 +507,21 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopCreateMessage(TALLOC_CTX *mem_ctx,
 	set_SPropValue_proptag(aRow.lpProps + aRow.cValues, PR_LAST_MODIFIER_ENTRYID, (const void *)pt_binary);
 	aRow.cValues++;
 
-	/* TODO: some required properties are not set: PidTagSearchKey, PidTagMessageSize, PidTagSecurityDescriptor */
+	/* MS-OXCMSG 3.2.5.2: Outlook reads it back from the meeting response it creates in the Outbox ("An object
+	   could not be found" when missing). */
+	{
+		struct GUID		key = GUID_random();
+		struct SBinary_short	*search_key = talloc_zero(mem_ctx, struct SBinary_short);
+
+		if (search_key) {
+			search_key->cb = sizeof key;
+			search_key->lpb = talloc_memdup(search_key, &key, sizeof key);
+			set_SPropValue_proptag(aRow.lpProps + aRow.cValues, PidTagSearchKey, (const void *)search_key);
+			aRow.cValues++;
+		}
+	}
+
+	/* TODO: some required properties are not set: PidTagMessageSize, PidTagSecurityDescriptor */
 	emsmdbp_object_set_properties(emsmdbp_ctx, message_object, &aRow);
 
 	OC_DEBUG(0, "CreateMessage: 0x%.16"PRIx64": mapistore = %s\n", folderID, mapistore ? "true" : "false");

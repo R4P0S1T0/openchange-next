@@ -1582,7 +1582,7 @@ static const enum MAPITAGS message_candidates[] = {
 static const enum MAPITAGS appointment_candidates[] = {
 	PidTagMessageClass, PidTagSubject, PidTagNormalizedSubject, PidTagBody, PidTagSensitivity, PidTagStartDate,
 	PidTagEndDate, PidTagSentRepresentingName, PidTagSentRepresentingEmailAddress, PidTagSentRepresentingAddressType,
-	PidTagSenderName, PidTagSenderEmailAddress, PidTagSenderAddressType, PidTagMid, PidTagFolderId, PidTagParentFolderId,
+	PidTagSenderName, PidTagSenderEmailAddress, PidTagSenderAddressType, PidTagSentRepresentingEntryId, PidTagSenderEntryId, PidTagMid, PidTagFolderId, PidTagParentFolderId,
 	PidTagChangeNumber, PidTagChangeKey, PidTagPredecessorChangeList, PidTagLastModificationTime, PidTagMessageFlags,
 	PidTagRead, PidTagHasAttachments, PidTagImportance, PidTagIconIndex, PidTagMessageStatus,
 };

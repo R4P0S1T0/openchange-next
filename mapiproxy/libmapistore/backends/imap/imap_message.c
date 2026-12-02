@@ -1035,6 +1035,61 @@ static struct Binary_r *binary(TALLOC_CTX *mem_ctx, const void *data, size_t len
 	return (len && !b->lpb) ? NULL : b;
 }
 
+/* A property the draft does not render, kept (a copy) so Outlook reads back what it set: a meeting
+   response's search key ("An object could not be found" without it), its named properties.
+   shortcut: kept while the message is open; not stored in IMAP, so a reopened draft has lost them. */
+static enum mapistore_error keep_prop(struct imap_draft *d, const struct SPropValue *p)
+{
+	struct SPropValue	copy;
+	uint32_t		i;
+
+	if ((p->ulPropTag & 0xFFFF) == PT_ERROR || (p->ulPropTag & 0xFFFF) == PT_OBJECT) {
+		return MAPISTORE_SUCCESS;
+	}
+	if (!d->props && !(d->props = talloc_zero(d, struct SRow))) {
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	mapi_copy_spropvalues(d->props, (struct SPropValue *) p, &copy, 1);
+	for (i = 0; i < d->props->cValues && d->props->lpProps[i].ulPropTag != p->ulPropTag; i++);
+	if (i == d->props->cValues) {
+		struct SPropValue *grown = talloc_realloc(d->props, d->props->lpProps, struct SPropValue, i + 1);
+
+		if (!grown) {
+			return MAPISTORE_ERR_NO_MEMORY;
+		}
+		d->props->lpProps = grown;
+		d->props->cValues++;
+	}
+	d->props->lpProps[i] = copy;
+	return MAPISTORE_SUCCESS;
+}
+
+/* A kept value as a talloc chunk of its own: emsmdb talloc_reference()s every value it gets. */
+static void *kept_value(TALLOC_CTX *mem_ctx, const struct imap_draft *d, enum MAPITAGS tag)
+{
+	union SPropValue_CTR	*v;
+	struct SPropValue	copy;
+	uint32_t		i;
+
+	for (i = 0; d && d->props && i < d->props->cValues; i++) {
+		struct SPropValue *p = &d->props->lpProps[i];
+
+		if ((enum MAPITAGS) p->ulPropTag != tag) {
+			continue;
+		}
+		if ((tag & 0xFFFF) == PT_UNICODE || (tag & 0xFFFF) == PT_STRING8) {
+			return p->value.lpszW ? talloc_strdup(mem_ctx, p->value.lpszW) : NULL;
+		}
+		if (!(v = talloc_zero(mem_ctx, union SPropValue_CTR))) {
+			return NULL;
+		}
+		mapi_copy_spropvalues(v, p, &copy, 1);
+		*v = copy.value;
+		return v;
+	}
+	return NULL;
+}
+
 _PUBLIC_ enum mapistore_error imap_message_properties(void *object, TALLOC_CTX *mem_ctx, uint16_t count,
 						      enum MAPITAGS *tags, struct mapistore_property_data *data)
 {
@@ -1042,9 +1097,11 @@ _PUBLIC_ enum mapistore_error imap_message_properties(void *object, TALLOC_CTX *
 	uint16_t		i;
 
 	for (i = 0; i < count; i++) {
-		void *v;
+		void *v = m->draft ? kept_value(mem_ctx, m->draft, tags[i]) : NULL;
 
-		switch (tags[i]) {
+		switch (v ? 0 : tags[i]) {
+		case 0:
+			break;
 		case PidTagBody:
 			v = talloc_strdup(mem_ctx, m->body);
 			break;
@@ -1386,7 +1443,11 @@ static enum mapistore_error draft_set_properties(struct imap_message *m, struct 
 		case PidTagInternetCodepage:		d->html_codepage = p->value.l; break;
 		case PidTagMessageFlags:		d->sent = !(p->value.l & MSGFLAG_UNSENT); break;
 		case PidTagDeleteAfterSubmit:		d->delete_after_submit = p->value.b; break;
-		default:				break;
+		default:
+			if (keep_prop(d, p) != MAPISTORE_SUCCESS) {
+				return MAPISTORE_ERR_NO_MEMORY;
+			}
+			break;
 		}
 		if (field && str) {
 			*field = talloc_strdup(d, str);

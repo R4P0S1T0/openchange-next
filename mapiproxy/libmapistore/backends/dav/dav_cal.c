@@ -840,6 +840,10 @@ static enum mapistore_error organizer_props(TALLOC_CTX *mem, const struct dav_ic
 	cn = dav_line_param(mem, org, "CN");
 	if (tg == PidTagSentRepresentingName || tg == PidTagSenderName) *v = cn ? cn : talloc_strdup(mem, strip_mailto(org->value));
 	else if (tg == PidTagSentRepresentingAddressType || tg == PidTagSenderAddressType) *v = talloc_strdup(mem, "SMTP");
+	else if (tg == PidTagSentRepresentingEntryId || tg == PidTagSenderEntryId) {
+		*v = dav_one_off(mem, cn, strip_mailto(org->value));
+		talloc_free(cn);
+	}
 	else *v = talloc_strdup(mem, strip_mailto(org->value));
 	return *v ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
 }
@@ -936,7 +940,7 @@ static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *
 		}
 	} else if (tg == t->state_flags || tag == PidTagSentRepresentingName || tag == PidTagSentRepresentingEmailAddress ||
 		   tag == PidTagSentRepresentingAddressType || tag == PidTagSenderName || tag == PidTagSenderEmailAddress ||
-		   tag == PidTagSenderAddressType) {
+		   tag == PidTagSenderAddressType || tag == PidTagSentRepresentingEntryId || tag == PidTagSenderEntryId) {
 		l = dav_icomp_find(m, "ORGANIZER", 0);
 		if (tg == t->state_flags) {
 			bool other = l && !dav_cal_is_user(l->value, NULL, user_addrs);
