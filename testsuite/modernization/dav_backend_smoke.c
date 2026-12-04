@@ -5221,6 +5221,40 @@ static int test_cal_reminder_off_before_fire_written(void)
 #define DEV(n, extra) "BEGIN:VEVENT\r\nUID:" n "\r\nSUMMARY:" n "\r\nDTSTART:20261125T120000Z\r\nDTEND:20261125T130000Z\r\n" \
     extra "END:VEVENT\r\n"
 
+/* Online: an event edited elsewhere while Outlook's view is open. The view's reload (a Restrict again) syncs; the
+   edited event's row must come with its body, not empty (lab 2026-12-04: no subject, class or times, and Outlook
+   dropped the event from the open calendar until it was opened again). */
+static int test_cal_table_reload_reads_edit(void)
+{
+    enum MAPITAGS cols[] = { PidTagSubject, PidTagMessageClass };
+    struct mapistore_property_data *d;
+    struct dav_folder *f;
+    uint8_t status;
+    uint32_t n, i;
+    void *t;
+    bool seen = false;
+
+    CHECK(!cal_up());
+    if (cal_put(WCAL "rv.ics", cal_text(DEV("rv", "")))) return 1;
+    CHECK((f = calendar("personal")) != NULL);
+    CHECK(B.folder.open_table(f, root, MAPISTORE_MESSAGE_TABLE, 1, &t, &n) == MAPISTORE_SUCCESS && n == 1);
+    CHECK(B.table.set_columns(t, 2, cols) == MAPISTORE_SUCCESS);
+    if (cal_put(WCAL "rv.ics", cal_text("BEGIN:VEVENT\r\nUID:rv\r\nSUMMARY:rv novo\r\nDTSTART:20261125T120000Z\r\n"
+                                       "DTEND:20261125T130000Z\r\nEND:VEVENT\r\n"))) return 1;
+    if (cal_put(WCAL "rw.ics", cal_text(DEV("rw", "")))) return 1;
+    f->ctx->synced_at = 0;	/* the poll saw the change: the window is over */
+    CHECK(B.table.set_restrictions(t, NULL, &status) == MAPISTORE_SUCCESS);
+    CHECK(B.table.get_row_count(t, MAPISTORE_PREFILTERED_QUERY, &n) == MAPISTORE_SUCCESS && n == 2);
+    for (i = 0; i < n; i++) {
+        CHECK(B.table.get_row(t, root, MAPISTORE_PREFILTERED_QUERY, i, &d) == MAPISTORE_SUCCESS);
+        CHECK(d[0].error == MAPISTORE_SUCCESS && d[1].error == MAPISTORE_SUCCESS && !strcmp(d[1].data, "IPM.Appointment"));
+        seen |= !strcmp(d[0].data, "rv novo");
+    }
+    CHECK(seen);
+    backend_down();
+    return 0;
+}
+
 static int test_cal_delete_after_remote_edit_survives(void)
 {
     struct dav_folder *f, *f2;
@@ -5702,6 +5736,7 @@ int main(int argc, char **argv)
         || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_accept_delete_recreate() || test_cal_online_answer_create_first() || test_cal_online_answer_alias_bounded() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
         || test_cal_dismiss_acknowledged() || test_cal_dismiss_without_signal() || test_cal_series_reminder_after_dismiss() || test_cal_reminder_off_before_fire_written()
         || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()
+        || test_cal_table_reload_reads_edit()
         || test_cal_merge_server_rule_newer() || test_cal_merge_outlook_override_newer() || test_cal_merge_locked_server_wins_silent()
         || test_cal_exception_dismiss_not_written() || test_cal_lisbon_series_write() || test_cal_all_day_write()
         || test_cal_merge_dropped_occurrence_line() || test_cal_merge_rule_change_keeps_orphan() || test_cal_merge_locked_dropped_no_line()) {
