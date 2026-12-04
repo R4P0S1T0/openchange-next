@@ -1588,6 +1588,37 @@ static int test_notify_contents_reloads_backend_table(void)
     return 0;
 }
 
+/* Calendar Properties > OK in Outlook ended in "An error occurred when setting schedule permissions": the free/busy
+   folder is an openchangedb folder and ModifyPermissions on it failed (lab, 2026-12-04). */
+static int test_modify_permissions_openchangedb_folder(void)
+{
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct emsmdbp_object *mailbox, *folder = NULL;
+    struct mapi_handles *fh, *mh;
+    struct EcDoRpc_MAPI_REQ req;
+    struct EcDoRpc_MAPI_REPL repl;
+    uint32_t handles[1];
+    uint16_t size = 0;
+    uint64_t fid;
+
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
+    CHECK(openchangedb_get_SystemFolderID(session->ctx->oc_ctx, "alice@example.invalid", EMSMDBP_TOP_INFORMATION_STORE, &fid) == MAPI_E_SUCCESS);
+    mailbox = emsmdbp_object_mailbox_init(session, session->ctx, ORG_OU "alice-0001", true);
+    CHECK(mailbox && mapi_handles_add(session->ctx->handles_ctx, 0, &mh) == MAPI_E_SUCCESS);
+    CHECK(mapi_handles_add(session->ctx->handles_ctx, 0, &fh) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_object_open_folder(fh, session->ctx, mailbox, fid, &folder) == MAPISTORE_SUCCESS && !emsmdbp_is_mapistore(folder));
+    CHECK(mapi_handles_set_private_data(fh, folder) == MAPI_E_SUCCESS);
+    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    handles[0] = fh->handle;
+    req.opnum = op_MAPI_ModifyPermissions; req.handle_idx = 0;
+    CHECK(EcDoRpc_RopModifyPermissions(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.error_code == MAPI_E_SUCCESS);
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
 /* Online mode moves table cursors (RopSeekRow, backward RopQueryRows): the end is after the last row, a backward
    read returns the rows before the cursor, and an empty table keeps its cursor at 0 (was 0xFFFFFFFF). */
 static int seek(oc_emsmdb_session *session, uint32_t table, uint8_t origin, int32_t offset, struct SeekRow_repl *out)
@@ -2277,7 +2308,7 @@ int main(int argc, char **argv)
         test_connect_success() || test_connect_dn_case_insensitive() || test_connect_other_users_dn() ||
         test_connect_inactive() || test_connect_unknown_user() || test_connect_filter_metacharacters() ||
         test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_table_cursor_end_and_backward() || test_table_instance_props() || test_import_hierarchy_change_without_class() ||
-        test_notify_row_modified() || test_notify_contents_changed() || test_notify_contents_reloads_backend_table() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
+        test_notify_row_modified() || test_notify_contents_changed() || test_notify_contents_reloads_backend_table() || test_modify_permissions_openchangedb_folder() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
         test_address_types_locale_fallback() ||
         test_get_message_status_reply_ropid() ||
         test_logon_private_mailbox() || test_logon_other_users_dn() ||
