@@ -860,6 +860,22 @@ static enum mapistore_error create_attachment(void *object, TALLOC_CTX *mem_ctx,
 	return MAPISTORE_SUCCESS;
 }
 
+/* An exception of a series: its override goes with the pattern Outlook saves next, which no longer lists it
+   ([MS-OXOCAL] 3.1.4.5.3); nothing to do before. shortcut: a contact's picture is not removed this way (Outlook's
+   "Remove Picture" then still fails), do it if that's needed. */
+static enum mapistore_error delete_attachment(void *object, uint32_t aid)
+{
+	struct dav_message	*m = object;
+
+	if (!m || m->type != DAV_OBJ_MESSAGE) {
+		return MAPISTORE_ERR_INVALID_PARAMETER;
+	}
+	if (!m->ical) {
+		return m->card && has_photo(m, m->folder, m->card) && aid == 0 ? MAPISTORE_ERR_NOT_IMPLEMENTED : MAPISTORE_ERR_NOT_FOUND;
+	}
+	return aid < message_exceptions(m) + m->nnew_att ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
+}
+
 /* The embedded message of an exception attachment Outlook creates: written into the series' override on the
    series' save, never an item of its own. */
 static enum mapistore_error create_embedded_message(void *object, TALLOC_CTX *mem_ctx, void **embedded,
@@ -1802,6 +1818,7 @@ void dav_message_fill(struct mapistore_backend *backend)
 	backend->message.save = save;
 	backend->message.purge = purge;
 	backend->message.create_attachment = create_attachment;
+	backend->message.delete_attachment = delete_attachment;
 	backend->properties.set_properties = set_properties;
 	backend->message.get_message_data = get_message_data;
 	backend->message.modify_recipients = modify_recipients;

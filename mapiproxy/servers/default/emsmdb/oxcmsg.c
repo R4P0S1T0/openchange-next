@@ -1446,6 +1446,50 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopOpenAttach(TALLOC_CTX *mem_ctx,
 
    \return MAPI_E_SUCCESS on success, otherwise MAPI error
  */
+/**
+   \details EcDoRpc DeleteAttach (0x24) Rop: removes an attachment of a message open read/write ([MS-OXCMSG] 2.2.3.14).
+   Outlook removes a series' exceptions with it when it changes the series' pattern.
+ */
+_PUBLIC_ enum MAPISTATUS EcDoRpc_RopDeleteAttach(TALLOC_CTX *mem_ctx, struct emsmdbp_context *emsmdbp_ctx,
+						 struct EcDoRpc_MAPI_REQ *mapi_req, struct EcDoRpc_MAPI_REPL *mapi_repl,
+						 uint32_t *handles, uint16_t *size)
+{
+	struct mapi_handles	*rec = NULL;
+	struct emsmdbp_object	*message_object;
+	void			*data = NULL;
+	enum mapistore_error	ret;
+
+	OC_DEBUG(4, "exchange_emsmdb: [OXCMSG] DeleteAttach (0x24)\n");
+
+	OPENCHANGE_RETVAL_IF(!emsmdbp_ctx, MAPI_E_NOT_INITIALIZED, NULL);
+	OPENCHANGE_RETVAL_IF(!mapi_req, MAPI_E_INVALID_PARAMETER, NULL);
+	OPENCHANGE_RETVAL_IF(!mapi_repl, MAPI_E_INVALID_PARAMETER, NULL);
+	OPENCHANGE_RETVAL_IF(!handles, MAPI_E_INVALID_PARAMETER, NULL);
+	OPENCHANGE_RETVAL_IF(!size, MAPI_E_INVALID_PARAMETER, NULL);
+
+	mapi_repl->opnum = mapi_req->opnum;
+	mapi_repl->error_code = MAPI_E_SUCCESS;
+	mapi_repl->handle_idx = mapi_req->handle_idx;
+
+	if (mapi_handles_search(emsmdbp_ctx->handles_ctx, handles[mapi_req->handle_idx], &rec) ||
+	    mapi_handles_get_private_data(rec, &data) || !(message_object = data) ||
+	    message_object->type != EMSMDBP_OBJECT_MESSAGE) {
+		mapi_repl->error_code = MAPI_E_INVALID_OBJECT;
+	} else if (!message_object->object.message->read_write) {
+		mapi_repl->error_code = MAPI_E_NO_ACCESS;
+	} else if (!emsmdbp_is_mapistore(message_object)) {
+		mapi_repl->error_code = MAPI_E_NO_SUPPORT;
+	} else {
+		ret = mapistore_message_delete_attachment(emsmdbp_ctx->mstore_ctx, emsmdbp_get_contextID(message_object),
+							  message_object->backend_object,
+							  mapi_req->u.mapi_DeleteAttach.AttachmentID);
+		if (ret != MAPISTORE_SUCCESS) mapi_repl->error_code = mapistore_error_to_mapi(ret);
+	}
+
+	*size += libmapiserver_RopDeleteAttach_size(mapi_repl);
+	return MAPI_E_SUCCESS;
+}
+
 _PUBLIC_ enum MAPISTATUS EcDoRpc_RopCreateAttach(TALLOC_CTX *mem_ctx,
                                                  struct emsmdbp_context *emsmdbp_ctx,
                                                  struct EcDoRpc_MAPI_REQ *mapi_req,
@@ -1696,7 +1740,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopOpenEmbeddedMessage(TALLOC_CTX *mem_ctx,
 		}
 		if (msg->columns) {
 			response->RecipientColumns.cValues = msg->columns->cValues;
-			response->RecipientColumns.aulPropTag = msg->columns->aulPropTag;
+			/* msg is freed before the reply goes out */
+			response->RecipientColumns.aulPropTag = msg->columns->cValues ?
+				talloc_memdup(mem_ctx, msg->columns->aulPropTag, msg->columns->cValues * sizeof (uint32_t)) : NULL;
 		}
 		else {
 			response->RecipientColumns.cValues = 0;

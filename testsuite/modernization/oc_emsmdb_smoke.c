@@ -1829,6 +1829,44 @@ static int test_table_instance_props(void)
     return 0;
 }
 
+/* An exception's embedded message with a subject: the reply's computed size is the bytes it takes on the wire
+   (a smaller one failed the whole request: Outlook "cannot save to this folder" on a series' new pattern) */
+static int test_open_embedded_reply_size(void)
+{
+    struct EcDoRpc_MAPI_REPL repl = { .opnum = op_MAPI_OpenEmbeddedMessage };
+    struct OpenEmbeddedMessage_repl *r = &repl.u.mapi_OpenEmbeddedMessage;
+    struct ndr_push *push = ndr_push_init_ctx(NULL);
+
+    CHECK(push);
+    ndr_set_flags(&push->flags, LIBNDR_FLAG_NOALIGN);
+    r->MessageId = 0x1234000000000001ULL;
+    r->SubjectPrefix.StringType = StringType_EMPTY;
+    r->NormalizedSubject.StringType = StringType_UNICODE;
+    r->NormalizedSubject.String.lpszW = "Weekly sync exception";
+    CHECK(ndr_push_EcDoRpc_MAPI_REPL(push, NDR_SCALARS, &repl) == NDR_ERR_SUCCESS);
+    CHECK(push->offset == libmapiserver_RopOpenEmbeddedMessage_size(&repl));
+    talloc_free(push);
+    return 0;
+}
+
+/* DeleteAttach on no message: an error in the reply (the default size), never a failed request */
+static int test_delete_attach_without_message(void)
+{
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct EcDoRpc_MAPI_REQ req = { .opnum = op_MAPI_DeleteAttach, .handle_idx = 0 };
+    struct EcDoRpc_MAPI_REPL repl = {0};
+    uint32_t handles[1] = { 0xDEAD };
+    uint16_t size = 0;
+
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK(EcDoRpc_RopDeleteAttach(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.opnum == op_MAPI_DeleteAttach && repl.error_code == MAPI_E_INVALID_OBJECT);
+    CHECK(size == libmapiserver_RopDeleteAttach_size(&repl) && size > 0);
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
 static int test_notify_without_table(void)
 {
     oc_emsmdb_session *session;
@@ -2415,6 +2453,8 @@ static int test_move_across_stores_copies_then_deletes(void)
     /* a move: copied with its properties, then deleted from its own store */
     CHECK(xs_move(session, sh, dh, 0) == MAPI_E_SUCCESS && strcmp(xs_saved, "Recusada") == 0);
     CHECK(xs_deleted == XS_MID && xs_deleted_after_save);
+    /* a move into its own folder (Outlook drops an item back on its folder) is done, nothing to change */
+    CHECK(xs_move(session, sh, sh, 0) == MAPI_E_SUCCESS && xs_deleted == 0 && xs_saved[0] == 0);
     oc_emsmdb_disconnect(session);
     return 0;
 }
@@ -2427,7 +2467,7 @@ int main(int argc, char **argv)
         test_directory_ldb_opens(argv[1]) ||
         test_connect_success() || test_connect_dn_case_insensitive() || test_connect_other_users_dn() ||
         test_connect_inactive() || test_connect_unknown_user() || test_connect_filter_metacharacters() ||
-        test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_table_cursor_end_and_backward() || test_table_instance_props() || test_import_hierarchy_change_without_class() ||
+        test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_table_cursor_end_and_backward() || test_table_instance_props() || test_delete_attach_without_message() || test_open_embedded_reply_size() || test_import_hierarchy_change_without_class() ||
         test_notify_row_modified() || test_notify_contents_changed() || test_notify_contents_reloads_backend_table() || test_modify_permissions_openchangedb_folder() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
         test_address_types_locale_fallback() ||
         test_get_message_status_reply_ropid() ||

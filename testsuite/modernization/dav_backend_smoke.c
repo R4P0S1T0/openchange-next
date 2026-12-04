@@ -4200,11 +4200,15 @@ static int test_cal_exception_attachments(void)
     CHECK(B.properties.get_available_properties(att, root, &avail) == MAPISTORE_SUCCESS);
     for (i = 0; i < avail->cValues; i++) start |= avail->aulPropTag[i] == PidTagExceptionStartTime;
     CHECK(start);
+    /* Outlook deletes a series' exceptions before saving its new pattern, which is what drops their overrides */
+    CHECK(B.message.delete_attachment(msg, 1) == MAPISTORE_SUCCESS);
+    CHECK(B.message.delete_attachment(msg, 2) == MAPISTORE_ERR_NOT_FOUND);
     /* a single event has none */
     if (row_of(f, "exc-single", &mid, &cn, NULL)) return 1;
     CHECK(mid && B.folder.open_message(f, root, mid, false, &msg) == MAPISTORE_SUCCESS);
     CHECK(B.message.get_attachment_table(msg, root, &t, &n) == MAPISTORE_SUCCESS && n == 0);
     CHECK(B.message.open_attachment(msg, root, 0, &att) == MAPISTORE_ERR_NOT_FOUND);
+    CHECK(B.message.delete_attachment(msg, 0) == MAPISTORE_ERR_NOT_FOUND);
     backend_down();
     return 0;
 }

@@ -1179,6 +1179,13 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopMoveCopyMessages(TALLOC_CTX *mem_ctx,
 		goto end;
 	}
 
+	/* a move into the folder the messages are in (Outlook drops an item back on its folder) leaves them where they are */
+	if (!mapi_req->u.mapi_MoveCopyMessages.WantCopy && source_object->type == EMSMDBP_OBJECT_FOLDER &&
+	    destination_object->type == EMSMDBP_OBJECT_FOLDER &&
+	    source_object->object.folder->folderID == destination_object->object.folder->folderID) {
+		goto end;
+	}
+
 	contextID = emsmdbp_get_contextID(destination_object);
 	mapistore = emsmdbp_is_mapistore(source_object);
 	if (mapistore) {
