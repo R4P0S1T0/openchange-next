@@ -715,9 +715,9 @@ SOGo):
 | Test | Result |
 | --- | --- |
 | 1 Existing events and every calendar appear in Outlook at the right hour; a calendar created on either side appears on the other | ok: events at the right hour (Lisbon 10:00 shows 07:00, all-day, series); a calendar created in SOGo appears; one created in Outlook (online) is a new SOGo calendar with its name (2026-12-04) |
-| 2 Outlook create/edit/delete (single, all-day, series) reaches webmail and phone | ok for single events: create (cached and online), rename and delete reach SOGo (2026-12-04); moving an occurrence reaches SOGo; editing or deleting a whole series from Outlook not tried |
+| 2 Outlook create/edit/delete (single, all-day, series) reaches webmail and phone | ok: create (cached and online), rename and delete of single events reach SOGo; for a series (online, 2026-12-04): rename, a new time (its exceptions go, as Outlook warns), deleting the series or one occurrence, and dragging one occurrence to another day all reach SOGo |
 | 3 Webmail/phone create/edit/delete reaches Outlook in about a minute | ok: create, rename and delete from a CalDAV client reach Outlook within about a minute (2026-12-04). Online mode: the open view is read again but Outlook draws the change when the calendar is opened again |
-| 4 Weekly series from the phone; one occurrence moved and another deleted in webmail match in Outlook, and the reverse | ok for moved and renamed occurrences both ways; a deleted occurrence not tried |
+| 4 Weekly series from the phone; one occurrence moved and another deleted in webmail match in Outlook, and the reverse | ok for moved and renamed occurrences both ways; an occurrence deleted in Outlook is an EXDATE in SOGo (2026-12-04) |
 | 5 A phone-only alarm and an `X-` property survive an Outlook edit; an invite keeps its attendees after an Outlook reminder change | ok for the alarm and the `X-` line: an Outlook rename keeps both, the alarm shows as the reminder (2026-12-04); the invite case covered by `check-dav-backend` |
 | 6 Offline conflicts: move vs. rename keeps both; both move, the later wins and the other time goes to the description; delete offline + webmail edit keeps the event | covered by `check-dav-backend`; pending in Outlook (needs a cached-mode profile; the lab profile is online) |
 | 7 SOGo stopped: mail and contacts keep working, Calendar errors cleanly | ok: the daemon stays up, Inbox works, the calendar opens empty with no error dialog and is whole again once SOGo is back (2026-12-04) |
@@ -752,6 +752,18 @@ organizer's copy shows the attendee ACCEPTED (SOGo's own notice is off for that 
   answered meeting syncs the folder) reloads the table once instead of returning no rows;
 - Calendar Properties > OK no longer shows "An error occurred when setting schedule permissions":
   permissions set on an openchangedb folder (the free/busy folder) are accepted and not kept.
+
+Series in Outlook online (2026-12-04, lab):
+
+- a series with exceptions opens (Open Series, Open Occurrence) instead of "Could not open one or
+  more attachments": Outlook opens no exception of an attachment table whose rows have no
+  PidTagMid, so attachment rows now give their position as one;
+- a new series time works: Outlook deletes the exceptions first (RopDeleteAttach, now handled; DAV
+  lets the pattern saved next drop their overrides), and the OpenEmbeddedMessage reply of an
+  exception with a subject now has the size it takes on the wire (a short one made the server
+  refuse the whole request, and Outlook said the item "cannot be saved to this folder");
+- a move of items into their own folder succeeds and changes nothing;
+- a request the server refuses, or an Execute that fails, is logged at level 1.
 
 Lab deployment note: `make install` does not install `liboc_emsmdb.so`; copy it from
 `mapiproxy/servers/` to the library directory and restart the daemon.
