@@ -714,13 +714,13 @@ SOGo):
 
 | Test | Result |
 | --- | --- |
-| 1 Existing events and every calendar appear in Outlook at the right hour; a calendar created on either side appears on the other | partial: events at the right hour (Lisbon 10:00 shows 07:00, all-day, series); a calendar created in SOGo appears; one created in Outlook not tried |
-| 2 Outlook create/edit/delete (single, all-day, series) reaches webmail and phone | partial: create (single, cached and online) and moving an occurrence reach SOGo; delete not tried apart from a meeting's Accept |
-| 3 Webmail/phone create/edit/delete reaches Outlook in about a minute | ok for create (CalDAV-created events and invites show within about a minute); edit/delete not tried |
+| 1 Existing events and every calendar appear in Outlook at the right hour; a calendar created on either side appears on the other | ok: events at the right hour (Lisbon 10:00 shows 07:00, all-day, series); a calendar created in SOGo appears; one created in Outlook (online) is a new SOGo calendar with its name (2026-12-04) |
+| 2 Outlook create/edit/delete (single, all-day, series) reaches webmail and phone | ok for single events: create (cached and online), rename and delete reach SOGo (2026-12-04); moving an occurrence reaches SOGo; editing or deleting a whole series from Outlook not tried |
+| 3 Webmail/phone create/edit/delete reaches Outlook in about a minute | ok: create, rename and delete from a CalDAV client reach Outlook within about a minute (2026-12-04). Online mode: the open view is read again but Outlook draws the change when the calendar is opened again |
 | 4 Weekly series from the phone; one occurrence moved and another deleted in webmail match in Outlook, and the reverse | ok for moved and renamed occurrences both ways; a deleted occurrence not tried |
-| 5 A phone-only alarm and an `X-` property survive an Outlook edit; an invite keeps its attendees after an Outlook reminder change | covered by `check-dav-backend`; not tried in Outlook |
-| 6 Offline conflicts: move vs. rename keeps both; both move, the later wins and the other time goes to the description; delete offline + webmail edit keeps the event | pending (lab) |
-| 7 SOGo stopped: mail and contacts keep working, Calendar errors cleanly | pending (lab) |
+| 5 A phone-only alarm and an `X-` property survive an Outlook edit; an invite keeps its attendees after an Outlook reminder change | ok for the alarm and the `X-` line: an Outlook rename keeps both, the alarm shows as the reminder (2026-12-04); the invite case covered by `check-dav-backend` |
+| 6 Offline conflicts: move vs. rename keeps both; both move, the later wins and the other time goes to the description; delete offline + webmail edit keeps the event | covered by `check-dav-backend`; pending in Outlook (needs a cached-mode profile; the lab profile is online) |
+| 7 SOGo stopped: mail and contacts keep working, Calendar errors cleanly | ok: the daemon stays up, Inbox works, the calendar opens empty with no error dialog and is whole again once SOGo is back (2026-12-04) |
 
 Meetings (2026-12-01): an invite from another SOGo user shows in Outlook with its organizer and the
 Accept/Tentative/Decline ribbon; Accept reaches the organizer (SOGo shows the attendee ACCEPTED).
@@ -748,6 +748,13 @@ organizer's copy shows the attendee ACCEPTED (SOGo's own notice is off for that 
 - a meeting answered online keeps one older MID (`#was`) at most, and none once it is gone;
 - a series' ClipStart/ClipEnd use the offset of their own day (a series from summer into winter time
   lost an hour at its end).
+- a table read that meets an item replaced since the table was built (Outlook's own open of the
+  answered meeting syncs the folder) reloads the table once instead of returning no rows;
+- Calendar Properties > OK no longer shows "An error occurred when setting schedule permissions":
+  permissions set on an openchangedb folder (the free/busy folder) are accepted and not kept.
+
+Lab deployment note: `make install` does not install `liboc_emsmdb.so`; copy it from
+`mapiproxy/servers/` to the library directory and restart the daemon.
 
 ## Status on 2026-10-28
 
