@@ -108,13 +108,30 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSetColumns(TALLOC_CTX *mem_ctx,
 		request = mapi_req->u.mapi_SetColumns;
 
 		if (request.prop_count) {
+			table->seen_ok = false;
 			table->prop_count = request.prop_count;
 			table->properties = talloc_memdup(table, request.properties, 
 							  request.prop_count * sizeof (uint32_t));
                         if (emsmdbp_is_mapistore(object)) {
+				enum MAPITAGS	id_tag = table->ulType == MAPISTORE_FOLDER_TABLE ? PidTagFolderId : PidTagMid;
+				enum MAPITAGS	*columns = request.properties;
+				uint16_t	i;
+
 				OC_DEBUG(5, "object: %p, backend_object: %p\n", object, object->backend_object);
+				/* A row's instance is its MID: asked of the backend after the client's columns when the
+				   client does not ask for it, so a view keeps its rows apart when the folder changes. */
+				table->hidden_id = false;
+				for (i = 0; i < request.prop_count && request.properties[i] != id_tag; i++);
+				if (i == request.prop_count && request.prop_count < UINT16_MAX &&
+				    (columns = talloc_array(table, enum MAPITAGS, request.prop_count + 1))) {
+					memcpy(columns, request.properties, request.prop_count * sizeof *columns);
+					columns[request.prop_count] = id_tag;
+					table->hidden_id = true;
+				} else {
+					columns = request.properties;
+				}
 				mapistore_table_set_columns(emsmdbp_ctx->mstore_ctx, emsmdbp_get_contextID(object),
-							    object->backend_object, request.prop_count, request.properties);
+							    object->backend_object, request.prop_count + table->hidden_id, columns);
                         } else {
 				/* openchangedb case */
 				OC_DEBUG(5, "object: Setting Columns on openchangedb table\n");
@@ -374,6 +391,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopRestrict(TALLOC_CTX *mem_ctx,
 	OPENCHANGE_RETVAL_IF(!table, MAPI_E_INVALID_PARAMETER, NULL);
 
 	table->restricted = true;
+	table->seen_ok = false;
 	if (table->ulType == MAPISTORE_RULE_TABLE && !object->backend_object) {
 		OC_DEBUG(5, "  query on rules table are all faked right now\n");
 		goto end;
@@ -391,6 +409,14 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopRestrict(TALLOC_CTX *mem_ctx,
 
 		table->numerator = 0;
 		mapistore_table_get_row_count(emsmdbp_ctx->mstore_ctx, contextID, object->backend_object, MAPISTORE_PREFILTERED_QUERY, &object->object.table->denominator);
+		/* kept for the view's reload on a folder change (emsmdbp_notify_contents_changed); none kept: no reload */
+		talloc_free(table->restriction.data);
+		table->restriction = data_blob_null;
+		if (!NDR_ERR_CODE_IS_SUCCESS(ndr_push_struct_blob(&table->restriction, table, &request.restrictions,
+								  (ndr_push_flags_fn_t) ndr_push_mapi_SRestriction))) {
+			OC_DEBUG(3, "Restrict: restriction type %u not kept, the table is not reloaded on a change\n", request.restrictions.rt);
+			table->restriction = data_blob_null;
+		}
 
 		mapi_repl->u.mapi_Restrict.TableStatus = status;
 
@@ -466,6 +492,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 	uint32_t			handle;
 	uint16_t			flags = 0;
 	int64_t			        i = 0, end;
+	uint32_t			start = 0;
+	bool				reloaded = false;
 
 	OC_DEBUG(4, "exchange_emsmdb: [OXCTABL] QueryRows (0x15)\n");
 
@@ -555,6 +583,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 			break;
 		}
 	} else {
+		start = table->numerator;
+	read_rows:
 		i = request->ForwardRead ? table->numerator : (int64_t) table->numerator - 1;
 		while (i != end) {
 			data_pointers = emsmdbp_object_table_get_row_props(mem_ctx, emsmdbp_ctx, object, i, MAPISTORE_PREFILTERED_QUERY, &retvals);
@@ -565,6 +595,23 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 				talloc_free(retvals);
 				talloc_free(data_pointers);
 				count++;
+			} else if (!reloaded && emsmdbp_object_table_reload(emsmdbp_ctx, object)) {
+				/* the backend's folder changed under the table (another open of it synced): read the folder as it is */
+				OC_DEBUG(3, "exchange_emsmdb: [OXCTABL] QueryRows: row %"PRId64" unreadable, table reloaded\n", i);
+				reloaded = true;
+				table->seen_ok = false;
+				count = 0;
+				response->RowData.length = 0;
+				table->numerator = start > table->denominator ? table->denominator : start;
+				if (request->ForwardRead) {
+					end = table->numerator + request->RowCount;
+					if (end > table->denominator) {
+						end = table->denominator;
+					}
+				} else {
+					end = table->numerator < request->RowCount ? -1 : (int64_t) table->numerator - request->RowCount - 1;
+				}
+				goto read_rows;
 			} else {
 				OC_DEBUG(3, "exchange_emsmdb: [OXCTABL] QueryRows: row %"PRId64" of %u unreadable, %u rows dropped\n",
 					 i, table->denominator, count);
@@ -576,6 +623,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 	}
 
 finish:
+	if (table->tracked && !table->seen_ok) {
+		emsmdbp_table_remember(emsmdbp_ctx, object);
+	}
 	if ((request->QueryRowsFlags & TBL_NOADVANCE) != TBL_NOADVANCE) {
 		/* backward: the cursor is before the last row read */
 		i = request->ForwardRead ? i : i + 1;

@@ -1370,6 +1370,7 @@ static uint32_t open_hierarchy(oc_emsmdb_session *session, uint8_t flags)
 }
 
 /* Execute(GetStatus) with a reply cap; returns the number of RopNotify replies (-1 on failure), the first in *note. */
+static int execute_notifies_into(oc_emsmdb_session *session, struct EcDoRpc_MAPI_REPL *notes, int max);
 static int execute_notifies(oc_emsmdb_session *session, size_t cap, struct EcDoRpc_MAPI_REPL *note)
 {
     uint8_t out[4096];
@@ -1388,6 +1389,29 @@ static int execute_notifies(oc_emsmdb_session *session, size_t cap, struct EcDoR
     for (i = 0; decoded.mapi_response->mapi_repl && decoded.mapi_response->mapi_repl[i].opnum; i++) {
         if (decoded.mapi_response->mapi_repl[i].opnum != op_MAPI_Notify) continue;
         if (n++ == 0 && note) *note = decoded.mapi_response->mapi_repl[i];
+    }
+    return n;
+}
+
+/* Every RopNotify of one Execute, in order (at most max kept). */
+static int execute_notifies_into(oc_emsmdb_session *session, struct EcDoRpc_MAPI_REPL *notes, int max)
+{
+    uint8_t out[4096];
+    size_t len, i;
+    struct mapi2k7_response decoded = {0};
+    struct ndr_pull *pull;
+    DATA_BLOB in = get_status_request(session), blob;
+    int n = 0;
+    if (!in.length || oc_emsmdb_execute(session, 0, in.data, in.length, out, sizeof out, &len) != MAPI_E_SUCCESS) return -1;
+    blob = data_blob_const(out, len);
+    pull = ndr_pull_init_blob(&blob, session);
+    decoded.mapi_response = talloc_zero(session, struct mapi_response);
+    if (!pull || !decoded.mapi_response ||
+        ndr_pull_mapi2k7_response(pull, NDR_SCALARS | NDR_BUFFERS, &decoded) != NDR_ERR_SUCCESS) return -1;
+    for (i = 0; decoded.mapi_response->mapi_repl && decoded.mapi_response->mapi_repl[i].opnum; i++) {
+        if (decoded.mapi_response->mapi_repl[i].opnum != op_MAPI_Notify) continue;
+        if (n < max) notes[n] = decoded.mapi_response->mapi_repl[i];
+        n++;
     }
     return n;
 }
@@ -1455,6 +1479,256 @@ static int test_notify_contents_changed(void)
     CHECK(note.u.mapi_Notify.NotificationData.ContentsTableChange.TableEvent == TABLE_CHANGED);
     CHECK(mapi_handles_delete(session->ctx->handles_ctx, table) == MAPI_E_SUCCESS);	/* released: untracked */
     CHECK(emsmdbp_notify_contents_changed(session->ctx, first_fids[5]) == 0);
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
+/* A backend's contents table is the backend's snapshot: after a change Outlook online reads it again on TABLE_CHANGED
+   and got the old rows (lab: a meeting answered in the calendar view left it empty, the row of the old MID unreadable
+   failed the whole read). The notice now has the backend apply the view's restriction again and counts the rows anew. */
+static int rl_marker, rl_rows, rl_restricts, rl_same_restriction;
+static enum mapistore_error rl_contexts(const char *user, struct indexing_context *ictx, TALLOC_CTX *mem,
+                                        struct mapistore_contexts_list **list)
+{
+    struct mapistore_contexts_list *entry = talloc_zero(mem, struct mapistore_contexts_list);
+    if (entry == NULL) return MAPISTORE_ERR_NO_MEMORY;
+    entry->url = talloc_strdup(entry, "rlfake://notes/");
+    entry->name = talloc_strdup(entry, "Notes");
+    entry->main_folder = true;
+    entry->role = MAPISTORE_NOTES_ROLE;
+    entry->prev = entry;  /* DLIST head: prev is the tail */
+    *list = entry;
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error rl_open_table(void *folder, TALLOC_CTX *mem, enum mapistore_table_type type, uint32_t h,
+                                          void **table, uint32_t *count)
+{ *table = &rl_marker; *count = rl_rows; return MAPISTORE_SUCCESS; }
+static int rl_stale = -1;
+static bool fake_stale_sticks;  /* a row whose item another open of the folder replaced, until the table is rebuilt */
+static enum mapistore_error rl_set_restrictions(void *table, struct mapi_SRestriction *res, uint8_t *status)
+{
+    rl_restricts++;
+    if (!fake_stale_sticks) rl_stale = -1;
+    rl_same_restriction = res && res->rt == RES_PROPERTY && res->res.resProperty.ulPropTag == PR_MESSAGE_CLASS_UNICODE &&
+                          !strcmp(res->res.resProperty.lpProp.value.lpszW, "IPM.StickyNote");
+    if (status) *status = 0;
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error rl_get_row_count(void *table, enum mapistore_query_type type, uint32_t *count)
+{ *count = rl_rows; return MAPISTORE_SUCCESS; }
+static enum MAPITAGS rl_columns[8];
+static uint16_t rl_ncolumns;
+static enum mapistore_error rl_set_columns(void *table, uint16_t count, enum MAPITAGS *columns)
+{
+    if (count > 8) return MAPISTORE_ERR_INVALID_PARAMETER;
+    memcpy(rl_columns, columns, count * sizeof *columns);
+    rl_ncolumns = count;
+    return MAPISTORE_SUCCESS;
+}
+#define RL_MID(row) ((((uint64_t) (row) + 0x10) << 16) | 1)
+static uint64_t rl_mid[8];        /* a row's MID when set, else RL_MID(row) */
+static const char *rl_subject[8]; /* a row's subject when set, else "Nota" */
+static enum mapistore_error rl_get_row(void *table, TALLOC_CTX *mem, enum mapistore_query_type type, uint32_t row,
+                                       struct mapistore_property_data **data)
+{
+    uint16_t i, n = rl_ncolumns ? rl_ncolumns : 1;
+    if (row >= (uint32_t) rl_rows || (int) row == rl_stale) return MAPISTORE_ERR_NOT_FOUND;
+    *data = talloc_zero_array(mem, struct mapistore_property_data, n);
+    if (*data == NULL) return MAPISTORE_ERR_NO_MEMORY;
+    for (i = 0; i < n; i++) {
+        uint64_t mid = row < 8 && rl_mid[row] ? rl_mid[row] : RL_MID(row);
+        enum MAPITAGS tag = rl_ncolumns ? rl_columns[i] : PidTagSubject;
+        (*data)[i].data = tag == PidTagSubject ? (void *) talloc_strdup(mem, row < 8 && rl_subject[row] ? rl_subject[row] : "Nota")
+                          : tag == PidTagMid ? talloc_memdup(mem, &mid, sizeof mid) : NULL;
+        (*data)[i].error = (*data)[i].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
+    }
+    return MAPISTORE_SUCCESS;
+}
+
+static int test_notify_contents_reloads_backend_table(void)
+{
+    struct mapistore_backend fake;
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct emsmdbp_object *mailbox, *notes = NULL, *to;
+    struct mapi_handles *fh, *th;
+    struct EcDoRpc_MAPI_REQ req;
+    struct EcDoRpc_MAPI_REPL repl;
+    uint32_t handles[2];
+    uint16_t size = 0;
+    uint64_t ipm, fid;
+    void *td;
+
+    memset(&fake, 0, sizeof fake);
+    CHECK(mapistore_backend_init_defaults(&fake) == MAPISTORE_SUCCESS);
+    fake.backend.name = "rlfake"; fake.backend.description = "test"; fake.backend.namespace = "rlfake://";
+    fake.backend.init = fake_backend_init; fake.backend.list_contexts = rl_contexts;
+    fake.backend.create_context = fai_create_context; fake.context.get_root_folder = fai_root_folder;
+    fake.folder.open_table = rl_open_table; fake.table.set_restrictions = rl_set_restrictions;
+    fake.table.get_row_count = rl_get_row_count; fake.table.get_row = rl_get_row; fake.table.set_columns = rl_set_columns;
+    CHECK(mapistore_backend_register(&fake) == MAPISTORE_SUCCESS);
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
+    CHECK(openchangedb_get_SystemFolderID(session->ctx->oc_ctx, "alice@example.invalid", EMSMDBP_TOP_INFORMATION_STORE, &ipm) == MAPI_E_SUCCESS);
+    CHECK(openchangedb_get_fid_by_name(session->ctx->oc_ctx, "alice@example.invalid", ipm, "Notes", &fid) == MAPI_E_SUCCESS);
+    mailbox = emsmdbp_object_mailbox_init(session, session->ctx, ORG_OU "alice-0001", true);
+    CHECK(mailbox && mapi_handles_add(session->ctx->handles_ctx, 0, &fh) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_object_open_folder(fh, session->ctx, mailbox, fid, &notes) == MAPISTORE_SUCCESS && emsmdbp_is_mapistore(notes));
+    CHECK(mapi_handles_set_private_data(fh, notes) == MAPI_E_SUCCESS);
+
+    /* the view: a tracked contents table, restricted */
+    rl_rows = 2;
+    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    handles[0] = fh->handle; handles[1] = 0xFFFFFFFF;
+    req.opnum = op_MAPI_GetContentsTable; req.handle_idx = 0; req.u.mapi_GetContentsTable.handle_idx = 1;
+    CHECK(EcDoRpc_RopGetContentsTable(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.error_code == MAPI_E_SUCCESS && repl.u.mapi_GetContentsTable.RowCount == 2);
+    CHECK(mapi_handles_search(session->ctx->handles_ctx, handles[1], &th) == MAPI_E_SUCCESS);
+    CHECK(mapi_handles_get_private_data(th, &td) == MAPI_E_SUCCESS && (to = td));
+    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    handles[0] = handles[1];
+    req.opnum = op_MAPI_Restrict; req.handle_idx = 0;
+    req.u.mapi_Restrict.restrictions.rt = RES_PROPERTY;
+    req.u.mapi_Restrict.restrictions.res.resProperty.relop = RELOP_EQ;
+    req.u.mapi_Restrict.restrictions.res.resProperty.ulPropTag = PR_MESSAGE_CLASS_UNICODE;
+    req.u.mapi_Restrict.restrictions.res.resProperty.lpProp.ulPropTag = PR_MESSAGE_CLASS_UNICODE;
+    req.u.mapi_Restrict.restrictions.res.resProperty.lpProp.value.lpszW = talloc_strdup(session, "IPM.StickyNote");
+    CHECK(EcDoRpc_RopRestrict(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.error_code == MAPI_E_SUCCESS && rl_restricts == 1 && rl_same_restriction && to->object.table->denominator == 2);
+    /* the request's memory goes with the ROP: the table keeps its own copy */
+    talloc_free(discard_const_p(char, req.u.mapi_Restrict.restrictions.res.resProperty.lpProp.value.lpszW));
+    to->object.table->numerator = 2;
+
+    /* the folder changes: one more row; the notice reapplies the same restriction and recounts */
+    rl_rows = 3;
+    rl_same_restriction = 0;
+    CHECK(emsmdbp_notify_contents_changed(session->ctx, fid) == 1);
+    CHECK(rl_restricts == 2 && rl_same_restriction);
+    CHECK(to->object.table->denominator == 3 && to->object.table->numerator == 0);
+
+    /* another open of the folder replaced row 1's item before any notice: the read rebuilds the table and reads it all
+       (lab: the calendar view went empty, row 8 of 18 unreadable dropped every row) */
+    to->object.table->prop_count = 1;
+    to->object.table->properties = talloc_array(to->object.table, enum MAPITAGS, 1);
+    CHECK(to->object.table->properties);
+    to->object.table->properties[0] = PidTagSubject;
+    rl_rows = 4;
+    rl_stale = 1;
+    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    req.opnum = op_MAPI_QueryRows; req.u.mapi_QueryRows.ForwardRead = 1; req.u.mapi_QueryRows.RowCount = 10;
+    CHECK(EcDoRpc_RopQueryRows(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+    CHECK(repl.u.mapi_QueryRows.RowCount == 4 && rl_restricts == 3 && rl_same_restriction);
+    CHECK(to->object.table->denominator == 4 && to->object.table->numerator == 4);
+    /* a row still unreadable after the rebuild: no second rebuild, nothing read */
+    to->object.table->numerator = 0;
+    rl_stale = 2;
+    fake_stale_sticks = true;
+    memset(&repl, 0, sizeof repl);
+    CHECK(EcDoRpc_RopQueryRows(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.u.mapi_QueryRows.RowCount == 0 && rl_restricts == 4);
+    fake_stale_sticks = false;
+
+    /* a view without PidTagMid among its columns: the backend is asked for it after them and the row's instance is
+       its MID, not its position (Outlook's online calendar lost and kept rows that changed place, lab 2026-12-04) */
+    {
+        enum MAPITAGS cols[] = { PidTagSubject, PidTagInstID, PidTagInstanceKey };
+        enum MAPISTATUS *rv = NULL;
+        void **row;
+        struct Binary_r *key;
+        uint64_t mid = RL_MID(2);
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_SetColumns; req.u.mapi_SetColumns.prop_count = 3; req.u.mapi_SetColumns.properties = cols;
+        CHECK(EcDoRpc_RopSetColumns(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+        CHECK(rl_ncolumns == 4 && rl_columns[3] == PidTagMid && to->object.table->prop_count == 3);
+        rl_stale = -1;
+        row = emsmdbp_object_table_get_row_props(session, session->ctx, to, 2, MAPISTORE_PREFILTERED_QUERY, &rv);
+        CHECK(row && rv[0] == MAPI_E_SUCCESS && !strcmp(row[0], "Nota"));
+        CHECK(rv[1] == MAPI_E_SUCCESS && *(uint64_t *) row[1] == mid);
+        CHECK(rv[2] == MAPI_E_SUCCESS && (key = row[2]) && key->cb == 8 && !memcmp(key->lpb, &mid, 8));
+        /* the client's own PidTagMid: nothing added */
+        cols[1] = PidTagMid;
+        CHECK(EcDoRpc_RopSetColumns(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+        CHECK(rl_ncolumns == 3 && !to->object.table->hidden_id);
+    }
+
+    /* an open view is told row by row: Outlook online read the rows again on TABLE_CHANGED and did not redraw them
+       (lab, 2026-12-04). Rows A B C read; then B is gone, C renamed, D new after C, A as it was. */
+    {
+        enum MAPITAGS cols[] = { PidTagSubject, PidTagInstID };
+        struct EcDoRpc_MAPI_REPL notes[8];
+        struct ContentsTableChange *c;
+        int n;
+        CHECK(execute_notifies(session, 4096, NULL) >= 0);	/* drained */
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_SetColumns; req.u.mapi_SetColumns.prop_count = 2; req.u.mapi_SetColumns.properties = cols;
+        CHECK(EcDoRpc_RopSetColumns(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+        rl_rows = 3; rl_stale = -1;
+        to->object.table->numerator = 0;
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_QueryRows; req.u.mapi_QueryRows.ForwardRead = 1; req.u.mapi_QueryRows.RowCount = 10;
+        CHECK(EcDoRpc_RopQueryRows(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+        CHECK(repl.u.mapi_QueryRows.RowCount == 3 && to->object.table->seen_ok && to->object.table->nseen == 3);
+        rl_mid[1] = RL_MID(2); rl_subject[1] = "Renomeada";
+        rl_mid[2] = RL_MID(7);
+        CHECK(emsmdbp_notify_contents_changed(session->ctx, fid) == 3);
+        CHECK((n = execute_notifies_into(session, notes, 8)) == 3);
+        c = &notes[0].u.mapi_Notify.NotificationData.ContentsTableChange;
+        CHECK(notes[0].u.mapi_Notify.NotificationType == (fnevTableModified | 0x8000) && c->TableEvent == TABLE_ROW_DELETED);
+        CHECK(c->ContentsTableChangeUnion.ContentsRowDeletedNotification.MID == RL_MID(1) &&
+              c->ContentsTableChangeUnion.ContentsRowDeletedNotification.FID == fid);
+        c = &notes[1].u.mapi_Notify.NotificationData.ContentsTableChange;
+        CHECK(c->TableEvent == TABLE_ROW_MODIFIED && c->ContentsTableChangeUnion.ContentsRowModifiedNotification.MID == RL_MID(2));
+        CHECK(c->ContentsTableChangeUnion.ContentsRowModifiedNotification.InsertAfterMID == RL_MID(0));
+        CHECK(c->ContentsTableChangeUnion.ContentsRowModifiedNotification.Columns.length > 20 &&
+              memmem(c->ContentsTableChangeUnion.ContentsRowModifiedNotification.Columns.data,
+                     c->ContentsTableChangeUnion.ContentsRowModifiedNotification.Columns.length, "R\0e\0n\0", 6));
+        c = &notes[2].u.mapi_Notify.NotificationData.ContentsTableChange;
+        CHECK(c->TableEvent == TABLE_ROW_ADDED && c->ContentsTableChangeUnion.ContentsRowAddedNotification.MID == RL_MID(7));
+        CHECK(c->ContentsTableChangeUnion.ContentsRowAddedNotification.InsertAfterMID == RL_MID(2) &&
+              c->ContentsTableChangeUnion.ContentsRowAddedNotification.InsertAfterFID == fid);
+        /* nothing changed since: nothing told */
+        CHECK(emsmdbp_notify_contents_changed(session->ctx, fid) == 0);
+        /* rows not kept (a new SetColumns, no read since): the whole table */
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_SetColumns; req.u.mapi_SetColumns.prop_count = 2; req.u.mapi_SetColumns.properties = cols;
+        CHECK(EcDoRpc_RopSetColumns(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+        CHECK(!to->object.table->seen_ok);
+        CHECK(emsmdbp_notify_contents_changed(session->ctx, fid) == 1);
+        CHECK(execute_notifies_into(session, notes, 8) == 1 &&
+              notes[0].u.mapi_Notify.NotificationData.ContentsTableChange.TableEvent == TABLE_CHANGED);
+        memset(rl_mid, 0, sizeof rl_mid); memset(rl_subject, 0, sizeof rl_subject);
+    }
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
+/* Calendar Properties > OK in Outlook ended in "An error occurred when setting schedule permissions": the free/busy
+   folder is an openchangedb folder and ModifyPermissions on it failed (lab, 2026-12-04). */
+static int test_modify_permissions_openchangedb_folder(void)
+{
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct emsmdbp_object *mailbox, *folder = NULL;
+    struct mapi_handles *fh, *mh;
+    struct EcDoRpc_MAPI_REQ req;
+    struct EcDoRpc_MAPI_REPL repl;
+    uint32_t handles[1];
+    uint16_t size = 0;
+    uint64_t fid;
+
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
+    CHECK(openchangedb_get_SystemFolderID(session->ctx->oc_ctx, "alice@example.invalid", EMSMDBP_TOP_INFORMATION_STORE, &fid) == MAPI_E_SUCCESS);
+    mailbox = emsmdbp_object_mailbox_init(session, session->ctx, ORG_OU "alice-0001", true);
+    CHECK(mailbox && mapi_handles_add(session->ctx->handles_ctx, 0, &mh) == MAPI_E_SUCCESS);
+    CHECK(mapi_handles_add(session->ctx->handles_ctx, 0, &fh) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_object_open_folder(fh, session->ctx, mailbox, fid, &folder) == MAPISTORE_SUCCESS && !emsmdbp_is_mapistore(folder));
+    CHECK(mapi_handles_set_private_data(fh, folder) == MAPI_E_SUCCESS);
+    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    handles[0] = fh->handle;
+    req.opnum = op_MAPI_ModifyPermissions; req.handle_idx = 0;
+    CHECK(EcDoRpc_RopModifyPermissions(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.error_code == MAPI_E_SUCCESS);
     oc_emsmdb_disconnect(session);
     return 0;
 }
@@ -1536,16 +1810,60 @@ static int test_table_instance_props(void)
     TALLOC_CTX *mem = talloc_new(NULL);
     struct Binary_r *key;
 
-    emsmdbp_table_instance_props(mem, data, rv, &t, 7);
+    emsmdbp_table_instance_props(mem, data, rv, &t, 7, NULL);
     CHECK(rv[1] == MAPI_E_SUCCESS && *(uint64_t *) data[1] == mid);
     CHECK(rv[2] == MAPI_E_SUCCESS && *(uint32_t *) data[2] == 0);
     CHECK(rv[3] == MAPI_E_SUCCESS && (key = data[3]) && key->cb == 8 && !memcmp(key->lpb, &mid, 8));
     CHECK(rv[4] == MAPI_E_NOT_FOUND && data[4] == NULL);	/* others untouched */
     /* no MID among the columns: the row's position, unique in the table */
     rv[0] = MAPI_E_NOT_FOUND; data[0] = NULL; rv[1] = MAPI_E_NOT_FOUND; data[1] = NULL;
-    emsmdbp_table_instance_props(mem, data, rv, &t, 7);
+    emsmdbp_table_instance_props(mem, data, rv, &t, 7, NULL);
     CHECK(rv[1] == MAPI_E_SUCCESS && *(uint64_t *) data[1] == 8);
+    CHECK(rv[0] == MAPI_E_NOT_FOUND);	/* a message row's MID is the backend's */
+    /* an attachment row answers PidTagMid: Outlook online opens no exception of a series without it */
+    t.ulType = MAPISTORE_ATTACHMENT_TABLE;
+    rv[0] = MAPI_E_NOT_FOUND; data[0] = NULL;
+    emsmdbp_table_instance_props(mem, data, rv, &t, 1, NULL);
+    CHECK(rv[0] == MAPI_E_SUCCESS && *(uint64_t *) data[0] == 2);
     talloc_free(mem);
+    return 0;
+}
+
+/* An exception's embedded message with a subject: the reply's computed size is the bytes it takes on the wire
+   (a smaller one failed the whole request: Outlook "cannot save to this folder" on a series' new pattern) */
+static int test_open_embedded_reply_size(void)
+{
+    struct EcDoRpc_MAPI_REPL repl = { .opnum = op_MAPI_OpenEmbeddedMessage };
+    struct OpenEmbeddedMessage_repl *r = &repl.u.mapi_OpenEmbeddedMessage;
+    struct ndr_push *push = ndr_push_init_ctx(NULL);
+
+    CHECK(push);
+    ndr_set_flags(&push->flags, LIBNDR_FLAG_NOALIGN);
+    r->MessageId = 0x1234000000000001ULL;
+    r->SubjectPrefix.StringType = StringType_EMPTY;
+    r->NormalizedSubject.StringType = StringType_UNICODE;
+    r->NormalizedSubject.String.lpszW = "Weekly sync exception";
+    CHECK(ndr_push_EcDoRpc_MAPI_REPL(push, NDR_SCALARS, &repl) == NDR_ERR_SUCCESS);
+    CHECK(push->offset == libmapiserver_RopOpenEmbeddedMessage_size(&repl));
+    talloc_free(push);
+    return 0;
+}
+
+/* DeleteAttach on no message: an error in the reply (the default size), never a failed request */
+static int test_delete_attach_without_message(void)
+{
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct EcDoRpc_MAPI_REQ req = { .opnum = op_MAPI_DeleteAttach, .handle_idx = 0 };
+    struct EcDoRpc_MAPI_REPL repl = {0};
+    uint32_t handles[1] = { 0xDEAD };
+    uint16_t size = 0;
+
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK(EcDoRpc_RopDeleteAttach(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.opnum == op_MAPI_DeleteAttach && repl.error_code == MAPI_E_INVALID_OBJECT);
+    CHECK(size == libmapiserver_RopDeleteAttach_size(&repl) && size > 0);
+    oc_emsmdb_disconnect(session);
     return 0;
 }
 
@@ -2135,6 +2453,8 @@ static int test_move_across_stores_copies_then_deletes(void)
     /* a move: copied with its properties, then deleted from its own store */
     CHECK(xs_move(session, sh, dh, 0) == MAPI_E_SUCCESS && strcmp(xs_saved, "Recusada") == 0);
     CHECK(xs_deleted == XS_MID && xs_deleted_after_save);
+    /* a move into its own folder (Outlook drops an item back on its folder) is done, nothing to change */
+    CHECK(xs_move(session, sh, sh, 0) == MAPI_E_SUCCESS && xs_deleted == 0 && xs_saved[0] == 0);
     oc_emsmdb_disconnect(session);
     return 0;
 }
@@ -2147,8 +2467,8 @@ int main(int argc, char **argv)
         test_directory_ldb_opens(argv[1]) ||
         test_connect_success() || test_connect_dn_case_insensitive() || test_connect_other_users_dn() ||
         test_connect_inactive() || test_connect_unknown_user() || test_connect_filter_metacharacters() ||
-        test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_table_cursor_end_and_backward() || test_table_instance_props() || test_import_hierarchy_change_without_class() ||
-        test_notify_row_modified() || test_notify_contents_changed() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
+        test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_table_cursor_end_and_backward() || test_table_instance_props() || test_delete_attach_without_message() || test_open_embedded_reply_size() || test_import_hierarchy_change_without_class() ||
+        test_notify_row_modified() || test_notify_contents_changed() || test_notify_contents_reloads_backend_table() || test_modify_permissions_openchangedb_folder() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
         test_address_types_locale_fallback() ||
         test_get_message_status_reply_ropid() ||
         test_logon_private_mailbox() || test_logon_other_users_dn() ||

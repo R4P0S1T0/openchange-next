@@ -196,7 +196,11 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopModifyPermissions(TALLOC_CTX *mem_ctx,
 		}
 	}
 	else {
-		mapi_repl->error_code = MAPI_E_NOT_FOUND;
+		/* Outlook's calendar properties also set the free/busy folder's ("schedule") permissions and showed an error
+		   when refused; free/busy is the DAV server's. shortcut: an openchangedb folder keeps no permissions, the change
+		   is accepted and dropped; store them if a client relies on reading them back. */
+		OC_DEBUG(3, "ModifyPermissions on an openchangedb folder: %u row(s) accepted, not kept\n",
+			 request->rowList.ModifyCount);
 	}
 
 end:

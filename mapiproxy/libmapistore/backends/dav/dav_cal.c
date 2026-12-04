@@ -994,14 +994,13 @@ static enum mapistore_error vevent_prop(TALLOC_CTX *mem, const struct dav_ical *
 			static const char *const kinds[] = { "", "Daily", "Weekly", "Monthly", "Yearly" };
 			v = talloc_strdup(mem, kinds[recur_type(arp)]);
 		} else {
-			/* the pattern's local midnights in UTC, as Outlook writes them (lab capture: 00:00 -03 = 03:00Z);
-			   the first instance's offset converts both.
-			   shortcut: a zone whose offset differs at the end date gives ClipEnd off by that change */
+			/* the pattern's local midnights in UTC, as Outlook writes them (lab capture: 00:00 -03 = 03:00Z),
+			   each in the offset of its own day; a DATE series' are taken as UTC */
 			uint32_t d = tg == t->clip_start ? arp->RecurrencePattern.StartDate : arp->RecurrencePattern.EndDate;
-			int64_t off = 0;
-			if (when_of(tmp, ic, m, &w) && !w.date)
-				off = ((int64_t)arp->RecurrencePattern.StartDate + arp->StartTimeOffset) * 600000000LL - w.start;
-			v = ft_new(mem, d == 0x5AE980DF ? (int64_t)d * 600000000LL : (int64_t)d * 600000000LL - off);	/* "never" stays */
+			int64_t wall = (int64_t)d * 600000000LL, at = 0;
+			if (d != 0x5AE980DF && when_of(tmp, ic, m, &w) && !w.date && (w.tzid[0] || w.floating))
+				at = dav_tz_wall_utc(ic, w.tzid, wall);
+			v = ft_new(mem, at ? at : wall);	/* "never" stays */
 		}
 	} else if (tag == PidTagStartDate || tag == PidTagEndDate || tg == t->start_whole || tg == t->end_whole ||
 		   tg == t->duration || tg == t->sub_type) {
