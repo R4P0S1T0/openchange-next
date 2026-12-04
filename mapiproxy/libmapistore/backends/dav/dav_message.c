@@ -986,14 +986,17 @@ static time_t outlook_time(struct SRow *row, time_t now)
 	return now;
 }
 
-/* When the server's version was made: its REV (UTC), else when this process first saw its ETag. */
-static time_t server_time(struct dav_context *ctx, const struct dav_card *c, const char *norm, const char *etag)
+/* When the server's version was made: its REV (UTC), else the server's DAV:getlastmodified, else when this
+   process first saw its ETag. */
+static time_t server_time(struct dav_context *ctx, struct dav_http *h, const char *path, const struct dav_card *c,
+			  const char *norm, const char *etag)
 {
 	struct dav_line	*l = dav_card_find(c, "REV", NULL, 0);
 	char		d[15];
 	const char	*s;
 	size_t		k = 0;
 	struct tm	tm;
+	time_t		t;
 
 	for (s = l ? l->value : ""; *s && k < 14; s++) if (*s >= '0' && *s <= '9') d[k++] = *s;
 	d[k] = '\0';
@@ -1003,7 +1006,7 @@ static time_t server_time(struct dav_context *ctx, const struct dav_card *c, con
 		tm.tm_mon -= 1;
 		return timegm(&tm);
 	}
-	return dav_etag_time(ctx, norm, etag);
+	return (t = dav_last_modified(h, path)) ? t : dav_etag_time(ctx, norm, etag);
 }
 
 /* Members Outlook added: EMAIL and FN on their CARD line, and for a free address the stub card SOGo's web
@@ -1134,7 +1137,7 @@ static enum mapistore_error merge_put(struct dav_message *m, struct dav_http *h,
 	}
 	strftime(today, sizeof today, "%Y-%m-%d", localtime_r(&now, &tm));
 	ret = dav_merge(mem_ctx, c, (const char **) v, p, base, outlook_time(row, now),
-			server_time(m->folder->ctx, c, m->href, current), st->fp_key, st->fp_key_len, today);
+			server_time(m->folder->ctx, h, m->path, c, m->href, current), st->fp_key, st->fp_key_len, today);
 	if (ret == MAPISTORE_SUCCESS) ret = complete_members(m, h, mem_ctx, c, row, stubs, nstubs);
 	if (ret == MAPISTORE_SUCCESS) ret = put_card(h, mem_ctx, m->path, c, current, now, etag);
 	*cardp = c;
@@ -1398,11 +1401,15 @@ static void add_zone(TALLOC_CTX *mem_ctx, struct dav_ical *ic, struct SRow *row,
 	ic->root->nchildren++;
 }
 
-/* When the server's version was made: its LAST-MODIFIED, else when this process first saw its ETag. */
-static time_t event_time(struct dav_context *ctx, const struct dav_ical *ic, const char *norm, const char *etag)
+/* When the server's version was made: its LAST-MODIFIED, else the server's DAV:getlastmodified (CalDAV clients
+   need not write LAST-MODIFIED, and Outlook's offline edits carry no time of their own: lab), else when this
+   process first saw its ETag. */
+static time_t event_time(struct dav_context *ctx, struct dav_http *h, const char *path, const struct dav_ical *ic,
+			 const char *norm, const char *etag)
 {
 	struct dav_line	*l = dav_icomp_find(dav_ical_master(ic), "LAST-MODIFIED", 0);
 	struct tm	tm;
+	time_t		t;
 
 	memset(&tm, 0, sizeof tm);
 	if (l && sscanf(l->value, "%4d%2d%2dT%2d%2d%2dZ", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) == 6) {
@@ -1410,7 +1417,7 @@ static time_t event_time(struct dav_context *ctx, const struct dav_ical *ic, con
 		tm.tm_mon -= 1;
 		return timegm(&tm);
 	}
-	return dav_etag_time(ctx, norm, etag);
+	return (t = dav_last_modified(h, path)) ? t : dav_etag_time(ctx, norm, etag);
 }
 
 /* Fields Outlook may not change: someone else's meeting keeps its organizer's subject, place, time and rule; a series
@@ -1478,7 +1485,7 @@ static enum mapistore_error event_merge_put(struct dav_message *m, struct dav_ht
 	ovr = exception_entries(mem_ctx, m, ic, m->href, w->sent, w->starts, w->nstarts, &base_ovr, &n);
 	if (!ovr) return MAPISTORE_ERR_NO_MEMORY;
 	ret = dav_cal_merge(mem_ctx, ic, (const char **) w->v, w->p, base, ovr, n, base_ovr, outlook_time(row, w->now),
-			    event_time(ctx, ic, m->href, current), st->fp_key, st->fp_key_len, w->today, locked_fields(ctx, ic));
+			    event_time(ctx, h, m->path, ic, m->href, current), st->fp_key, st->fp_key_len, w->today, locked_fields(ctx, ic));
 	if (ret != MAPISTORE_SUCCESS) return ret;
 	response_put(mem_ctx, ctx, ic, row);
 	if (w->ack) dav_cal_acknowledge(ic, w->now);

@@ -4149,6 +4149,16 @@ static int open_exceptions_series(struct dav_folder **fp, uint64_t *mid, void **
 
 /* Each exception is a hidden attachment, in the order of the pattern's ExceptionInfo (Outlook pairs them);
    the stale override is in neither. Columns: what emsmdb asks of an attachment row in a FastTransfer export. */
+/* SOGo's getlastmodified carries a numeric offset; an RFC 9110 server writes GMT. */
+static int test_http_date(void)
+{
+	CHECK(dav_http_date("Fri, 04 Dec 2026 17:30:56 -0300") == dav_http_date("Fri, 04 Dec 2026 20:30:56 GMT"));
+	CHECK(dav_http_date("Fri, 04 Dec 2026 20:30:56 GMT") == 1796416256);
+	CHECK(dav_http_date("Fri, 04 Dec 2026 23:30:56 +0300") == 1796416256);
+	CHECK(dav_http_date("yesterday") == 0 && dav_http_date(NULL) == 0 && dav_http_date("Fri, 04 Dec 2026 20:30:56 EST") == 0);
+	return 0;
+}
+
 static int test_cal_exception_attachments(void)
 {
     enum MAPITAGS cols[] = { PidTagAttachMethod, PidTagAttachTag, PidTagAttachSize, PidTagAttachEncoding, PidTagAttachFlags,
@@ -5754,7 +5764,7 @@ int main(int argc, char **argv)
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()
         || test_cal_list_contexts() || test_cal_contents_rows() || test_cal_ics_incremental() || test_cal_poll_reports()
         || test_cal_fp_rows_written() || test_cal_sogo_down_keeps() || test_cal_bad_url_keeps_contacts()
-        || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_cal_embedded_message_props()
+        || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_http_date() || test_cal_embedded_message_props()
         || test_cal_save_new_put() || test_cal_save_patch_only_touched() || test_cal_merge_move_vs_rename()
         || test_cal_merge_both_move_newer_wins_line() || test_cal_merge_rule_vs_override_rule_newer()
         || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_outlook_exception_sequence() || test_cal_save_exception_from_outlook() || test_cal_exception_concurrent_edit_line()
