@@ -347,6 +347,36 @@ static void *pending_value(TALLOC_CTX *mem_ctx, struct SPropValue *p)
 	return v;
 }
 
+static int64_t ft_value(const struct FILETIME *ft);
+
+/* An exception Outlook creates to delete one occurrence, read before it sets anything: the occurrence as the series
+   shows it, its times moved to the occurrence (lab 2026-12-04: Outlook read the empty exception, found no class nor
+   change key, and gave up the delete without a word). shortcut: the series' values otherwise, a GOID without the
+   instance date; give the occurrence its own when Outlook needs them. */
+static void *new_exception_value(TALLOC_CTX *mem_ctx, struct dav_message *e, enum MAPITAGS tag)
+{
+	struct dav_message		*s = e->series;
+	const struct dav_cal_tags	*t = &s->folder->ctx->cal_tags;
+	enum MAPITAGS			tg = (enum MAPITAGS) (tag & 0xFFFF0000);
+	struct FILETIME			*start, *v;
+	int64_t				at;
+
+	if (tag == PidTagMessageClass) return talloc_strdup(mem_ctx, "IPM.OLE.CLASS.{00061055-0000-0000-C000-000000000046}");
+	if (!s->href) return NULL;
+	v = dav_item_value(mem_ctx, s->folder, s->mid, s->href, s->etag, s->card, s->ical, tag);
+	if (!v || !e->rid || !(tag == PidTagStartDate || tag == PidTagEndDate || tg == (enum MAPITAGS) (t->start_whole & 0xFFFF0000) ||
+			       tg == (enum MAPITAGS) (t->end_whole & 0xFFFF0000))) {
+		return v;
+	}
+	start = dav_item_value(mem_ctx, s->folder, s->mid, s->href, s->etag, s->card, s->ical, PidTagStartDate);
+	if (start) {
+		at = ft_value(v) + (e->rid - ft_value(start));
+		v->dwLowDateTime = (uint32_t) at;
+		v->dwHighDateTime = (uint32_t) (at >> 32);
+	}
+	return v;
+}
+
 enum mapistore_error dav_message_properties(struct dav_message *m, TALLOC_CTX *mem_ctx, uint16_t count,
 					    enum MAPITAGS *tags, struct mapistore_property_data *data)
 {
@@ -374,6 +404,8 @@ enum mapistore_error dav_message_properties(struct dav_message *m, TALLOC_CTX *m
 							      &m->folder->ctx->replica_guid, m->held_cn, 0, tags[i]);
 		} else if (m->href) {
 			data[i].data = dav_item_value(mem_ctx, m->folder, m->mid, m->href, m->etag, m->card, m->ical, tags[i]);
+		} else if (!data[i].data && m->series && m->att) {
+			data[i].data = new_exception_value(mem_ctx, m, tags[i]);
 		}
 		data[i].error = data[i].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
 	}
@@ -428,6 +460,20 @@ static struct FILETIME *local_ft(TALLOC_CTX *mem_ctx, uint32_t min)
 	return ft;
 }
 
+/* An attachment's PidTagRecordKey: its number, unique in the message. Outlook asks it of the exception it creates
+   to delete one occurrence, and without it gave up without a word (lab 2026-12-04). */
+static struct Binary_r *attachment_record_key(TALLOC_CTX *mem_ctx, uint32_t number)
+{
+	struct Binary_r	*b = talloc_zero(mem_ctx, struct Binary_r);
+
+	if (b && (b->lpb = talloc_memdup(b, &number, sizeof number))) {
+		b->cb = sizeof number;
+		return b;
+	}
+	talloc_free(b);
+	return NULL;
+}
+
 /* An exception attachment ([MS-OXOCAL] 2.2.10.1): hidden, its embedded message the override. */
 static enum mapistore_error exception_properties(struct dav_message *m, uint32_t number, TALLOC_CTX *mem_ctx, uint16_t count,
 						 enum MAPITAGS *tags, struct mapistore_property_data *data)
@@ -438,7 +484,8 @@ static enum mapistore_error exception_properties(struct dav_message *m, uint32_t
 	for (i = 0; i < count; i++) {
 		void *v = NULL;
 
-		switch (e ? tags[i] : 0) {
+		switch (e || tags[i] == PidTagRecordKey || tags[i] == PidTagAttachNumber ? tags[i] : 0) {
+		case PidTagRecordKey:			v = attachment_record_key(mem_ctx, number); break;
 		case PidTagAttachNumber:		v = dav_long(mem_ctx, number); break;
 		case PidTagAttachMethod:		v = dav_long(mem_ctx, afEmbeddedMessage); break;
 		case PidTagAttachmentFlags:		v = dav_long(mem_ctx, 0x2); break; /* afException */
@@ -474,6 +521,7 @@ enum mapistore_error dav_attachment_properties(struct dav_message *m, uint32_t n
 
 		switch (tags[i]) {
 		case PidTagAttachNumber:		v = dav_long(mem_ctx, 0); break;
+		case PidTagRecordKey:			v = attachment_record_key(mem_ctx, 0); break;
 		case PidTagAttachMethod:		v = dav_long(mem_ctx, 1); break; /* afByValue */
 		case PidTagAttachSize:			v = photo ? dav_long(mem_ctx, photo->cb) : NULL; break;
 		case PidTagRenderingPosition:		v = dav_long(mem_ctx, 0xFFFFFFFF); break;
@@ -763,8 +811,16 @@ static enum mapistore_error attachment_set_properties(struct dav_attachment *a, 
 		} else if (p->ulPropTag == PidTagAttachmentContactPhoto && p->value.b) {
 			a->message->photo = a;
 		}
-		/* PidTagExceptionReplaceTime is Outlook's local wall clock, not the UTC exception_start: the occurrence
-		   comes from the embedded message's PidLidExceptionReplaceTime, which Outlook always sets */
+		/* PidTagExceptionReplaceTime is Outlook's local wall clock; the embedded message's PidLidExceptionReplaceTime
+		   (UTC) wins when Outlook sets it. To delete one occurrence it sets only this one: in the series' zone. */
+		else if (p->ulPropTag == PidTagExceptionReplaceTime && a->message->ical && talloc_parent(a) == (void *) a->message) {
+			struct dav_icomp	*mc = dav_ical_master(a->message->ical);
+			struct dav_line		*l = mc ? dav_icomp_find(mc, "DTSTART", 0) : NULL;
+			char			*tz = l ? dav_line_param(NULL, l, "TZID") : NULL;
+
+			a->exception_start = dav_tz_wall_utc(a->message->ical, tz, ft_value(&p->value.ft));
+			talloc_free(tz);
+		}
 	}
 	return MAPISTORE_SUCCESS;
 }
@@ -1124,7 +1180,8 @@ static enum mapistore_error exception_save(struct dav_message *e)
 	size_t				i;
 
 	if (!rid) {
-		/* shortcut: an exception that names no original start is dropped; check what Outlook sends if one shows up */
+		/* Outlook online deleting one occurrence saves its new exception empty, then drops the occurrence from the
+		   pattern (lab 2026-12-04): nothing to write */
 		OC_DEBUG(1, "DAV backend: exception of mid 0x%"PRIx64" names no occurrence; not written\n", s->mid);
 		return MAPISTORE_SUCCESS;
 	}

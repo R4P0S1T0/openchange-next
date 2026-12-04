@@ -1611,7 +1611,7 @@ static const enum MAPITAGS attachment_candidates[] = {
 	PidTagAttachNumber, PidTagAttachMethod, PidTagAttachSize, PidTagRenderingPosition, PidTagAttachFlags,
 	PidTagAttachmentHidden, PidTagAttachLongFilename, PidTagAttachFilename, PidTagDisplayName, PidTagAttachExtension,
 	PidTagAttachDataBinary, PidTagAttachmentContactPhoto, PidTagAttachmentFlags, PidTagExceptionStartTime,
-	PidTagExceptionEndTime, PidTagExceptionReplaceTime,
+	PidTagExceptionEndTime, PidTagExceptionReplaceTime, PidTagRecordKey,
 };
 
 /* Candidates for an object type; messages add the contact's (appointment's) named properties of this store. */

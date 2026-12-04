@@ -4988,9 +4988,30 @@ static int test_cal_save_exception_from_outlook(void)
     CHECK(B.folder.open_message(f, root, mid, true, &msg) == MAPISTORE_SUCCESS && B.message.purge(msg) == MAPISTORE_SUCCESS);
     CHECK(B.properties.set_properties(msg, row) == MAPISTORE_SUCCESS);
     CHECK(B.message.create_attachment(msg, root, &att, &aid) == MAPISTORE_SUCCESS && aid == 0);
+    {
+        /* Outlook reads the new exception's record key first; without it, it gave up deleting the occurrence */
+        enum MAPITAGS keytags[] = { PidTagRecordKey, PidTagAttachNumber };
+        struct mapistore_property_data kd[2];
+        CHECK(B.properties.get_properties(att, root, 2, keytags, kd) == MAPISTORE_SUCCESS);
+        CHECK(kd[0].error == MAPISTORE_SUCCESS && ((struct Binary_r *) kd[0].data)->cb == 4);
+        CHECK(kd[1].error == MAPISTORE_SUCCESS && *(uint32_t *) kd[1].data == 0);
+    }
     CHECK(B.properties.set_properties(att, props(2, PidTagAttachMethod, &five, PidTagExceptionReplaceTime,
                                                  ft_at(ft_utc(2026, 12, 3, 9, 0)))) == MAPISTORE_SUCCESS);	/* local, as Outlook */
     CHECK(B.message.create_embedded_message(att, root, &emb, &mm) == MAPISTORE_SUCCESS && mm);
+    {
+        /* read before Outlook sets anything (its delete of one occurrence): the occurrence named by the attachment's
+           local replace time, 09:00 -03 */
+        enum MAPITAGS et[] = { PidTagMessageClass, t->start_whole, t->end_whole, PidTagSubject };
+        struct mapistore_property_data ed[4];
+        const struct FILETIME *st, *en;
+        CHECK(B.properties.get_properties(emb, root, 4, et, ed) == MAPISTORE_SUCCESS);
+        CHECK(ed[0].error == MAPISTORE_SUCCESS && !strcmp(ed[0].data, EXC_CLASS));
+        CHECK(ed[1].error == MAPISTORE_SUCCESS && ed[2].error == MAPISTORE_SUCCESS && (st = ed[1].data) && (en = ed[2].data));
+        CHECK((((int64_t) st->dwHighDateTime << 32) | st->dwLowDateTime) == ft_utc(2026, 12, 3, 12, 0));
+        CHECK((((int64_t) en->dwHighDateTime << 32) | en->dwLowDateTime) == ft_utc(2026, 12, 3, 13, 0));
+        CHECK(ed[3].error == MAPISTORE_SUCCESS && !strcmp(ed[3].data, "Serie x"));
+    }
     CHECK(B.properties.set_properties(emb, props(5, PidTagMessageClass, EXC_CLASS, PidTagSubject, "Excecao",
                                                  t->exception_replace_time, ft_at(ft_utc(2026, 12, 3, 12, 0)),
                                                  t->start_whole, ft_at(ft_utc(2026, 12, 3, 13, 0)),
