@@ -487,7 +487,9 @@ enum mapistore_error mapistore_notification_payload_newmail(TALLOC_CTX *, char *
 /* mapistore_changes.c: per-item change numbers; source allocates a fresh cn */
 typedef enum mapistore_error (*mapistore_cn_source)(void *, uint64_t *);
 struct Binary_r *mapistore_binary_dup(TALLOC_CTX *, const struct Binary_r *);
-enum mapistore_error mapistore_change_number(const char *, const char *, const char *, mapistore_cn_source, void *, uint64_t *, time_t *);
+enum mapistore_error mapistore_change_number(const char *, const char *, const char *, mapistore_cn_source, void *,
+					     struct indexing_context *, uint64_t *, time_t *);
+void mapistore_change_forget_all(void);
 enum mapistore_error mapistore_change_record_client(const char *, const char *, mapistore_cn_source, void *, const struct Binary_r *, const struct Binary_r *);
 enum mapistore_error mapistore_change_client_keys(const char *, const char *, uint64_t, const struct Binary_r **, const struct Binary_r **);
 void *mapistore_change_value(TALLOC_CTX *, const char *, const char *, const struct GUID *, uint64_t, time_t, enum MAPITAGS);

@@ -798,7 +798,7 @@ static enum mapistore_error cn_source_adapter(void *ctx, uint64_t *cn)
 _PUBLIC_ enum mapistore_error imap_change_number(struct imap_context *ctx, const char *uri, const char *state,
 						 uint64_t *cn, time_t *when)
 {
-	return mapistore_change_number(ctx->username, uri, state, cn_source_adapter, ctx, cn, when);
+	return mapistore_change_number(ctx->username, uri, state, cn_source_adapter, ctx, ctx->ictx, cn, when);
 }
 
 /* Outlook uploaded this object's current state with its own change key. */

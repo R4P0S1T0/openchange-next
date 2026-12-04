@@ -280,7 +280,7 @@ void *dav_change_value(TALLOC_CTX *mem_ctx, struct dav_context *ctx, const char 
 	uint64_t	cn;
 	time_t		when;
 
-	if (!uri || !state || mapistore_change_number(ctx->username, uri, state, cn_source, ctx, &cn, &when) != MAPISTORE_SUCCESS) {
+	if (!uri || !state || mapistore_change_number(ctx->username, uri, state, cn_source, ctx, ctx->ictx, &cn, &when) != MAPISTORE_SUCCESS) {
 		return NULL;
 	}
 	return mapistore_change_value(mem_ctx, ctx->username, uri, &ctx->replica_guid, cn, when, tag);
@@ -782,7 +782,7 @@ time_t dav_etag_time(struct dav_context *ctx, const char *norm, const char *etag
 	uint64_t	cn;
 	time_t		when;
 
-	if (!uri || !etag || mapistore_change_number(ctx->username, uri, etag, cn_source, ctx, &cn, &when) != MAPISTORE_SUCCESS) {
+	if (!uri || !etag || mapistore_change_number(ctx->username, uri, etag, cn_source, ctx, ctx->ictx, &cn, &when) != MAPISTORE_SUCCESS) {
 		when = time(NULL);
 	}
 	talloc_free(uri);
@@ -904,7 +904,7 @@ void dav_change_record(struct dav_context *ctx, const char *uri, const char *eta
 	}
 	/* the version just stored is that change */
 	if (ret != MAPISTORE_SUCCESS ||
-	    mapistore_change_number(ctx->username, uri, etag, cn_source, ctx, &cn, &when) != MAPISTORE_SUCCESS) {
+	    mapistore_change_number(ctx->username, uri, etag, cn_source, ctx, ctx->ictx, &cn, &when) != MAPISTORE_SUCCESS) {
 		OC_DEBUG(1, "DAV backend: change keys of %s not kept\n", uri);
 	}
 	talloc_free(tmp);
