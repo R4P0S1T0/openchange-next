@@ -1459,6 +1459,101 @@ static int test_notify_contents_changed(void)
     return 0;
 }
 
+/* A backend's contents table is the backend's snapshot: after a change Outlook online reads it again on TABLE_CHANGED
+   and got the old rows (lab: a meeting answered in the calendar view left it empty, the row of the old MID unreadable
+   failed the whole read). The notice now has the backend apply the view's restriction again and counts the rows anew. */
+static int rl_marker, rl_rows, rl_restricts, rl_same_restriction;
+static enum mapistore_error rl_contexts(const char *user, struct indexing_context *ictx, TALLOC_CTX *mem,
+                                        struct mapistore_contexts_list **list)
+{
+    struct mapistore_contexts_list *entry = talloc_zero(mem, struct mapistore_contexts_list);
+    if (entry == NULL) return MAPISTORE_ERR_NO_MEMORY;
+    entry->url = talloc_strdup(entry, "rlfake://notes/");
+    entry->name = talloc_strdup(entry, "Notes");
+    entry->main_folder = true;
+    entry->role = MAPISTORE_NOTES_ROLE;
+    entry->prev = entry;  /* DLIST head: prev is the tail */
+    *list = entry;
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error rl_open_table(void *folder, TALLOC_CTX *mem, enum mapistore_table_type type, uint32_t h,
+                                          void **table, uint32_t *count)
+{ *table = &rl_marker; *count = rl_rows; return MAPISTORE_SUCCESS; }
+static enum mapistore_error rl_set_restrictions(void *table, struct mapi_SRestriction *res, uint8_t *status)
+{
+    rl_restricts++;
+    rl_same_restriction = res && res->rt == RES_PROPERTY && res->res.resProperty.ulPropTag == PR_MESSAGE_CLASS_UNICODE &&
+                          !strcmp(res->res.resProperty.lpProp.value.lpszW, "IPM.StickyNote");
+    if (status) *status = 0;
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error rl_get_row_count(void *table, enum mapistore_query_type type, uint32_t *count)
+{ *count = rl_rows; return MAPISTORE_SUCCESS; }
+
+static int test_notify_contents_reloads_backend_table(void)
+{
+    struct mapistore_backend fake;
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct emsmdbp_object *mailbox, *notes = NULL, *to;
+    struct mapi_handles *fh, *th;
+    struct EcDoRpc_MAPI_REQ req;
+    struct EcDoRpc_MAPI_REPL repl;
+    uint32_t handles[2];
+    uint16_t size = 0;
+    uint64_t ipm, fid;
+    void *td;
+
+    memset(&fake, 0, sizeof fake);
+    CHECK(mapistore_backend_init_defaults(&fake) == MAPISTORE_SUCCESS);
+    fake.backend.name = "rlfake"; fake.backend.description = "test"; fake.backend.namespace = "rlfake://";
+    fake.backend.init = fake_backend_init; fake.backend.list_contexts = rl_contexts;
+    fake.backend.create_context = fai_create_context; fake.context.get_root_folder = fai_root_folder;
+    fake.folder.open_table = rl_open_table; fake.table.set_restrictions = rl_set_restrictions;
+    fake.table.get_row_count = rl_get_row_count;
+    CHECK(mapistore_backend_register(&fake) == MAPISTORE_SUCCESS);
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
+    CHECK(openchangedb_get_SystemFolderID(session->ctx->oc_ctx, "alice@example.invalid", EMSMDBP_TOP_INFORMATION_STORE, &ipm) == MAPI_E_SUCCESS);
+    CHECK(openchangedb_get_fid_by_name(session->ctx->oc_ctx, "alice@example.invalid", ipm, "Notes", &fid) == MAPI_E_SUCCESS);
+    mailbox = emsmdbp_object_mailbox_init(session, session->ctx, ORG_OU "alice-0001", true);
+    CHECK(mailbox && mapi_handles_add(session->ctx->handles_ctx, 0, &fh) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_object_open_folder(fh, session->ctx, mailbox, fid, &notes) == MAPISTORE_SUCCESS && emsmdbp_is_mapistore(notes));
+    CHECK(mapi_handles_set_private_data(fh, notes) == MAPI_E_SUCCESS);
+
+    /* the view: a tracked contents table, restricted */
+    rl_rows = 2;
+    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    handles[0] = fh->handle; handles[1] = 0xFFFFFFFF;
+    req.opnum = op_MAPI_GetContentsTable; req.handle_idx = 0; req.u.mapi_GetContentsTable.handle_idx = 1;
+    CHECK(EcDoRpc_RopGetContentsTable(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.error_code == MAPI_E_SUCCESS && repl.u.mapi_GetContentsTable.RowCount == 2);
+    CHECK(mapi_handles_search(session->ctx->handles_ctx, handles[1], &th) == MAPI_E_SUCCESS);
+    CHECK(mapi_handles_get_private_data(th, &td) == MAPI_E_SUCCESS && (to = td));
+    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    handles[0] = handles[1];
+    req.opnum = op_MAPI_Restrict; req.handle_idx = 0;
+    req.u.mapi_Restrict.restrictions.rt = RES_PROPERTY;
+    req.u.mapi_Restrict.restrictions.res.resProperty.relop = RELOP_EQ;
+    req.u.mapi_Restrict.restrictions.res.resProperty.ulPropTag = PR_MESSAGE_CLASS_UNICODE;
+    req.u.mapi_Restrict.restrictions.res.resProperty.lpProp.ulPropTag = PR_MESSAGE_CLASS_UNICODE;
+    req.u.mapi_Restrict.restrictions.res.resProperty.lpProp.value.lpszW = talloc_strdup(session, "IPM.StickyNote");
+    CHECK(EcDoRpc_RopRestrict(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.error_code == MAPI_E_SUCCESS && rl_restricts == 1 && rl_same_restriction && to->object.table->denominator == 2);
+    /* the request's memory goes with the ROP: the table keeps its own copy */
+    talloc_free(discard_const_p(char, req.u.mapi_Restrict.restrictions.res.resProperty.lpProp.value.lpszW));
+    to->object.table->numerator = 2;
+
+    /* the folder changes: one more row; the notice reapplies the same restriction and recounts */
+    rl_rows = 3;
+    rl_same_restriction = 0;
+    CHECK(emsmdbp_notify_contents_changed(session->ctx, fid) == 1);
+    CHECK(rl_restricts == 2 && rl_same_restriction);
+    CHECK(to->object.table->denominator == 3 && to->object.table->numerator == 0);
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
 /* Online mode moves table cursors (RopSeekRow, backward RopQueryRows): the end is after the last row, a backward
    read returns the rows before the cursor, and an empty table keeps its cursor at 0 (was 0xFFFFFFFF). */
 static int seek(oc_emsmdb_session *session, uint32_t table, uint8_t origin, int32_t offset, struct SeekRow_repl *out)
@@ -2148,7 +2243,7 @@ int main(int argc, char **argv)
         test_connect_success() || test_connect_dn_case_insensitive() || test_connect_other_users_dn() ||
         test_connect_inactive() || test_connect_unknown_user() || test_connect_filter_metacharacters() ||
         test_provision_native_mailbox() || test_provision_idempotent() || test_create_native_subfolder() || test_create_search_folder_at_root() || test_table_cursor_end_and_backward() || test_table_instance_props() || test_import_hierarchy_change_without_class() ||
-        test_notify_row_modified() || test_notify_contents_changed() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
+        test_notify_row_modified() || test_notify_contents_changed() || test_notify_contents_reloads_backend_table() || test_notify_without_table() || test_notify_after_table_release() || test_notify_overflow_kept() ||
         test_address_types_locale_fallback() ||
         test_get_message_status_reply_ropid() ||
         test_logon_private_mailbox() || test_logon_other_users_dn() ||

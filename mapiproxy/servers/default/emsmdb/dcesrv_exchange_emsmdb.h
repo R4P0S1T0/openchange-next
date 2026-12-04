@@ -154,6 +154,7 @@ struct emsmdbp_object_table {
 	uint32_t				row_count;	/* openchangedb rows without restriction */
 	struct SSortOrder			*sort;		/* openchangedb: the SortTable order a later Restrict keeps */
 	uint16_t				sort_count;
+	DATA_BLOB				restriction;	/* backend tables: the last Restrict (NDR), applied again when the folder changes */
 };
 
 struct emsmdbp_object_stream {

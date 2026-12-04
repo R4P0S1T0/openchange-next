@@ -118,6 +118,42 @@ _PUBLIC_ void emsmdbp_notify_track_contents(struct emsmdbp_context *ctx, struct 
 
    \return the number of replies queued
  */
+/* A backend's table is its snapshot of the folder: before Outlook reads the view again, the backend applies the view's
+   restriction again (none: every row) and the rows are counted anew; a row gone from the snapshot made the read fail. */
+static void emsmdbp_notify_reload_contents(struct emsmdbp_context *ctx, struct emsmdbp_object *object)
+{
+	struct emsmdbp_object_table	*table = object->object.table;
+	struct mapi_SRestriction	*res = NULL;
+	enum mapistore_error		ret;
+	uint32_t			context_id, count;
+	uint8_t				status;
+	TALLOC_CTX			*tmp;
+
+	if (!emsmdbp_is_mapistore(object) || (table->restricted && !table->restriction.length) || !(tmp = talloc_new(NULL))) {
+		return;
+	}
+	if (table->restriction.length &&
+	    (!(res = talloc_zero(tmp, struct mapi_SRestriction)) ||
+	     !NDR_ERR_CODE_IS_SUCCESS(ndr_pull_struct_blob(&table->restriction, res, res,
+							   (ndr_pull_flags_fn_t) ndr_pull_mapi_SRestriction)))) {
+		talloc_free(tmp);
+		return;
+	}
+	context_id = emsmdbp_get_contextID(object);
+	ret = mapistore_table_set_restrictions(ctx->mstore_ctx, context_id, object->backend_object, res, &status);
+	if (ret == MAPISTORE_SUCCESS) {
+		ret = mapistore_table_get_row_count(ctx->mstore_ctx, context_id, object->backend_object,
+						    MAPISTORE_PREFILTERED_QUERY, &count);
+	}
+	if (ret == MAPISTORE_SUCCESS) {
+		table->denominator = count;
+		table->numerator = 0;
+	} else {
+		OC_DEBUG(3, "contents table not reloaded: %s\n", mapistore_errstr(ret));
+	}
+	talloc_free(tmp);
+}
+
 _PUBLIC_ int emsmdbp_notify_contents_changed(struct emsmdbp_context *ctx, uint64_t fid)
 {
 	struct emsmdbp_notify_table	*t;
@@ -127,6 +163,7 @@ _PUBLIC_ int emsmdbp_notify_contents_changed(struct emsmdbp_context *ctx, uint64
 	if (!ctx) return 0;
 	for (t = ctx->notify_tables; t; t = t->next) {
 		if (!t->contents || t->fid != fid) continue;
+		emsmdbp_notify_reload_contents(ctx, t->table);
 		entry = talloc_zero(NULL, struct emsmdbp_notify_entry);
 		if (!entry) break;
 		entry->handle = t->handle;

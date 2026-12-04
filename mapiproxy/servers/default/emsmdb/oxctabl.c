@@ -391,6 +391,13 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopRestrict(TALLOC_CTX *mem_ctx,
 
 		table->numerator = 0;
 		mapistore_table_get_row_count(emsmdbp_ctx->mstore_ctx, contextID, object->backend_object, MAPISTORE_PREFILTERED_QUERY, &object->object.table->denominator);
+		/* kept for the view's reload on a folder change (emsmdbp_notify_contents_changed); none kept: no reload */
+		talloc_free(table->restriction.data);
+		table->restriction = data_blob_null;
+		if (!NDR_ERR_CODE_IS_SUCCESS(ndr_push_struct_blob(&table->restriction, table, &request.restrictions,
+								  (ndr_push_flags_fn_t) ndr_push_mapi_SRestriction))) {
+			table->restriction = data_blob_null;
+		}
 
 		mapi_repl->u.mapi_Restrict.TableStatus = status;
 

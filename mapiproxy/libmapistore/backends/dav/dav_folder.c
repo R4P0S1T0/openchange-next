@@ -1821,6 +1821,10 @@ static enum mapistore_error table_set_restrictions(void *object, struct mapi_SRe
 	if (t->table_type != MAPISTORE_MESSAGE_TABLE) {
 		return MAPISTORE_SUCCESS;
 	}
+	/* also run again on a folder change (the view's reload): another context's write must show */
+	if (dav_context_sync(t->folder->ctx) != MAPISTORE_SUCCESS) {
+		OC_DEBUG(3, "DAV backend: restricting on the items known so far\n");
+	}
 	nitems = t->folder->ctx->nitems;
 	tmp = talloc_new(NULL);
 	all = talloc_array(tmp, uint64_t, nitems + 1);
