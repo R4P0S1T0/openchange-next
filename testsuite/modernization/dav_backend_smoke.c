@@ -3358,6 +3358,11 @@ static int test_cal_props_series(void)
     ic = cal_ical("BEGIN:VEVENT\r\nUID:s2\r\nDTSTART;TZID=" SP ":20100104T090000\r\nDTEND;TZID=" SP ":20100104T100000\r\n"
                   "RRULE:FREQ=DAILY\r\nEND:VEVENT\r\n");
     CHECK(ic && (b = cprop(ic, cal_tags.recur)) && ftv(cprop(ic, cal_tags.clip_end)) == 0x5AE980DFLL * 600000000LL);
+    /* each clip date in the offset it has on that day: summer start (+01), winter end (+00) */
+    ic = cal_ical("BEGIN:VEVENT\r\nUID:s3\r\nDTSTART;TZID=Europe/Lisbon:20261019T090000\r\n"
+                  "DTEND;TZID=Europe/Lisbon:20261019T100000\r\nRRULE:FREQ=WEEKLY;COUNT=3;BYDAY=MO\r\nEND:VEVENT\r\n");
+    CHECK(ic && ftv(cprop(ic, cal_tags.clip_start)) == ft_utc(2026, 10, 18, 23, 0));
+    CHECK(ftv(cprop(ic, cal_tags.clip_end)) == ft_utc(2026, 11, 2, 0, 0));
     return 0;
 }
 

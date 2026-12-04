@@ -175,6 +175,24 @@ int64_t dav_tz_utc(const struct dav_ical *ic, const struct dav_line *l)
 	return ft;
 }
 
+int64_t dav_tz_wall_utc(const struct dav_ical *ic, const char *tzid, int64_t wall)
+{
+	time_t		t = (time_t)(wall / 10000000LL - FT_EPOCH);
+	struct tm	tm;
+	struct icaltimetype tt = icaltime_null_time();
+	icaltimezone	*z;
+	bool		owned = false;
+	int64_t		ft;
+
+	if (!gmtime_r(&t, &tm)) return 0;
+	tt.year = tm.tm_year + 1900; tt.month = tm.tm_mon + 1; tt.day = tm.tm_mday;
+	tt.hour = tm.tm_hour; tt.minute = tm.tm_min; tt.second = tm.tm_sec;
+	z = tzid && tzid[0] ? zone_for(ic, tzid, &owned) : NULL;
+	ft = to_ft(z ? icaltime_as_timet_with_zone(tt, z) : local_mktime(&tt));
+	zone_free(z, owned);
+	return ft;
+}
+
 char *dav_tz_local(TALLOC_CTX *mem, const struct dav_ical *ic, const char *tzid, int64_t filetime, bool date_only)
 {
 	time_t t = (time_t)(filetime / 10000000LL - FT_EPOCH);
