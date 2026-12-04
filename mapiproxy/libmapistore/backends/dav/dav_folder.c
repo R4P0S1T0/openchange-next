@@ -501,6 +501,20 @@ static bool is_alias(const char *uri)
 	return n > strlen(DAV_ALIAS) && strcmp(uri + n - strlen(DAV_ALIAS), DAV_ALIAS) == 0;
 }
 
+/* The older MIDs uri still keeps leave the index (each was reported deleted when it became an alias). */
+static void aliases_drop(struct dav_context *ctx, const char *uri)
+{
+	char		*a = uri ? talloc_asprintf(NULL, "%s%s", uri, DAV_ALIAS) : NULL;
+	uint64_t	mid;
+	bool		soft;
+	int		n;
+
+	/* bounded: a row the delete misses must not loop */
+	for (n = 0; a && n < 64 && ctx->ictx->get_fmid(ctx->ictx, ctx->username, a, false, &mid, &soft) == MAPISTORE_SUCCESS &&
+		    ctx->ictx->del_fmid(ctx->ictx, ctx->username, mid, MAPISTORE_PERMANENT_DELETE) == MAPISTORE_SUCCESS; n++);
+	talloc_free(a);
+}
+
 /* The item an older MID still names (see DAV_ALIAS), or NULL. */
 struct dav_item *dav_item_by_alias(struct dav_context *ctx, uint64_t mid)
 {
@@ -580,6 +594,10 @@ static void item_free(struct dav_context *ctx, size_t i)
 static bool item_remove(struct dav_context *ctx, size_t i)
 {
 	bool ok = deleted_add(ctx, ctx->items[i].mid);
+	char *uri = dav_item_uri(NULL, ctx, ctx->items[i].norm);
+
+	aliases_drop(ctx, uri);
+	talloc_free(uri);
 
 	item_free(ctx, i);
 	return ok;
@@ -653,6 +671,7 @@ static enum mapistore_error prune_gone(struct dav_context *ctx, TALLOC_CTX *tmp)
 	}
 	for (i = 0; i < ngone; i++) {
 		uri = dav_item_uri(tmp, ctx, gone[i]);
+		aliases_drop(ctx, uri);
 		if (uri && ctx->ictx->get_fmid(ctx->ictx, ctx->username, uri, false, &mid, &soft_deleted) == MAPISTORE_SUCCESS &&
 		    !deleted_add(ctx, mid)) {
 			return MAPISTORE_ERR_NO_MEMORY;
@@ -814,6 +833,7 @@ enum mapistore_error dav_item_put(struct dav_context *ctx, uint64_t mid, const c
 	   before deleting its copy); the older MID stays an alias of it (DAV_ALIAS), so Outlook can still open its
 	   copy, and its delete then removes nothing. A save through that alias leaves the href with the newer MID. */
 	if (!alias && (it = item_find(ctx, norm, NULL)) && it->mid != mid) {
+		aliases_drop(ctx, uri);	/* only the newest older MID stays openable */
 		if (ictx->update_fmid(ictx, ctx->username, it->mid, talloc_asprintf(tmp, "%s%s", uri, DAV_ALIAS)) != MAPISTORE_SUCCESS ||
 		    !deleted_add(ctx, it->mid)) {
 			talloc_free(tmp);
