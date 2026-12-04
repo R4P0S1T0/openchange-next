@@ -163,6 +163,8 @@ struct indexing_context {
 	enum mapistore_error	(*update_uri_prefix)(struct indexing_context *, const char *, const char *, const char *);
 	/* The user's folders the store ever indexed and has not soft-deleted: a folder URI ends with '/'. */
 	enum mapistore_error	(*list_folders)(struct indexing_context *, const char *, TALLOC_CTX *, uint32_t *, uint64_t **, char ***);
+	/* Every URI of the user starting with the prefix, soft-deleted ones included. */
+	enum mapistore_error	(*list_uris)(struct indexing_context *, const char *, const char *, TALLOC_CTX *, uint32_t *, uint64_t **, char ***);
 
 	/* Backend URL */
 	const char *url;

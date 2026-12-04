@@ -473,6 +473,34 @@ START_TEST(test_update_uri_prefix) {
 	ck_assert_str_eq(uri, "imap://u/Y/");
 } END_TEST
 
+START_TEST(test_list_uris) {
+	static const struct { uint64_t fmid; const char *uri; } rows[] = {
+		{ 11, "dav://u/cal/" }, { 12, "dav://u/cal/a.ics" }, { 13, "dav://u/cal/b.ics" }, { 14, "dav://u/calx/c.ics" },
+	};
+	uint32_t	count = 0, i, seen = 0;
+	uint64_t	*fmids = NULL;
+	char		**uris = NULL;
+	size_t		j;
+
+	for (j = 0; j < sizeof rows / sizeof rows[0]; j++) {
+		ck_assert_int_eq(g_ictx->add_fmid(g_ictx, g_test_username, rows[j].fmid, rows[j].uri), MAPISTORE_SUCCESS);
+	}
+	ck_assert_int_eq(g_ictx->del_fmid(g_ictx, g_test_username, 13, MAPISTORE_SOFT_DELETE), MAPISTORE_SUCCESS);
+
+	/* under the prefix, a soft-deleted record too; not a sibling sharing its first letters */
+	ck_assert_int_eq(g_ictx->list_uris(g_ictx, g_test_username, "dav://u/cal/", g_ictx, &count, &fmids, &uris), MAPISTORE_SUCCESS);
+	for (i = 0; i < count; i++) {
+		if (fmids[i] == 11) { ck_assert_str_eq(uris[i], "dav://u/cal/"); seen |= 1; }
+		else if (fmids[i] == 12) { ck_assert_str_eq(uris[i], "dav://u/cal/a.ics"); seen |= 2; }
+		else if (fmids[i] == 13) { ck_assert_str_eq(uris[i], "dav://u/cal/b.ics"); seen |= 4; }
+		else ck_assert_msg(0, "unexpected fmid 0x%"PRIx64, fmids[i]);
+	}
+	ck_assert_int_eq(seen, 7);
+	ck_assert_int_eq(count, 3);
+
+	ck_assert_int_eq(g_ictx->list_uris(g_ictx, g_test_username, NULL, g_ictx, &count, &fmids, &uris), MAPISTORE_ERR_INVALID_PARAMETER);
+} END_TEST
+
 START_TEST(test_list_folders) {
 	static const struct { uint64_t fmid; const char *uri; } rows[] = {
 		{ 1, "imap://u/A/" }, { 2, "imap://u/A/B/" }, { 3, "imap://u/A/B/7_1" }, { 4, "imap://u/C/" },
@@ -640,6 +668,7 @@ static TCase *create_test_case_indexing_interface(const char *name, SFun setup,
 	tcase_add_test(tc_interface, test_get_fmid_with_wildcard);
 	tcase_add_test(tc_interface, test_update_uri_prefix);
 	tcase_add_test(tc_interface, test_list_folders);
+	tcase_add_test(tc_interface, test_list_uris);
 	tcase_add_test(tc_interface, test_allocate_fmid);
 
 	return tc_interface;

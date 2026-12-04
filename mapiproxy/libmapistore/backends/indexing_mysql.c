@@ -812,12 +812,11 @@ static enum mapistore_error mysql_record_update_uri_prefix(struct indexing_conte
 	return MAPISTORE_SUCCESS;
 }
 
-static enum mapistore_error mysql_record_list_folders(struct indexing_context *ictx,
-						     const char *username,
-						     TALLOC_CTX *mem_ctx,
-						     uint32_t *countp,
-						     uint64_t **fmidsp,
-						     char ***urisp)
+/* fmid and url of the user's records matching cond (an SQL condition, escaped by the caller), or with
+   uri_prefix: of every record whose url starts with it. */
+static enum mapistore_error mysql_list(struct indexing_context *ictx, const char *username, const char *cond,
+				       const char *uri_prefix, TALLOC_CTX *mem_ctx, uint32_t *countp, uint64_t **fmidsp,
+				       char ***urisp)
 {
 	const char	*e_user;
 	char		*sql;
@@ -837,8 +836,14 @@ static enum mapistore_error mysql_record_list_folders(struct indexing_context *i
 	MAPISTORE_RETVAL_IF(!local, MAPISTORE_ERR_NO_MEMORY, NULL);
 	e_user = _sql(local, username);
 	MAPISTORE_RETVAL_IF(!e_user, MAPISTORE_ERR_NO_MEMORY, local);
-	sql = talloc_asprintf(local, "SELECT fmid, url FROM %s WHERE username = '%s' AND soft_deleted = 0 "
-			      "AND url LIKE BINARY '%%/'", INDEXING_TABLE, e_user);
+	if (uri_prefix) {
+		char *like = _like_literal(local, uri_prefix);
+
+		like = like ? talloc_strdup_append(like, "%") : NULL;
+		cond = like ? talloc_asprintf(local, "url LIKE BINARY '%s'", _sql(local, like)) : NULL;
+		MAPISTORE_RETVAL_IF(!cond, MAPISTORE_ERR_NO_MEMORY, local);
+	}
+	sql = talloc_asprintf(local, "SELECT fmid, url FROM %s WHERE username = '%s' AND %s", INDEXING_TABLE, e_user, cond);
 	MAPISTORE_RETVAL_IF(!sql, MAPISTORE_ERR_NO_MEMORY, local);
 	ret = select_without_fetch(MYSQL(ictx), sql, &res);
 	MAPISTORE_RETVAL_IF(ret != MYSQL_SUCCESS && ret != MYSQL_NOT_FOUND, MAPISTORE_ERR_DATABASE_OPS, local);
@@ -871,6 +876,19 @@ static enum mapistore_error mysql_record_list_folders(struct indexing_context *i
 	*fmidsp = fmids;
 	*urisp = uris;
 	return MAPISTORE_SUCCESS;
+}
+
+static enum mapistore_error mysql_record_list_folders(struct indexing_context *ictx, const char *username,
+						     TALLOC_CTX *mem_ctx, uint32_t *countp, uint64_t **fmidsp, char ***urisp)
+{
+	return mysql_list(ictx, username, "soft_deleted = 0 AND url LIKE BINARY '%/'", NULL, mem_ctx, countp, fmidsp, urisp);
+}
+
+static enum mapistore_error mysql_record_list_uris(struct indexing_context *ictx, const char *username, const char *prefix,
+						  TALLOC_CTX *mem_ctx, uint32_t *countp, uint64_t **fmidsp, char ***urisp)
+{
+	MAPISTORE_RETVAL_IF(!prefix, MAPISTORE_ERR_INVALID_PARAMETER, NULL);
+	return mysql_list(ictx, username, NULL, prefix, mem_ctx, countp, fmidsp, urisp);
 }
 
 static enum mapistore_error mysql_record_allocate_fmids(struct indexing_context *ictx,
@@ -1044,6 +1062,7 @@ _PUBLIC_ enum mapistore_error mapistore_indexing_mysql_init(struct mapistore_con
 	ictx->allocate_fmids = mysql_record_allocate_fmids;
 	ictx->update_uri_prefix = mysql_record_update_uri_prefix;
 	ictx->list_folders = mysql_record_list_folders;
+	ictx->list_uris = mysql_record_list_uris;
 
 	/* Data pointers */
 	cache_url = mapistore_get_default_cache_url();

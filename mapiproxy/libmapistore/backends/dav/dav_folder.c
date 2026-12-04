@@ -1394,6 +1394,45 @@ static enum mapistore_error deleted_books(struct dav_folder *f, struct UI8Array_
 	return ret;
 }
 
+/* Every MID the index ever gave an item of this book that no item has now (Outlook deleted it, the server did,
+   or it became an alias): a cached Outlook that was away when the deletion was seen, or that comes back after a
+   restart, still has its copy, and ICS reports only the MIDs in its IdsetGiven (oxcfxics). */
+static enum mapistore_error indexed_gone(struct dav_context *ctx, struct UI8Array_r *ids)
+{
+	TALLOC_CTX	*tmp;
+	uint64_t	*fmids;
+	char		**uris;
+	const char	*prefix;
+	uint32_t	n = 0, i, k;
+	size_t		j, plen;
+
+	if (!ctx->ictx->list_uris || !ctx->uri) return MAPISTORE_SUCCESS;
+	if (!(tmp = talloc_new(NULL))) return MAPISTORE_ERR_NO_MEMORY;
+	prefix = ctx->uri;
+	if (ctx->ictx->list_uris(ctx->ictx, ctx->username, prefix, tmp, &n, &fmids, &uris) != MAPISTORE_SUCCESS) {
+		/* shortcut: without the index, only the deletions this process saw are reported */
+		talloc_free(tmp);
+		return MAPISTORE_SUCCESS;
+	}
+	plen = strlen(prefix);
+	for (i = 0; i < n; i++) {
+		const char *rest = uris[i] + plen;
+
+		/* items only: not the book, a sub-collection or a record keyed by a suffix ("#deleted"); an alias is one */
+		if (!*rest || strchr(rest, '/') || strchr(rest, '\n') || (strchr(rest, '#') && !is_alias(uris[i]))) continue;
+		for (j = 0; j < ctx->nitems && ctx->items[j].mid != fmids[i]; j++);
+		for (k = 0; k < ids->cValues && ids->lpui8[k] != fmids[i]; k++);
+		if (j < ctx->nitems || k < ids->cValues) continue;
+		if (!(ids->lpui8 = talloc_realloc(ids, ids->lpui8, uint64_t, ids->cValues + 1))) {
+			talloc_free(tmp);
+			return MAPISTORE_ERR_NO_MEMORY;
+		}
+		ids->lpui8[ids->cValues++] = fmids[i];
+	}
+	talloc_free(tmp);
+	return MAPISTORE_SUCCESS;
+}
+
 static enum mapistore_error get_deleted_fmids(void *folder, TALLOC_CTX *mem_ctx, enum mapistore_table_type type,
 					      uint64_t since, struct UI8Array_r **idsp, uint64_t *cnp)
 {
@@ -1426,9 +1465,13 @@ static enum mapistore_error get_deleted_fmids(void *folder, TALLOC_CTX *mem_ctx,
 		return MAPISTORE_ERR_NO_MEMORY;
 	}
 	ids->cValues = ctx->ndeleted;
+	ret = indexed_gone(ctx, ids);
+	if (ret != MAPISTORE_SUCCESS) {
+		return ret;
+	}
 	/* The change that carries the deletions: renewed whenever one more is known. */
 	cn = dav_change_value(ids, ctx, talloc_asprintf(ids, "%s#deleted", ctx->uri),
-			      talloc_asprintf(ids, "deleted %u", ctx->deletions), PidTagChangeNumber);
+			      talloc_asprintf(ids, "deleted %u/%u", ctx->deletions, ids->cValues), PidTagChangeNumber);
 	if (!cn) {
 		return MAPISTORE_ERR_NO_MEMORY;
 	}

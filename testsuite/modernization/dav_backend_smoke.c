@@ -1096,6 +1096,20 @@ static enum mapistore_error fi_list_folders(struct indexing_context *c, const ch
     }
     return MAPISTORE_SUCCESS;
 }
+static enum mapistore_error fi_list_uris(struct indexing_context *c, const char *u, const char *prefix, TALLOC_CTX *mem,
+                                        uint32_t *n, uint64_t **fmids, char ***uris)
+{
+    size_t i;
+    *n = 0;
+    *fmids = talloc_array(mem, uint64_t, fidx.n + 1);
+    *uris = talloc_array(mem, char *, fidx.n + 1);
+    for (i = 0; i < fidx.n; i++) {
+        if (strncmp(fidx.uri[i], prefix, strlen(prefix)) != 0) continue;
+        (*fmids)[*n] = fidx.fmid[i];
+        (*uris)[(*n)++] = fidx.uri[i];
+    }
+    return MAPISTORE_SUCCESS;
+}
 static enum mapistore_error fi_allocate(struct indexing_context *c, const char *u, uint64_t *fmid)
 {
     *fmid = fidx.next++;
@@ -1113,7 +1127,7 @@ static enum mapistore_error fi_del_fmid(struct indexing_context *c, const char *
     }
     return MAPISTORE_SUCCESS;
 }
-static struct indexing_context ictx = { .add_fmid = fi_add_fmid, .del_fmid = fi_del_fmid, .update_fmid = fi_update_fmid, .list_folders = fi_list_folders, .get_uri = fi_get_uri, .get_fmid = fi_get_fmid,
+static struct indexing_context ictx = { .add_fmid = fi_add_fmid, .del_fmid = fi_del_fmid, .update_fmid = fi_update_fmid, .list_folders = fi_list_folders, .list_uris = fi_list_uris, .get_uri = fi_get_uri, .get_fmid = fi_get_fmid,
                                         .allocate_fmid = fi_allocate };
 
 /* Named properties: the mapped ID of a PSETID_Address LID is the LID itself. */
@@ -1494,6 +1508,34 @@ static int test_ics_token_invalid_no_dup_mids(void)
     CHECK(has_id(ids, mid_a));
     if (row_of(f2, "tc", &mid, &cn, &n)) return 1;
     CHECK(n == 1 && mid && mid != mid_a && mid != mid_b);
+    backend_down();
+    return 0;
+}
+
+/* A MID the index still has for the book but no card has (Outlook deleted it, soft-deleted; an alias; or a
+   deletion only another process saw): a later session reports it; not a live card's, a sibling book's or a
+   record keyed by a suffix. */
+static int test_deletion_from_index(void)
+{
+    struct dav_folder *f;
+    struct UI8Array_r *ids;
+    uint64_t mid_a, cn, dcn;
+
+    CHECK(!backend_up());
+    if (put("ia.vcf", VC("ia"))) return 1;
+    CHECK((f = book("personal")) != NULL);
+    if (row_of(f, "ia", &mid_a, &cn, NULL)) return 1;
+    CHECK(fi_add_fmid(&ictx, "u", 0x7001, "dav://contacts/personal/gone.vcf") == MAPISTORE_SUCCESS);
+    CHECK(fi_add_fmid(&ictx, "u", 0x7002, "dav://contacts/personal/ia.vcf#was") == MAPISTORE_SUCCESS);
+    CHECK(fi_add_fmid(&ictx, "u", 0x7003, "dav://contacts/personalx/other.vcf") == MAPISTORE_SUCCESS);
+    CHECK(fi_add_fmid(&ictx, "u", 0x7004, "dav://contacts/personal/#deleted") == MAPISTORE_SUCCESS);
+    CHECK((f = book("personal")) != NULL);	/* a new session */
+    CHECK(B.folder.get_deleted_fmids(f, root, MAPISTORE_MESSAGE_TABLE, 0, &ids, &dcn) == MAPISTORE_SUCCESS);
+    CHECK(has_id(ids, 0x7001) && has_id(ids, 0x7002) && !has_id(ids, 0x7003) && !has_id(ids, 0x7004) && !has_id(ids, mid_a));
+    fi_del_fmid(&ictx, "u", 0x7001, 0);
+    fi_del_fmid(&ictx, "u", 0x7002, 0);
+    fi_del_fmid(&ictx, "u", 0x7003, 0);
+    fi_del_fmid(&ictx, "u", 0x7004, 0);
     backend_down();
     return 0;
 }
@@ -5764,7 +5806,7 @@ int main(int argc, char **argv)
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()
         || test_cal_list_contexts() || test_cal_contents_rows() || test_cal_ics_incremental() || test_cal_poll_reports()
         || test_cal_fp_rows_written() || test_cal_sogo_down_keeps() || test_cal_bad_url_keeps_contacts()
-        || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_http_date() || test_cal_embedded_message_props()
+        || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_http_date() || test_deletion_from_index() || test_cal_embedded_message_props()
         || test_cal_save_new_put() || test_cal_save_patch_only_touched() || test_cal_merge_move_vs_rename()
         || test_cal_merge_both_move_newer_wins_line() || test_cal_merge_rule_vs_override_rule_newer()
         || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_outlook_exception_sequence() || test_cal_save_exception_from_outlook() || test_cal_exception_concurrent_edit_line()
