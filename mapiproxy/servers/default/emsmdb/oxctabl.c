@@ -112,9 +112,25 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSetColumns(TALLOC_CTX *mem_ctx,
 			table->properties = talloc_memdup(table, request.properties, 
 							  request.prop_count * sizeof (uint32_t));
                         if (emsmdbp_is_mapistore(object)) {
+				enum MAPITAGS	id_tag = table->ulType == MAPISTORE_FOLDER_TABLE ? PidTagFolderId : PidTagMid;
+				enum MAPITAGS	*columns = request.properties;
+				uint16_t	i;
+
 				OC_DEBUG(5, "object: %p, backend_object: %p\n", object, object->backend_object);
+				/* A row's instance is its MID: asked of the backend after the client's columns when the
+				   client does not ask for it, so a view keeps its rows apart when the folder changes. */
+				table->hidden_id = false;
+				for (i = 0; i < request.prop_count && request.properties[i] != id_tag; i++);
+				if (i == request.prop_count && request.prop_count < UINT16_MAX &&
+				    (columns = talloc_array(table, enum MAPITAGS, request.prop_count + 1))) {
+					memcpy(columns, request.properties, request.prop_count * sizeof *columns);
+					columns[request.prop_count] = id_tag;
+					table->hidden_id = true;
+				} else {
+					columns = request.properties;
+				}
 				mapistore_table_set_columns(emsmdbp_ctx->mstore_ctx, emsmdbp_get_contextID(object),
-							    object->backend_object, request.prop_count, request.properties);
+							    object->backend_object, request.prop_count + table->hidden_id, columns);
                         } else {
 				/* openchangedb case */
 				OC_DEBUG(5, "object: Setting Columns on openchangedb table\n");

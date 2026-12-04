@@ -155,6 +155,7 @@ struct emsmdbp_object_table {
 	struct SSortOrder			*sort;		/* openchangedb: the SortTable order a later Restrict keeps */
 	uint16_t				sort_count;
 	DATA_BLOB				restriction;	/* backend tables: the last Restrict (NDR), applied again when the folder changes */
+	bool					hidden_id;	/* backend tables: the row's MID (FID) follows the columns, for its instance */
 };
 
 struct emsmdbp_object_stream {
@@ -375,7 +376,7 @@ enum mapistore_error emsmdbp_folder_move_folder(struct emsmdbp_context *, struct
 struct emsmdbp_object *emsmdbp_folder_open_table(TALLOC_CTX *, struct emsmdbp_object *, uint32_t, uint32_t);
 struct emsmdbp_object *emsmdbp_object_table_init(TALLOC_CTX *, struct emsmdbp_context *, struct emsmdbp_object *);
 int emsmdbp_object_table_get_available_properties(TALLOC_CTX *, struct emsmdbp_context *, struct emsmdbp_object *, struct SPropTagArray **);
-void emsmdbp_table_instance_props(TALLOC_CTX *, void **, enum MAPISTATUS *, struct emsmdbp_object_table *, uint32_t);
+void emsmdbp_table_instance_props(TALLOC_CTX *, void **, enum MAPISTATUS *, struct emsmdbp_object_table *, uint32_t, uint64_t *);
 void **emsmdbp_object_table_get_row_props(TALLOC_CTX *, struct emsmdbp_context *, struct emsmdbp_object *, uint32_t, enum mapistore_query_type, enum MAPISTATUS **);
 enum MAPISTATUS emsmdbp_object_table_get_recursive_row_props(TALLOC_CTX *, struct emsmdbp_context *, struct emsmdbp_object *, DATA_BLOB *, struct SPropTagArray *, uint64_t, int64_t *, uint32_t *);
 struct emsmdbp_object *emsmdbp_object_message_init(TALLOC_CTX *, struct emsmdbp_context *, uint64_t, struct emsmdbp_object *);

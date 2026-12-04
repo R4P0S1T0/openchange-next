@@ -1492,14 +1492,31 @@ static enum mapistore_error rl_set_restrictions(void *table, struct mapi_SRestri
 }
 static enum mapistore_error rl_get_row_count(void *table, enum mapistore_query_type type, uint32_t *count)
 { *count = rl_rows; return MAPISTORE_SUCCESS; }
+static enum MAPITAGS rl_columns[8];
+static uint16_t rl_ncolumns;
+static enum mapistore_error rl_set_columns(void *table, uint16_t count, enum MAPITAGS *columns)
+{
+    if (count > 8) return MAPISTORE_ERR_INVALID_PARAMETER;
+    memcpy(rl_columns, columns, count * sizeof *columns);
+    rl_ncolumns = count;
+    return MAPISTORE_SUCCESS;
+}
+#define RL_MID(row) ((((uint64_t) (row) + 0x10) << 16) | 1)
 static enum mapistore_error rl_get_row(void *table, TALLOC_CTX *mem, enum mapistore_query_type type, uint32_t row,
                                        struct mapistore_property_data **data)
 {
+    uint16_t i, n = rl_ncolumns ? rl_ncolumns : 1;
     if (row >= (uint32_t) rl_rows || (int) row == rl_stale) return MAPISTORE_ERR_NOT_FOUND;
-    *data = talloc_zero_array(mem, struct mapistore_property_data, 1);
+    *data = talloc_zero_array(mem, struct mapistore_property_data, n);
     if (*data == NULL) return MAPISTORE_ERR_NO_MEMORY;
-    (*data)[0].data = talloc_strdup(mem, "Nota");
-    return (*data)[0].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+    for (i = 0; i < n; i++) {
+        uint64_t mid = RL_MID(row);
+        enum MAPITAGS tag = rl_ncolumns ? rl_columns[i] : PidTagSubject;
+        (*data)[i].data = tag == PidTagSubject ? (void *) talloc_strdup(mem, "Nota")
+                          : tag == PidTagMid ? talloc_memdup(mem, &mid, sizeof mid) : NULL;
+        (*data)[i].error = (*data)[i].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
+    }
+    return MAPISTORE_SUCCESS;
 }
 
 static int test_notify_contents_reloads_backend_table(void)
@@ -1522,7 +1539,7 @@ static int test_notify_contents_reloads_backend_table(void)
     fake.backend.init = fake_backend_init; fake.backend.list_contexts = rl_contexts;
     fake.backend.create_context = fai_create_context; fake.context.get_root_folder = fai_root_folder;
     fake.folder.open_table = rl_open_table; fake.table.set_restrictions = rl_set_restrictions;
-    fake.table.get_row_count = rl_get_row_count; fake.table.get_row = rl_get_row;
+    fake.table.get_row_count = rl_get_row_count; fake.table.get_row = rl_get_row; fake.table.set_columns = rl_set_columns;
     CHECK(mapistore_backend_register(&fake) == MAPISTORE_SUCCESS);
     CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
     CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
@@ -1584,6 +1601,29 @@ static int test_notify_contents_reloads_backend_table(void)
     CHECK(EcDoRpc_RopQueryRows(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
     CHECK(repl.u.mapi_QueryRows.RowCount == 0 && rl_restricts == 4);
     fake_stale_sticks = false;
+
+    /* a view without PidTagMid among its columns: the backend is asked for it after them and the row's instance is
+       its MID, not its position (Outlook's online calendar lost and kept rows that changed place, lab 2026-12-04) */
+    {
+        enum MAPITAGS cols[] = { PidTagSubject, PidTagInstID, PidTagInstanceKey };
+        enum MAPISTATUS *rv = NULL;
+        void **row;
+        struct Binary_r *key;
+        uint64_t mid = RL_MID(2);
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_SetColumns; req.u.mapi_SetColumns.prop_count = 3; req.u.mapi_SetColumns.properties = cols;
+        CHECK(EcDoRpc_RopSetColumns(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+        CHECK(rl_ncolumns == 4 && rl_columns[3] == PidTagMid && to->object.table->prop_count == 3);
+        rl_stale = -1;
+        row = emsmdbp_object_table_get_row_props(session, session->ctx, to, 2, MAPISTORE_PREFILTERED_QUERY, &rv);
+        CHECK(row && rv[0] == MAPI_E_SUCCESS && !strcmp(row[0], "Nota"));
+        CHECK(rv[1] == MAPI_E_SUCCESS && *(uint64_t *) row[1] == mid);
+        CHECK(rv[2] == MAPI_E_SUCCESS && (key = row[2]) && key->cb == 8 && !memcmp(key->lpb, &mid, 8));
+        /* the client's own PidTagMid: nothing added */
+        cols[1] = PidTagMid;
+        CHECK(EcDoRpc_RopSetColumns(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+        CHECK(rl_ncolumns == 3 && !to->object.table->hidden_id);
+    }
     oc_emsmdb_disconnect(session);
     return 0;
 }
@@ -1696,14 +1736,14 @@ static int test_table_instance_props(void)
     TALLOC_CTX *mem = talloc_new(NULL);
     struct Binary_r *key;
 
-    emsmdbp_table_instance_props(mem, data, rv, &t, 7);
+    emsmdbp_table_instance_props(mem, data, rv, &t, 7, NULL);
     CHECK(rv[1] == MAPI_E_SUCCESS && *(uint64_t *) data[1] == mid);
     CHECK(rv[2] == MAPI_E_SUCCESS && *(uint32_t *) data[2] == 0);
     CHECK(rv[3] == MAPI_E_SUCCESS && (key = data[3]) && key->cb == 8 && !memcmp(key->lpb, &mid, 8));
     CHECK(rv[4] == MAPI_E_NOT_FOUND && data[4] == NULL);	/* others untouched */
     /* no MID among the columns: the row's position, unique in the table */
     rv[0] = MAPI_E_NOT_FOUND; data[0] = NULL; rv[1] = MAPI_E_NOT_FOUND; data[1] = NULL;
-    emsmdbp_table_instance_props(mem, data, rv, &t, 7);
+    emsmdbp_table_instance_props(mem, data, rv, &t, 7, NULL);
     CHECK(rv[1] == MAPI_E_SUCCESS && *(uint64_t *) data[1] == 8);
     talloc_free(mem);
     return 0;
