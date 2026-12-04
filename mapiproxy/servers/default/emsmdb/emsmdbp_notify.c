@@ -118,9 +118,10 @@ _PUBLIC_ void emsmdbp_notify_track_contents(struct emsmdbp_context *ctx, struct 
 
    \return the number of replies queued
  */
-/* A backend's table is its snapshot of the folder: before Outlook reads the view again, the backend applies the view's
-   restriction again (none: every row) and the rows are counted anew; a row gone from the snapshot made the read fail. */
-static void emsmdbp_notify_reload_contents(struct emsmdbp_context *ctx, struct emsmdbp_object *object)
+/* A backend's table is its snapshot of the folder: the backend applies the view's restriction again (none: every
+   row) and the rows are counted anew, the cursor back at the start; a row gone from the snapshot made a read fail.
+   False when the table was not reloaded. */
+_PUBLIC_ bool emsmdbp_object_table_reload(struct emsmdbp_context *ctx, struct emsmdbp_object *object)
 {
 	struct emsmdbp_object_table	*table = object->object.table;
 	struct mapi_SRestriction	*res = NULL;
@@ -130,14 +131,16 @@ static void emsmdbp_notify_reload_contents(struct emsmdbp_context *ctx, struct e
 	TALLOC_CTX			*tmp;
 
 	if (!emsmdbp_is_mapistore(object) || (table->restricted && !table->restriction.length) || !(tmp = talloc_new(NULL))) {
-		return;
+		OC_DEBUG(3, "contents table not reloaded: %s\n", emsmdbp_is_mapistore(object) ? "its restriction was not kept" : "not a backend table");
+		return false;
 	}
 	if (table->restriction.length &&
 	    (!(res = talloc_zero(tmp, struct mapi_SRestriction)) ||
 	     !NDR_ERR_CODE_IS_SUCCESS(ndr_pull_struct_blob(&table->restriction, res, res,
 							   (ndr_pull_flags_fn_t) ndr_pull_mapi_SRestriction)))) {
+		OC_DEBUG(3, "contents table not reloaded: its restriction (%zu bytes) did not read back\n", table->restriction.length);
 		talloc_free(tmp);
-		return;
+		return false;
 	}
 	context_id = emsmdbp_get_contextID(object);
 	ret = mapistore_table_set_restrictions(ctx->mstore_ctx, context_id, object->backend_object, res, &status);
@@ -152,6 +155,7 @@ static void emsmdbp_notify_reload_contents(struct emsmdbp_context *ctx, struct e
 		OC_DEBUG(3, "contents table not reloaded: %s\n", mapistore_errstr(ret));
 	}
 	talloc_free(tmp);
+	return ret == MAPISTORE_SUCCESS;
 }
 
 _PUBLIC_ int emsmdbp_notify_contents_changed(struct emsmdbp_context *ctx, uint64_t fid)
@@ -163,7 +167,7 @@ _PUBLIC_ int emsmdbp_notify_contents_changed(struct emsmdbp_context *ctx, uint64
 	if (!ctx) return 0;
 	for (t = ctx->notify_tables; t; t = t->next) {
 		if (!t->contents || t->fid != fid) continue;
-		emsmdbp_notify_reload_contents(ctx, t->table);
+		emsmdbp_object_table_reload(ctx, t->table);
 		entry = talloc_zero(NULL, struct emsmdbp_notify_entry);
 		if (!entry) break;
 		entry->handle = t->handle;

@@ -1479,9 +1479,12 @@ static enum mapistore_error rl_contexts(const char *user, struct indexing_contex
 static enum mapistore_error rl_open_table(void *folder, TALLOC_CTX *mem, enum mapistore_table_type type, uint32_t h,
                                           void **table, uint32_t *count)
 { *table = &rl_marker; *count = rl_rows; return MAPISTORE_SUCCESS; }
+static int rl_stale = -1;
+static bool fake_stale_sticks;  /* a row whose item another open of the folder replaced, until the table is rebuilt */
 static enum mapistore_error rl_set_restrictions(void *table, struct mapi_SRestriction *res, uint8_t *status)
 {
     rl_restricts++;
+    if (!fake_stale_sticks) rl_stale = -1;
     rl_same_restriction = res && res->rt == RES_PROPERTY && res->res.resProperty.ulPropTag == PR_MESSAGE_CLASS_UNICODE &&
                           !strcmp(res->res.resProperty.lpProp.value.lpszW, "IPM.StickyNote");
     if (status) *status = 0;
@@ -1489,6 +1492,15 @@ static enum mapistore_error rl_set_restrictions(void *table, struct mapi_SRestri
 }
 static enum mapistore_error rl_get_row_count(void *table, enum mapistore_query_type type, uint32_t *count)
 { *count = rl_rows; return MAPISTORE_SUCCESS; }
+static enum mapistore_error rl_get_row(void *table, TALLOC_CTX *mem, enum mapistore_query_type type, uint32_t row,
+                                       struct mapistore_property_data **data)
+{
+    if (row >= (uint32_t) rl_rows || (int) row == rl_stale) return MAPISTORE_ERR_NOT_FOUND;
+    *data = talloc_zero_array(mem, struct mapistore_property_data, 1);
+    if (*data == NULL) return MAPISTORE_ERR_NO_MEMORY;
+    (*data)[0].data = talloc_strdup(mem, "Nota");
+    return (*data)[0].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+}
 
 static int test_notify_contents_reloads_backend_table(void)
 {
@@ -1510,7 +1522,7 @@ static int test_notify_contents_reloads_backend_table(void)
     fake.backend.init = fake_backend_init; fake.backend.list_contexts = rl_contexts;
     fake.backend.create_context = fai_create_context; fake.context.get_root_folder = fai_root_folder;
     fake.folder.open_table = rl_open_table; fake.table.set_restrictions = rl_set_restrictions;
-    fake.table.get_row_count = rl_get_row_count;
+    fake.table.get_row_count = rl_get_row_count; fake.table.get_row = rl_get_row;
     CHECK(mapistore_backend_register(&fake) == MAPISTORE_SUCCESS);
     CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
     CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
@@ -1550,6 +1562,28 @@ static int test_notify_contents_reloads_backend_table(void)
     CHECK(emsmdbp_notify_contents_changed(session->ctx, fid) == 1);
     CHECK(rl_restricts == 2 && rl_same_restriction);
     CHECK(to->object.table->denominator == 3 && to->object.table->numerator == 0);
+
+    /* another open of the folder replaced row 1's item before any notice: the read rebuilds the table and reads it all
+       (lab: the calendar view went empty, row 8 of 18 unreadable dropped every row) */
+    to->object.table->prop_count = 1;
+    to->object.table->properties = talloc_array(to->object.table, enum MAPITAGS, 1);
+    CHECK(to->object.table->properties);
+    to->object.table->properties[0] = PidTagSubject;
+    rl_rows = 4;
+    rl_stale = 1;
+    memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+    req.opnum = op_MAPI_QueryRows; req.u.mapi_QueryRows.ForwardRead = 1; req.u.mapi_QueryRows.RowCount = 10;
+    CHECK(EcDoRpc_RopQueryRows(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+    CHECK(repl.u.mapi_QueryRows.RowCount == 4 && rl_restricts == 3 && rl_same_restriction);
+    CHECK(to->object.table->denominator == 4 && to->object.table->numerator == 4);
+    /* a row still unreadable after the rebuild: no second rebuild, nothing read */
+    to->object.table->numerator = 0;
+    rl_stale = 2;
+    fake_stale_sticks = true;
+    memset(&repl, 0, sizeof repl);
+    CHECK(EcDoRpc_RopQueryRows(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.u.mapi_QueryRows.RowCount == 0 && rl_restricts == 4);
+    fake_stale_sticks = false;
     oc_emsmdb_disconnect(session);
     return 0;
 }

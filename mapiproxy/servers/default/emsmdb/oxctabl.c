@@ -396,6 +396,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopRestrict(TALLOC_CTX *mem_ctx,
 		table->restriction = data_blob_null;
 		if (!NDR_ERR_CODE_IS_SUCCESS(ndr_push_struct_blob(&table->restriction, table, &request.restrictions,
 								  (ndr_push_flags_fn_t) ndr_push_mapi_SRestriction))) {
+			OC_DEBUG(3, "Restrict: restriction type %u not kept, the table is not reloaded on a change\n", request.restrictions.rt);
 			table->restriction = data_blob_null;
 		}
 
@@ -473,6 +474,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 	uint32_t			handle;
 	uint16_t			flags = 0;
 	int64_t			        i = 0, end;
+	uint32_t			start = 0;
+	bool				reloaded = false;
 
 	OC_DEBUG(4, "exchange_emsmdb: [OXCTABL] QueryRows (0x15)\n");
 
@@ -562,6 +565,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 			break;
 		}
 	} else {
+		start = table->numerator;
+	read_rows:
 		i = request->ForwardRead ? table->numerator : (int64_t) table->numerator - 1;
 		while (i != end) {
 			data_pointers = emsmdbp_object_table_get_row_props(mem_ctx, emsmdbp_ctx, object, i, MAPISTORE_PREFILTERED_QUERY, &retvals);
@@ -572,6 +577,22 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 				talloc_free(retvals);
 				talloc_free(data_pointers);
 				count++;
+			} else if (!reloaded && emsmdbp_object_table_reload(emsmdbp_ctx, object)) {
+				/* the backend's folder changed under the table (another open of it synced): read the folder as it is */
+				OC_DEBUG(3, "exchange_emsmdb: [OXCTABL] QueryRows: row %"PRId64" unreadable, table reloaded\n", i);
+				reloaded = true;
+				count = 0;
+				response->RowData.length = 0;
+				table->numerator = start > table->denominator ? table->denominator : start;
+				if (request->ForwardRead) {
+					end = table->numerator + request->RowCount;
+					if (end > table->denominator) {
+						end = table->denominator;
+					}
+				} else {
+					end = table->numerator < request->RowCount ? -1 : (int64_t) table->numerator - request->RowCount - 1;
+				}
+				goto read_rows;
 			} else {
 				OC_DEBUG(3, "exchange_emsmdb: [OXCTABL] QueryRows: row %"PRId64" of %u unreadable, %u rows dropped\n",
 					 i, table->denominator, count);
