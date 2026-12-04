@@ -735,6 +735,20 @@ cursors (SeekRow end, backward QueryRows), search folders at the mailbox root an
 FindRow and Restrict on native tables, native tables sorted, owner access/rights on DAV folders and
 the appointment properties Exchange always gives.
 
+Online answers and restarts (2026-12-04, lab, Outlook online): "Accept, send the response now" on a
+meeting reaches the organizer as one message with a `text/calendar; method=REPLY` part and the
+organizer's copy shows the attendee ACCEPTED (SOGo's own notice is off for that user, see
+[MAPIHTTP.md](MAPIHTTP.md)). Fixed on the way:
+
+- an open online view is read again from the backend when its folder changes: the table applies its
+  restriction again, so an answered meeting (new MID, the old one gone) no longer empties the
+  calendar view;
+- change numbers are kept in the indexing table (`change:<uri>` rows), so a daemon restart no longer
+  makes cached-mode Outlook download calendars, contacts and the inbox again;
+- a meeting answered online keeps one older MID (`#was`) at most, and none once it is gone;
+- a series' ClipStart/ClipEnd use the offset of their own day (a series from summer into winter time
+  lost an hour at its end).
+
 ## Status on 2026-10-28
 
 The complete default native build and selected Python components now build/run with modern
