@@ -1819,6 +1819,12 @@ static int test_table_instance_props(void)
     rv[0] = MAPI_E_NOT_FOUND; data[0] = NULL; rv[1] = MAPI_E_NOT_FOUND; data[1] = NULL;
     emsmdbp_table_instance_props(mem, data, rv, &t, 7, NULL);
     CHECK(rv[1] == MAPI_E_SUCCESS && *(uint64_t *) data[1] == 8);
+    CHECK(rv[0] == MAPI_E_NOT_FOUND);	/* a message row's MID is the backend's */
+    /* an attachment row answers PidTagMid: Outlook online opens no exception of a series without it */
+    t.ulType = MAPISTORE_ATTACHMENT_TABLE;
+    rv[0] = MAPI_E_NOT_FOUND; data[0] = NULL;
+    emsmdbp_table_instance_props(mem, data, rv, &t, 1, NULL);
+    CHECK(rv[0] == MAPI_E_SUCCESS && *(uint64_t *) data[0] == 2);
     talloc_free(mem);
     return 0;
 }

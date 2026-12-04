@@ -106,7 +106,11 @@ enum MAPISTATUS EcDoRpc_process_transaction(TALLOC_CTX *mem_ctx,
 
 	*result = NULL;
 	if (emsmdbp_ctx == NULL) return MAPI_E_NOT_INITIALIZED;
-	if (!emsmdb_request_valid(mapi_request, &op_count)) return ecRpcFormat;
+	if (!emsmdb_request_valid(mapi_request, &op_count)) {
+		OC_DEBUG(1, "rejected a malformed ROP buffer (length %u, mapi_len %u)\n",
+			 mapi_request ? mapi_request->length : 0, mapi_request ? mapi_request->mapi_len : 0);
+		return ecRpcFormat;
+	}
 	handles_length = mapi_request->mapi_len - mapi_request->length;
 	mapi_response = talloc_zero(mem_ctx, struct mapi_response);
 	if (mapi_response == NULL) return MAPI_E_NOT_ENOUGH_RESOURCES;

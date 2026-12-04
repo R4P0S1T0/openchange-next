@@ -2197,6 +2197,14 @@ _PUBLIC_ void emsmdbp_table_instance_props(TALLOC_CTX *mem_ctx, void **data, enu
 			if (!v) continue;
 			data[i] = v;
 			retvals[i] = MAPI_E_SUCCESS;
+		} else if (table->properties[i] == PidTagMid && table->ulType == MAPISTORE_ATTACHMENT_TABLE) {
+			/* Outlook online asks an attachment row its PidTagMid and opens none of a series' exceptions
+			   without one ("Could not open one or more attachments", lab 2026-12-04): unique in the table */
+			uint64_t *v = talloc(mem_ctx, uint64_t);
+			if (!v) continue;
+			*v = (uint64_t) row_id + 1;
+			data[i] = v;
+			retvals[i] = MAPI_E_SUCCESS;
 		} else if (table->properties[i] == PidTagInstanceKey) {
 			struct Binary_r *b = talloc_zero(mem_ctx, struct Binary_r);
 			uint64_t v = inst ? *inst : (uint64_t) row_id + 1;
