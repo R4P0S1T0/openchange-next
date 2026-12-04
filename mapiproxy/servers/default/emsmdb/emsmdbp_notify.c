@@ -45,6 +45,7 @@ struct emsmdbp_notify_entry {
 	struct emsmdbp_context		*ctx;	/* set while on ctx->notify_queue */
 	uint32_t			handle;
 	uint64_t			fid;
+	uint64_t			mid;	/* a contents table's row, 0 for the whole table */
 	uint32_t			size;	/* bytes of repl on the wire */
 	struct EcDoRpc_MAPI_REPL	repl;
 };
@@ -108,13 +109,190 @@ _PUBLIC_ void emsmdbp_notify_track_contents(struct emsmdbp_context *ctx, struct 
 	if (t) {
 		t->contents = true;
 		t->fid = fid;
+		table->object.table->tracked = true;
 	}
 }
 
+/* Rows of an online view kept to say what changed: past this, the view is read again whole (TABLE_CHANGED). */
+#define EMSMDBP_SEEN_MAX	1000
+#define EMSMDBP_ROW_EVENTS_MAX	64
+
+static uint32_t emsmdbp_row_hash(const DATA_BLOB *row)
+{
+	uint32_t	h = 2166136261u;	/* FNV-1a */
+	size_t		i;
+
+	for (i = 0; i < row->length; i++) {
+		h = (h ^ row->data[i]) * 16777619u;
+	}
+	return h;
+}
+
+/* The view's rows as QueryRows sends them, cursor untouched; false when one has no MID or cannot be read. */
+static bool emsmdbp_table_read_all(TALLOC_CTX *mem_ctx, struct emsmdbp_context *ctx, struct emsmdbp_object *object,
+				   struct emsmdbp_table_seen **seen, DATA_BLOB **rows)
+{
+	struct emsmdbp_object_table	*table = object->object.table;
+	enum MAPISTATUS			*retvals;
+	void				**data;
+	uint32_t			i;
+
+	if (!emsmdbp_is_mapistore(object) || table->denominator > EMSMDBP_SEEN_MAX ||
+	    !(*seen = talloc_array(mem_ctx, struct emsmdbp_table_seen, table->denominator + 1)) ||
+	    !(*rows = talloc_zero_array(mem_ctx, DATA_BLOB, table->denominator + 1))) {
+		return false;
+	}
+	for (i = 0; i < table->denominator; i++) {
+		retvals = NULL;
+		data = emsmdbp_object_table_get_row_props(mem_ctx, ctx, object, i, MAPISTORE_PREFILTERED_QUERY, &retvals);
+		if (!data || !table->row_mid) return false;
+		emsmdbp_fill_table_row_blob(*rows, ctx, &(*rows)[i], table->prop_count, table->properties, data, retvals);
+		talloc_free(retvals);
+		talloc_free(data);
+		if (!(*rows)[i].length || (*rows)[i].length > UINT16_MAX) return false;
+		(*seen)[i].mid = table->row_mid;
+		(*seen)[i].hash = emsmdbp_row_hash(&(*rows)[i]);
+	}
+	return true;
+}
+
+/* After the view's rows were read: kept, to tell Outlook row by row what a change elsewhere did to them. */
+_PUBLIC_ void emsmdbp_table_remember(struct emsmdbp_context *ctx, struct emsmdbp_object *object)
+{
+	struct emsmdbp_object_table	*table = object->object.table;
+	struct emsmdbp_table_seen	*seen = NULL;
+	DATA_BLOB			*rows = NULL;
+	TALLOC_CTX			*tmp = talloc_new(NULL);
+
+	TALLOC_FREE(table->seen);
+	table->seen_ok = false;
+	if (tmp && emsmdbp_table_read_all(tmp, ctx, object, &seen, &rows)) {
+		table->seen = talloc_steal(table, seen);
+		table->nseen = table->denominator;
+		table->seen_ok = true;
+	}
+	talloc_free(tmp);
+}
+
+static int emsmdbp_seen_find(const struct emsmdbp_table_seen *seen, uint32_t n, uint64_t mid)
+{
+	uint32_t	i;
+
+	for (i = 0; i < n; i++) {
+		if (seen[i].mid == mid) return i;
+	}
+	return -1;
+}
+
+static struct emsmdbp_notify_entry *emsmdbp_notify_contents_entry(struct emsmdbp_notify_table *t, enum RichTableNotificationType event,
+								  uint64_t mid)
+{
+	struct emsmdbp_notify_entry *entry = talloc_zero(NULL, struct emsmdbp_notify_entry);
+
+	if (!entry) return NULL;
+	entry->handle = t->handle;
+	entry->fid = t->fid;
+	entry->mid = mid;
+	entry->repl.opnum = op_MAPI_Notify;
+	entry->repl.u.mapi_Notify.NotificationHandle = t->handle;
+	entry->repl.u.mapi_Notify.LogonId = t->logon_id;
+	entry->repl.u.mapi_Notify.NotificationType = fnevTableModified | 0x8000;	/* contents table */
+	entry->repl.u.mapi_Notify.NotificationData.ContentsTableChange.TableEvent = event;
+	return entry;
+}
+
+/* Rows added, gone or changed (its columns, or the row before it) since Outlook last read the view: Outlook online
+   redraws an open view from these, not from TABLE_CHANGED (lab, 2026-12-04: the rows were read again, the view stayed).
+   Instance 0: a row per message. False, nothing queued, when the change is better told as TABLE_CHANGED. */
+static bool emsmdbp_notify_rows(struct emsmdbp_context *ctx, struct emsmdbp_notify_table *t, int *queued)
+{
+	struct emsmdbp_object_table	*table = t->table->object.table;
+	struct emsmdbp_table_seen	*seen = NULL, *kept = NULL;
+	struct emsmdbp_notify_entry	*entries[EMSMDBP_ROW_EVENTS_MAX];
+	DATA_BLOB			*rows = NULL;
+	TALLOC_CTX			*tmp;
+	uint32_t			i, n, nkept = 0, nentries = 0;
+	int				k;
+	bool				ok = false;
+
+	if (!table->seen_ok || !(tmp = talloc_new(NULL))) return false;
+	table->seen_ok = false;
+	if (!emsmdbp_table_read_all(tmp, ctx, t->table, &seen, &rows)) goto end;
+	n = table->denominator;
+	/* the old rows still there, in their old order: a row whose predecessor among them changed has moved */
+	if (!(kept = talloc_array(tmp, struct emsmdbp_table_seen, table->nseen + 1))) goto end;
+	for (i = 0; i < table->nseen; i++) {
+		if (emsmdbp_seen_find(seen, n, table->seen[i].mid) >= 0) {
+			kept[nkept++] = table->seen[i];
+		} else if (nentries == EMSMDBP_ROW_EVENTS_MAX ||
+			   !(entries[nentries++] = emsmdbp_notify_contents_entry(t, TABLE_ROW_DELETED, table->seen[i].mid))) {
+			goto end;
+		} else {
+			struct ContentsRowDeletedNotification *d =
+				&entries[nentries - 1]->repl.u.mapi_Notify.NotificationData.ContentsTableChange.ContentsTableChangeUnion.ContentsRowDeletedNotification;
+			d->FID = t->fid;
+			d->MID = table->seen[i].mid;
+		}
+	}
+	for (i = 0; i < n; i++) {
+		uint64_t	prev = i ? seen[i - 1].mid : 0;
+		enum RichTableNotificationType event;
+
+		k = emsmdbp_seen_find(kept, nkept, seen[i].mid);
+		if (k < 0) {
+			event = TABLE_ROW_ADDED;
+		} else if (kept[k].hash != seen[i].hash || (k ? kept[k - 1].mid : 0) != prev) {
+			event = TABLE_ROW_MODIFIED;
+		} else {
+			continue;
+		}
+		if (nentries == EMSMDBP_ROW_EVENTS_MAX || !(entries[nentries++] = emsmdbp_notify_contents_entry(t, event, seen[i].mid))) {
+			goto end;
+		}
+		{
+			/* Added and Modified share their layout (exchange.idl) */
+			struct ContentsRowAddedNotification *a =
+				&entries[nentries - 1]->repl.u.mapi_Notify.NotificationData.ContentsTableChange.ContentsTableChangeUnion.ContentsRowAddedNotification;
+			a->FID = t->fid;
+			a->MID = seen[i].mid;
+			a->InsertAfterFID = prev ? t->fid : 0;
+			a->InsertAfterMID = prev;
+			a->ColumnSize = rows[i].length;
+			a->Columns = data_blob_talloc(entries[nentries - 1], rows[i].data, rows[i].length);
+			if (!a->Columns.data) goto end;
+		}
+	}
+	for (i = 0; i < nentries; i++) {
+		struct ContentsRowAddedNotification *a =
+			&entries[i]->repl.u.mapi_Notify.NotificationData.ContentsTableChange.ContentsTableChangeUnion.ContentsRowAddedNotification;
+		OC_DEBUG(3, "contents table 0x%x: row 0x%"PRIx64" %s after 0x%"PRIx64", %u bytes\n", t->handle, entries[i]->mid,
+			 entries[i]->repl.u.mapi_Notify.NotificationData.ContentsTableChange.TableEvent == TABLE_ROW_ADDED ? "added" :
+			 entries[i]->repl.u.mapi_Notify.NotificationData.ContentsTableChange.TableEvent == TABLE_ROW_DELETED ? "deleted" : "modified",
+			 entries[i]->repl.u.mapi_Notify.NotificationData.ContentsTableChange.TableEvent == TABLE_ROW_DELETED ? 0 : a->InsertAfterMID,
+			 entries[i]->repl.u.mapi_Notify.NotificationData.ContentsTableChange.TableEvent == TABLE_ROW_DELETED ? 0 : a->ColumnSize);
+		if (emsmdbp_notify_queue(ctx, entries[i])) {
+			entries[i] = NULL;
+			(*queued)++;
+		}
+	}
+	nentries = 0;
+	TALLOC_FREE(table->seen);
+	table->seen = talloc_steal(table, seen);
+	table->nseen = n;
+	table->seen_ok = true;
+	ok = true;
+end:
+	for (i = 0; i < nentries; i++) {
+		talloc_free(entries[i]);
+	}
+	talloc_free(tmp);
+	return ok;
+}
+
 /**
-   \details Queue a RopNotify TableModified (TABLE_CHANGED) for every tracked contents table of the folder:
-   Outlook reads the table again (MS-OXCNOTIF 2.2.1.4.1.2). Simpler than a row event per message, and right
-   whatever the change (a message added, gone, moved, rewritten by the store).
+   \details Queue RopNotify TableModified for every tracked contents table of the folder: a row event per row
+   added, deleted or modified since Outlook last read the view (Outlook online redraws an open view from these),
+   else TABLE_CHANGED, and Outlook reads the table again (MS-OXCNOTIF 2.2.1.4.1.2).
 
    \return the number of replies queued
  */
@@ -167,16 +345,10 @@ _PUBLIC_ int emsmdbp_notify_contents_changed(struct emsmdbp_context *ctx, uint64
 	if (!ctx) return 0;
 	for (t = ctx->notify_tables; t; t = t->next) {
 		if (!t->contents || t->fid != fid) continue;
-		emsmdbp_object_table_reload(ctx, t->table);
-		entry = talloc_zero(NULL, struct emsmdbp_notify_entry);
+		if (emsmdbp_object_table_reload(ctx, t->table) && emsmdbp_notify_rows(ctx, t, &queued)) continue;
+		t->table->object.table->seen_ok = false;	/* read again whole: kept anew on that read */
+		entry = emsmdbp_notify_contents_entry(t, TABLE_CHANGED, 0);
 		if (!entry) break;
-		entry->handle = t->handle;
-		entry->fid = fid;
-		entry->repl.opnum = op_MAPI_Notify;
-		entry->repl.u.mapi_Notify.NotificationHandle = t->handle;
-		entry->repl.u.mapi_Notify.LogonId = t->logon_id;
-		entry->repl.u.mapi_Notify.NotificationType = fnevTableModified | 0x8000;	/* contents table */
-		entry->repl.u.mapi_Notify.NotificationData.ContentsTableChange.TableEvent = TABLE_CHANGED;
 		if (!emsmdbp_notify_queue(ctx, entry)) {
 			talloc_free(entry);
 			continue;
@@ -235,7 +407,7 @@ static bool emsmdbp_notify_queue(struct emsmdbp_context *ctx, struct emsmdbp_not
 	enum RichTableNotificationType	*event = &entry->repl.u.mapi_Notify.NotificationData.HierarchyTableChange.TableEvent;
 
 	for (e = ctx->notify_queue; e; e = e->next) {
-		if (e->handle == entry->handle && e->fid == entry->fid) break;
+		if (e->handle == entry->handle && e->fid == entry->fid && e->mid == entry->mid) break;
 	}
 	/* Outlook has not seen the row yet: it stays an addition. */
 	if (e && *event == TABLE_ROW_MODIFIED &&

@@ -140,6 +140,12 @@ struct emsmdbp_object_message {
 	struct mapistore_freebusy_properties	*fb_properties;
 };
 
+/* A row of an online view as Outlook last read it: told row by row what changed (emsmdbp_notify.c). */
+struct emsmdbp_table_seen {
+	uint64_t	mid;
+	uint32_t	hash;	/* of the row's columns as QueryRows sends them */
+};
+
 struct emsmdbp_object_table {
 	enum mapistore_table_type		ulType;
 	uint32_t				handle;
@@ -156,6 +162,11 @@ struct emsmdbp_object_table {
 	uint16_t				sort_count;
 	DATA_BLOB				restriction;	/* backend tables: the last Restrict (NDR), applied again when the folder changes */
 	bool					hidden_id;	/* backend tables: the row's MID (FID) follows the columns, for its instance */
+	uint64_t				row_mid;	/* the MID of the row last read from the backend, 0 when unknown */
+	bool					tracked;	/* online view told of its folder's changes (emsmdbp_notify.c) */
+	bool					seen_ok;	/* seen holds the rows as last read */
+	uint32_t				nseen;
+	struct emsmdbp_table_seen		*seen;
 };
 
 struct emsmdbp_object_stream {
@@ -337,6 +348,7 @@ void		      emsmdbp_notify_track_table(struct emsmdbp_context *, struct emsmdbp_
 void		      emsmdbp_notify_track_contents(struct emsmdbp_context *, struct emsmdbp_object *, uint32_t, uint8_t, uint64_t);
 int		      emsmdbp_notify_contents_changed(struct emsmdbp_context *, uint64_t);
 bool		      emsmdbp_object_table_reload(struct emsmdbp_context *, struct emsmdbp_object *);
+void		      emsmdbp_table_remember(struct emsmdbp_context *, struct emsmdbp_object *);
 int		      emsmdbp_notify_folder_changed(struct emsmdbp_context *, uint64_t, enum emsmdbp_folder_change);
 int		      emsmdbp_notify_mailbox_changed(struct emsmdbp_context *, const char *, char, enum emsmdbp_folder_change);
 int		      emsmdbp_notify_poll_changes(struct emsmdbp_context *);

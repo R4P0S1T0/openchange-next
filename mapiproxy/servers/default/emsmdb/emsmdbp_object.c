@@ -2258,9 +2258,17 @@ _PUBLIC_ void **emsmdbp_object_table_get_row_props(TALLOC_CTX *mem_ctx, struct e
 					}
 				}
 			}
-			emsmdbp_table_instance_props(data_pointers, data_pointers, retvals, table, row_id,
-						     table->hidden_id && properties[num_props].error == MAPISTORE_SUCCESS ?
-						     properties[num_props].data : NULL);
+			uint64_t *id = table->hidden_id && properties[num_props].error == MAPISTORE_SUCCESS ?
+				       properties[num_props].data : NULL;
+
+			for (i = 0; !id && i < num_props; i++) {
+				if (table->properties[i] == (table->ulType == MAPISTORE_FOLDER_TABLE ? PidTagFolderId : PidTagMid) &&
+				    retvals[i] == MAPI_E_SUCCESS) {
+					id = data_pointers[i];
+				}
+			}
+			table->row_mid = id ? *id : 0;
+			emsmdbp_table_instance_props(data_pointers, data_pointers, retvals, table, row_id, id);
 		}
 		else {
 			OC_DEBUG(5, "invalid object (likely due to a restriction)\n");

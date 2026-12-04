@@ -108,6 +108,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSetColumns(TALLOC_CTX *mem_ctx,
 		request = mapi_req->u.mapi_SetColumns;
 
 		if (request.prop_count) {
+			table->seen_ok = false;
 			table->prop_count = request.prop_count;
 			table->properties = talloc_memdup(table, request.properties, 
 							  request.prop_count * sizeof (uint32_t));
@@ -390,6 +391,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopRestrict(TALLOC_CTX *mem_ctx,
 	OPENCHANGE_RETVAL_IF(!table, MAPI_E_INVALID_PARAMETER, NULL);
 
 	table->restricted = true;
+	table->seen_ok = false;
 	if (table->ulType == MAPISTORE_RULE_TABLE && !object->backend_object) {
 		OC_DEBUG(5, "  query on rules table are all faked right now\n");
 		goto end;
@@ -597,6 +599,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 				/* the backend's folder changed under the table (another open of it synced): read the folder as it is */
 				OC_DEBUG(3, "exchange_emsmdb: [OXCTABL] QueryRows: row %"PRId64" unreadable, table reloaded\n", i);
 				reloaded = true;
+				table->seen_ok = false;
 				count = 0;
 				response->RowData.length = 0;
 				table->numerator = start > table->denominator ? table->denominator : start;
@@ -620,6 +623,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopQueryRows(TALLOC_CTX *mem_ctx,
 	}
 
 finish:
+	if (table->tracked && !table->seen_ok) {
+		emsmdbp_table_remember(emsmdbp_ctx, object);
+	}
 	if ((request->QueryRowsFlags & TBL_NOADVANCE) != TBL_NOADVANCE) {
 		/* backward: the cursor is before the last row read */
 		i = request->ForwardRead ? i : i + 1;

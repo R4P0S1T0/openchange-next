@@ -1370,6 +1370,7 @@ static uint32_t open_hierarchy(oc_emsmdb_session *session, uint8_t flags)
 }
 
 /* Execute(GetStatus) with a reply cap; returns the number of RopNotify replies (-1 on failure), the first in *note. */
+static int execute_notifies_into(oc_emsmdb_session *session, struct EcDoRpc_MAPI_REPL *notes, int max);
 static int execute_notifies(oc_emsmdb_session *session, size_t cap, struct EcDoRpc_MAPI_REPL *note)
 {
     uint8_t out[4096];
@@ -1388,6 +1389,29 @@ static int execute_notifies(oc_emsmdb_session *session, size_t cap, struct EcDoR
     for (i = 0; decoded.mapi_response->mapi_repl && decoded.mapi_response->mapi_repl[i].opnum; i++) {
         if (decoded.mapi_response->mapi_repl[i].opnum != op_MAPI_Notify) continue;
         if (n++ == 0 && note) *note = decoded.mapi_response->mapi_repl[i];
+    }
+    return n;
+}
+
+/* Every RopNotify of one Execute, in order (at most max kept). */
+static int execute_notifies_into(oc_emsmdb_session *session, struct EcDoRpc_MAPI_REPL *notes, int max)
+{
+    uint8_t out[4096];
+    size_t len, i;
+    struct mapi2k7_response decoded = {0};
+    struct ndr_pull *pull;
+    DATA_BLOB in = get_status_request(session), blob;
+    int n = 0;
+    if (!in.length || oc_emsmdb_execute(session, 0, in.data, in.length, out, sizeof out, &len) != MAPI_E_SUCCESS) return -1;
+    blob = data_blob_const(out, len);
+    pull = ndr_pull_init_blob(&blob, session);
+    decoded.mapi_response = talloc_zero(session, struct mapi_response);
+    if (!pull || !decoded.mapi_response ||
+        ndr_pull_mapi2k7_response(pull, NDR_SCALARS | NDR_BUFFERS, &decoded) != NDR_ERR_SUCCESS) return -1;
+    for (i = 0; decoded.mapi_response->mapi_repl && decoded.mapi_response->mapi_repl[i].opnum; i++) {
+        if (decoded.mapi_response->mapi_repl[i].opnum != op_MAPI_Notify) continue;
+        if (n < max) notes[n] = decoded.mapi_response->mapi_repl[i];
+        n++;
     }
     return n;
 }
@@ -1502,6 +1526,8 @@ static enum mapistore_error rl_set_columns(void *table, uint16_t count, enum MAP
     return MAPISTORE_SUCCESS;
 }
 #define RL_MID(row) ((((uint64_t) (row) + 0x10) << 16) | 1)
+static uint64_t rl_mid[8];        /* a row's MID when set, else RL_MID(row) */
+static const char *rl_subject[8]; /* a row's subject when set, else "Nota" */
 static enum mapistore_error rl_get_row(void *table, TALLOC_CTX *mem, enum mapistore_query_type type, uint32_t row,
                                        struct mapistore_property_data **data)
 {
@@ -1510,9 +1536,9 @@ static enum mapistore_error rl_get_row(void *table, TALLOC_CTX *mem, enum mapist
     *data = talloc_zero_array(mem, struct mapistore_property_data, n);
     if (*data == NULL) return MAPISTORE_ERR_NO_MEMORY;
     for (i = 0; i < n; i++) {
-        uint64_t mid = RL_MID(row);
+        uint64_t mid = row < 8 && rl_mid[row] ? rl_mid[row] : RL_MID(row);
         enum MAPITAGS tag = rl_ncolumns ? rl_columns[i] : PidTagSubject;
-        (*data)[i].data = tag == PidTagSubject ? (void *) talloc_strdup(mem, "Nota")
+        (*data)[i].data = tag == PidTagSubject ? (void *) talloc_strdup(mem, row < 8 && rl_subject[row] ? rl_subject[row] : "Nota")
                           : tag == PidTagMid ? talloc_memdup(mem, &mid, sizeof mid) : NULL;
         (*data)[i].error = (*data)[i].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
     }
@@ -1623,6 +1649,54 @@ static int test_notify_contents_reloads_backend_table(void)
         cols[1] = PidTagMid;
         CHECK(EcDoRpc_RopSetColumns(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
         CHECK(rl_ncolumns == 3 && !to->object.table->hidden_id);
+    }
+
+    /* an open view is told row by row: Outlook online read the rows again on TABLE_CHANGED and did not redraw them
+       (lab, 2026-12-04). Rows A B C read; then B is gone, C renamed, D new after C, A as it was. */
+    {
+        enum MAPITAGS cols[] = { PidTagSubject, PidTagInstID };
+        struct EcDoRpc_MAPI_REPL notes[8];
+        struct ContentsTableChange *c;
+        int n;
+        CHECK(execute_notifies(session, 4096, NULL) >= 0);	/* drained */
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_SetColumns; req.u.mapi_SetColumns.prop_count = 2; req.u.mapi_SetColumns.properties = cols;
+        CHECK(EcDoRpc_RopSetColumns(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+        rl_rows = 3; rl_stale = -1;
+        to->object.table->numerator = 0;
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_QueryRows; req.u.mapi_QueryRows.ForwardRead = 1; req.u.mapi_QueryRows.RowCount = 10;
+        CHECK(EcDoRpc_RopQueryRows(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+        CHECK(repl.u.mapi_QueryRows.RowCount == 3 && to->object.table->seen_ok && to->object.table->nseen == 3);
+        rl_mid[1] = RL_MID(2); rl_subject[1] = "Renomeada";
+        rl_mid[2] = RL_MID(7);
+        CHECK(emsmdbp_notify_contents_changed(session->ctx, fid) == 3);
+        CHECK((n = execute_notifies_into(session, notes, 8)) == 3);
+        c = &notes[0].u.mapi_Notify.NotificationData.ContentsTableChange;
+        CHECK(notes[0].u.mapi_Notify.NotificationType == (fnevTableModified | 0x8000) && c->TableEvent == TABLE_ROW_DELETED);
+        CHECK(c->ContentsTableChangeUnion.ContentsRowDeletedNotification.MID == RL_MID(1) &&
+              c->ContentsTableChangeUnion.ContentsRowDeletedNotification.FID == fid);
+        c = &notes[1].u.mapi_Notify.NotificationData.ContentsTableChange;
+        CHECK(c->TableEvent == TABLE_ROW_MODIFIED && c->ContentsTableChangeUnion.ContentsRowModifiedNotification.MID == RL_MID(2));
+        CHECK(c->ContentsTableChangeUnion.ContentsRowModifiedNotification.InsertAfterMID == RL_MID(0));
+        CHECK(c->ContentsTableChangeUnion.ContentsRowModifiedNotification.Columns.length > 20 &&
+              memmem(c->ContentsTableChangeUnion.ContentsRowModifiedNotification.Columns.data,
+                     c->ContentsTableChangeUnion.ContentsRowModifiedNotification.Columns.length, "R\0e\0n\0", 6));
+        c = &notes[2].u.mapi_Notify.NotificationData.ContentsTableChange;
+        CHECK(c->TableEvent == TABLE_ROW_ADDED && c->ContentsTableChangeUnion.ContentsRowAddedNotification.MID == RL_MID(7));
+        CHECK(c->ContentsTableChangeUnion.ContentsRowAddedNotification.InsertAfterMID == RL_MID(2) &&
+              c->ContentsTableChangeUnion.ContentsRowAddedNotification.InsertAfterFID == fid);
+        /* nothing changed since: nothing told */
+        CHECK(emsmdbp_notify_contents_changed(session->ctx, fid) == 0);
+        /* rows not kept (a new SetColumns, no read since): the whole table */
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_SetColumns; req.u.mapi_SetColumns.prop_count = 2; req.u.mapi_SetColumns.properties = cols;
+        CHECK(EcDoRpc_RopSetColumns(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+        CHECK(!to->object.table->seen_ok);
+        CHECK(emsmdbp_notify_contents_changed(session->ctx, fid) == 1);
+        CHECK(execute_notifies_into(session, notes, 8) == 1 &&
+              notes[0].u.mapi_Notify.NotificationData.ContentsTableChange.TableEvent == TABLE_CHANGED);
+        memset(rl_mid, 0, sizeof rl_mid); memset(rl_subject, 0, sizeof rl_subject);
     }
     oc_emsmdb_disconnect(session);
     return 0;
