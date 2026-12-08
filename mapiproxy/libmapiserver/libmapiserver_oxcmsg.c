@@ -262,6 +262,12 @@ _PUBLIC_ uint16_t libmapiserver_RopOpenAttach_size(struct EcDoRpc_MAPI_REPL *res
 
    \return Size of CreateAttach response
  */
+/* DeleteAttach's reply is the default one ([MS-OXCROPS] 2.2.6.16) */
+_PUBLIC_ uint16_t libmapiserver_RopDeleteAttach_size(struct EcDoRpc_MAPI_REPL *response)
+{
+	return SIZE_DFLT_MAPI_RESPONSE;
+}
+
 _PUBLIC_ uint16_t libmapiserver_RopCreateAttach_size(struct EcDoRpc_MAPI_REPL *response)
 {
 	uint16_t	size = SIZE_DFLT_MAPI_RESPONSE;
@@ -306,10 +312,10 @@ _PUBLIC_ uint16_t libmapiserver_RopOpenEmbeddedMessage_size(struct EcDoRpc_MAPI_
 	size += SIZE_DFLT_ROPOPENEMBEDDEDMESSAGE;
 
 	/* SubjectPrefix */
-	size += libmapiserver_TypedString_size(response->u.mapi_OpenMessage.SubjectPrefix);
+	size += libmapiserver_TypedString_size(response->u.mapi_OpenEmbeddedMessage.SubjectPrefix);
 
 	/* NormalizedSubject */
-	size += libmapiserver_TypedString_size(response->u.mapi_OpenMessage.NormalizedSubject);
+	size += libmapiserver_TypedString_size(response->u.mapi_OpenEmbeddedMessage.NormalizedSubject);
 
 	/* RecipientColumns */
 	size += response->u.mapi_OpenEmbeddedMessage.RecipientColumns.cValues * sizeof (uint32_t);

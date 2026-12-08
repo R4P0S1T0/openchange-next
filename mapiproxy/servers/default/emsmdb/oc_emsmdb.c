@@ -137,6 +137,8 @@ uint32_t oc_emsmdb_execute(oc_emsmdb_session *session, uint32_t flags,
 	memcpy(rop_out, output.data, output.length);
 	*rop_out_len = output.length;
 done:
+	/* a failed request returns no ROP replies at all: Outlook only shows its own symptom */
+	if (status != MAPI_E_SUCCESS) OC_DEBUG(1, "Execute request of %zu bytes failed: 0x%08x\n", rop_in_len, status);
 	talloc_free(transaction);
 	return status;
 }

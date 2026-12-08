@@ -44,5 +44,7 @@ int64_t dav_tz_utc(const struct dav_ical *, const struct dav_line *dt_line);
 /* The value text for the instant: tzid → its local time; NULL → "...Z" (date_only:
    the event's zone as in dav_tz_utc). */
 char *dav_tz_local(TALLOC_CTX *, const struct dav_ical *, const char *tzid, int64_t filetime, bool date_only);
+/* The instant of wall-clock time wall (a FILETIME read as if UTC) in zone tzid; NULL or "": the server's zone. */
+int64_t dav_tz_wall_utc(const struct dav_ical *, const char *tzid, int64_t wall);
 
 #endif /* ! __DAV_TZ_H__ */

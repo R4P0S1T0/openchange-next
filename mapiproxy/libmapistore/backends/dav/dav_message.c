@@ -347,6 +347,36 @@ static void *pending_value(TALLOC_CTX *mem_ctx, struct SPropValue *p)
 	return v;
 }
 
+static int64_t ft_value(const struct FILETIME *ft);
+
+/* An exception Outlook creates to delete one occurrence, read before it sets anything: the occurrence as the series
+   shows it, its times moved to the occurrence (lab 2026-12-04: Outlook read the empty exception, found no class nor
+   change key, and gave up the delete without a word). shortcut: the series' values otherwise, a GOID without the
+   instance date; give the occurrence its own when Outlook needs them. */
+static void *new_exception_value(TALLOC_CTX *mem_ctx, struct dav_message *e, enum MAPITAGS tag)
+{
+	struct dav_message		*s = e->series;
+	const struct dav_cal_tags	*t = &s->folder->ctx->cal_tags;
+	enum MAPITAGS			tg = (enum MAPITAGS) (tag & 0xFFFF0000);
+	struct FILETIME			*start, *v;
+	int64_t				at;
+
+	if (tag == PidTagMessageClass) return talloc_strdup(mem_ctx, "IPM.OLE.CLASS.{00061055-0000-0000-C000-000000000046}");
+	if (!s->href) return NULL;
+	v = dav_item_value(mem_ctx, s->folder, s->mid, s->href, s->etag, s->card, s->ical, tag);
+	if (!v || !e->rid || !(tag == PidTagStartDate || tag == PidTagEndDate || tg == (enum MAPITAGS) (t->start_whole & 0xFFFF0000) ||
+			       tg == (enum MAPITAGS) (t->end_whole & 0xFFFF0000))) {
+		return v;
+	}
+	start = dav_item_value(mem_ctx, s->folder, s->mid, s->href, s->etag, s->card, s->ical, PidTagStartDate);
+	if (start) {
+		at = ft_value(v) + (e->rid - ft_value(start));
+		v->dwLowDateTime = (uint32_t) at;
+		v->dwHighDateTime = (uint32_t) (at >> 32);
+	}
+	return v;
+}
+
 enum mapistore_error dav_message_properties(struct dav_message *m, TALLOC_CTX *mem_ctx, uint16_t count,
 					    enum MAPITAGS *tags, struct mapistore_property_data *data)
 {
@@ -374,6 +404,8 @@ enum mapistore_error dav_message_properties(struct dav_message *m, TALLOC_CTX *m
 							      &m->folder->ctx->replica_guid, m->held_cn, 0, tags[i]);
 		} else if (m->href) {
 			data[i].data = dav_item_value(mem_ctx, m->folder, m->mid, m->href, m->etag, m->card, m->ical, tags[i]);
+		} else if (!data[i].data && m->series && m->att) {
+			data[i].data = new_exception_value(mem_ctx, m, tags[i]);
 		}
 		data[i].error = data[i].data ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
 	}
@@ -428,6 +460,20 @@ static struct FILETIME *local_ft(TALLOC_CTX *mem_ctx, uint32_t min)
 	return ft;
 }
 
+/* An attachment's PidTagRecordKey: its number, unique in the message. Outlook asks it of the exception it creates
+   to delete one occurrence, and without it gave up without a word (lab 2026-12-04). */
+static struct Binary_r *attachment_record_key(TALLOC_CTX *mem_ctx, uint32_t number)
+{
+	struct Binary_r	*b = talloc_zero(mem_ctx, struct Binary_r);
+
+	if (b && (b->lpb = talloc_memdup(b, &number, sizeof number))) {
+		b->cb = sizeof number;
+		return b;
+	}
+	talloc_free(b);
+	return NULL;
+}
+
 /* An exception attachment ([MS-OXOCAL] 2.2.10.1): hidden, its embedded message the override. */
 static enum mapistore_error exception_properties(struct dav_message *m, uint32_t number, TALLOC_CTX *mem_ctx, uint16_t count,
 						 enum MAPITAGS *tags, struct mapistore_property_data *data)
@@ -438,7 +484,8 @@ static enum mapistore_error exception_properties(struct dav_message *m, uint32_t
 	for (i = 0; i < count; i++) {
 		void *v = NULL;
 
-		switch (e ? tags[i] : 0) {
+		switch (e || tags[i] == PidTagRecordKey || tags[i] == PidTagAttachNumber ? tags[i] : 0) {
+		case PidTagRecordKey:			v = attachment_record_key(mem_ctx, number); break;
 		case PidTagAttachNumber:		v = dav_long(mem_ctx, number); break;
 		case PidTagAttachMethod:		v = dav_long(mem_ctx, afEmbeddedMessage); break;
 		case PidTagAttachmentFlags:		v = dav_long(mem_ctx, 0x2); break; /* afException */
@@ -474,6 +521,7 @@ enum mapistore_error dav_attachment_properties(struct dav_message *m, uint32_t n
 
 		switch (tags[i]) {
 		case PidTagAttachNumber:		v = dav_long(mem_ctx, 0); break;
+		case PidTagRecordKey:			v = attachment_record_key(mem_ctx, 0); break;
 		case PidTagAttachMethod:		v = dav_long(mem_ctx, 1); break; /* afByValue */
 		case PidTagAttachSize:			v = photo ? dav_long(mem_ctx, photo->cb) : NULL; break;
 		case PidTagRenderingPosition:		v = dav_long(mem_ctx, 0xFFFFFFFF); break;
@@ -763,8 +811,16 @@ static enum mapistore_error attachment_set_properties(struct dav_attachment *a, 
 		} else if (p->ulPropTag == PidTagAttachmentContactPhoto && p->value.b) {
 			a->message->photo = a;
 		}
-		/* PidTagExceptionReplaceTime is Outlook's local wall clock, not the UTC exception_start: the occurrence
-		   comes from the embedded message's PidLidExceptionReplaceTime, which Outlook always sets */
+		/* PidTagExceptionReplaceTime is Outlook's local wall clock; the embedded message's PidLidExceptionReplaceTime
+		   (UTC) wins when Outlook sets it. To delete one occurrence it sets only this one: in the series' zone. */
+		else if (p->ulPropTag == PidTagExceptionReplaceTime && a->message->ical && talloc_parent(a) == (void *) a->message) {
+			struct dav_icomp	*mc = dav_ical_master(a->message->ical);
+			struct dav_line		*l = mc ? dav_icomp_find(mc, "DTSTART", 0) : NULL;
+			char			*tz = l ? dav_line_param(NULL, l, "TZID") : NULL;
+
+			a->exception_start = dav_tz_wall_utc(a->message->ical, tz, ft_value(&p->value.ft));
+			talloc_free(tz);
+		}
 	}
 	return MAPISTORE_SUCCESS;
 }
@@ -802,6 +858,22 @@ static enum mapistore_error create_attachment(void *object, TALLOC_CTX *mem_ctx,
 	*attachment = a;
 	*aid = a->number;
 	return MAPISTORE_SUCCESS;
+}
+
+/* An exception of a series: its override goes with the pattern Outlook saves next, which no longer lists it
+   ([MS-OXOCAL] 3.1.4.5.3); nothing to do before. shortcut: a contact's picture is not removed this way (Outlook's
+   "Remove Picture" then still fails), do it if that's needed. */
+static enum mapistore_error delete_attachment(void *object, uint32_t aid)
+{
+	struct dav_message	*m = object;
+
+	if (!m || m->type != DAV_OBJ_MESSAGE) {
+		return MAPISTORE_ERR_INVALID_PARAMETER;
+	}
+	if (!m->ical) {
+		return m->card && has_photo(m, m->folder, m->card) && aid == 0 ? MAPISTORE_ERR_NOT_IMPLEMENTED : MAPISTORE_ERR_NOT_FOUND;
+	}
+	return aid < message_exceptions(m) + m->nnew_att ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NOT_FOUND;
 }
 
 /* The embedded message of an exception attachment Outlook creates: written into the series' override on the
@@ -914,14 +986,17 @@ static time_t outlook_time(struct SRow *row, time_t now)
 	return now;
 }
 
-/* When the server's version was made: its REV (UTC), else when this process first saw its ETag. */
-static time_t server_time(struct dav_context *ctx, const struct dav_card *c, const char *norm, const char *etag)
+/* When the server's version was made: its REV (UTC), else the server's DAV:getlastmodified, else when this
+   process first saw its ETag. */
+static time_t server_time(struct dav_context *ctx, struct dav_http *h, const char *path, const struct dav_card *c,
+			  const char *norm, const char *etag)
 {
 	struct dav_line	*l = dav_card_find(c, "REV", NULL, 0);
 	char		d[15];
 	const char	*s;
 	size_t		k = 0;
 	struct tm	tm;
+	time_t		t;
 
 	for (s = l ? l->value : ""; *s && k < 14; s++) if (*s >= '0' && *s <= '9') d[k++] = *s;
 	d[k] = '\0';
@@ -931,7 +1006,7 @@ static time_t server_time(struct dav_context *ctx, const struct dav_card *c, con
 		tm.tm_mon -= 1;
 		return timegm(&tm);
 	}
-	return dav_etag_time(ctx, norm, etag);
+	return (t = dav_last_modified(h, path)) ? t : dav_etag_time(ctx, norm, etag);
 }
 
 /* Members Outlook added: EMAIL and FN on their CARD line, and for a free address the stub card SOGo's web
@@ -1062,7 +1137,7 @@ static enum mapistore_error merge_put(struct dav_message *m, struct dav_http *h,
 	}
 	strftime(today, sizeof today, "%Y-%m-%d", localtime_r(&now, &tm));
 	ret = dav_merge(mem_ctx, c, (const char **) v, p, base, outlook_time(row, now),
-			server_time(m->folder->ctx, c, m->href, current), st->fp_key, st->fp_key_len, today);
+			server_time(m->folder->ctx, h, m->path, c, m->href, current), st->fp_key, st->fp_key_len, today);
 	if (ret == MAPISTORE_SUCCESS) ret = complete_members(m, h, mem_ctx, c, row, stubs, nstubs);
 	if (ret == MAPISTORE_SUCCESS) ret = put_card(h, mem_ctx, m->path, c, current, now, etag);
 	*cardp = c;
@@ -1124,7 +1199,8 @@ static enum mapistore_error exception_save(struct dav_message *e)
 	size_t				i;
 
 	if (!rid) {
-		/* shortcut: an exception that names no original start is dropped; check what Outlook sends if one shows up */
+		/* Outlook online deleting one occurrence saves its new exception empty, then drops the occurrence from the
+		   pattern (lab 2026-12-04): nothing to write */
 		OC_DEBUG(1, "DAV backend: exception of mid 0x%"PRIx64" names no occurrence; not written\n", s->mid);
 		return MAPISTORE_SUCCESS;
 	}
@@ -1325,11 +1401,15 @@ static void add_zone(TALLOC_CTX *mem_ctx, struct dav_ical *ic, struct SRow *row,
 	ic->root->nchildren++;
 }
 
-/* When the server's version was made: its LAST-MODIFIED, else when this process first saw its ETag. */
-static time_t event_time(struct dav_context *ctx, const struct dav_ical *ic, const char *norm, const char *etag)
+/* When the server's version was made: its LAST-MODIFIED, else the server's DAV:getlastmodified (CalDAV clients
+   need not write LAST-MODIFIED, and Outlook's offline edits carry no time of their own: lab), else when this
+   process first saw its ETag. */
+static time_t event_time(struct dav_context *ctx, struct dav_http *h, const char *path, const struct dav_ical *ic,
+			 const char *norm, const char *etag)
 {
 	struct dav_line	*l = dav_icomp_find(dav_ical_master(ic), "LAST-MODIFIED", 0);
 	struct tm	tm;
+	time_t		t;
 
 	memset(&tm, 0, sizeof tm);
 	if (l && sscanf(l->value, "%4d%2d%2dT%2d%2d%2dZ", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) == 6) {
@@ -1337,7 +1417,7 @@ static time_t event_time(struct dav_context *ctx, const struct dav_ical *ic, con
 		tm.tm_mon -= 1;
 		return timegm(&tm);
 	}
-	return dav_etag_time(ctx, norm, etag);
+	return (t = dav_last_modified(h, path)) ? t : dav_etag_time(ctx, norm, etag);
 }
 
 /* Fields Outlook may not change: someone else's meeting keeps its organizer's subject, place, time and rule; a series
@@ -1405,7 +1485,7 @@ static enum mapistore_error event_merge_put(struct dav_message *m, struct dav_ht
 	ovr = exception_entries(mem_ctx, m, ic, m->href, w->sent, w->starts, w->nstarts, &base_ovr, &n);
 	if (!ovr) return MAPISTORE_ERR_NO_MEMORY;
 	ret = dav_cal_merge(mem_ctx, ic, (const char **) w->v, w->p, base, ovr, n, base_ovr, outlook_time(row, w->now),
-			    event_time(ctx, ic, m->href, current), st->fp_key, st->fp_key_len, w->today, locked_fields(ctx, ic));
+			    event_time(ctx, h, m->path, ic, m->href, current), st->fp_key, st->fp_key_len, w->today, locked_fields(ctx, ic));
 	if (ret != MAPISTORE_SUCCESS) return ret;
 	response_put(mem_ctx, ctx, ic, row);
 	if (w->ack) dav_cal_acknowledge(ic, w->now);
@@ -1745,6 +1825,7 @@ void dav_message_fill(struct mapistore_backend *backend)
 	backend->message.save = save;
 	backend->message.purge = purge;
 	backend->message.create_attachment = create_attachment;
+	backend->message.delete_attachment = delete_attachment;
 	backend->properties.set_properties = set_properties;
 	backend->message.get_message_data = get_message_data;
 	backend->message.modify_recipients = modify_recipients;

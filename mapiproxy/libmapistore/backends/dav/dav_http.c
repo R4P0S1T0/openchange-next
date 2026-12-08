@@ -7,7 +7,11 @@
    (at your option) any later version.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE	/* strptime, timegm */
+#endif
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <strings.h>
 #include <stdio.h>
@@ -245,7 +249,7 @@ static enum mapistore_error dav_do(struct dav_http *h, const char *method, const
 /* ---- multistatus parsing ---- */
 
 struct resp {
-	char	*href, *etag, *displayname, *token, *data;
+	char	*href, *etag, *displayname, *token, *data, *lastmod;
 	char	*princ, **addrs;	/* current-user-principal href; calendar-user-address-set hrefs */
 	size_t	naddr;
 	bool	book, dir, cal, has_set, vevent;
@@ -268,7 +272,7 @@ struct pst {
 
 static const char *const leaves[] = {
 	NS_DAV "href", NS_DAV "status", NS_DAV "getetag", NS_DAV "displayname", NS_DAV "sync-token",
-	NS_CARD "address-data", NS_CAL "calendar-data", NULL
+	NS_CARD "address-data", NS_CAL "calendar-data", NS_DAV "getlastmodified", NULL
 };
 
 static void XMLCALL on_doctype(void *ud, const XML_Char *n, const XML_Char *s, const XML_Char *p, int i)
@@ -365,6 +369,8 @@ static void leaf_done(struct pst *s, const char *name)
 	} else if (name == leaves[4]) {
 		if (s->in_ps) s->ps.token = v;
 		else if (!s->in_resp) s->token = v;
+	} else if (name == leaves[7]) {
+		s->ps.lastmod = v;
 	} else {
 		s->ps.data = v;
 	}
@@ -392,6 +398,7 @@ static void XMLCALL on_end(void *ud, const XML_Char *name)
 			if (s->ps.displayname) s->cur.displayname = s->ps.displayname;
 			if (s->ps.token && *s->ps.token) s->cur.token = s->ps.token;
 			if (s->ps.data) s->cur.data = s->ps.data;
+			if (s->ps.lastmod) s->cur.lastmod = s->ps.lastmod;
 			s->cur.book |= s->ps.book;
 			s->cur.dir |= s->ps.dir;
 			s->cur.cal |= s->ps.cal;
@@ -624,6 +631,41 @@ enum mapistore_error dav_get(struct dav_http *h, TALLOC_CTX *mem_ctx, const char
 	}
 	free(b.p);
 	return err;
+}
+
+/* An HTTP date (RFC 9110 "GMT"; SOGo writes a numeric offset): seconds since the epoch, 0 if unreadable. */
+time_t dav_http_date(const char *v)
+{
+	struct tm	tm;
+	const char	*end;
+
+	memset(&tm, 0, sizeof tm);
+	if (!v) return 0;
+	end = strptime(v, "%a, %d %b %Y %H:%M:%S", &tm);
+	if (!end) return 0;
+	while (*end == ' ') end++;
+	if (!strcmp(end, "GMT") || !strcmp(end, "UTC") || !strcmp(end, "Z")) return timegm(&tm);
+	if ((end[0] == '+' || end[0] == '-') && strlen(end) == 5 && strspn(end + 1, "0123456789") == 4) {
+		long off = ((end[1] - '0') * 10 + (end[2] - '0')) * 3600L + ((end[3] - '0') * 10 + (end[4] - '0')) * 60L;
+		return timegm(&tm) - (end[0] == '-' ? -off : off);
+	}
+	return 0;
+}
+
+/* When the server last changed href (DAV:getlastmodified), 0 if unknown. */
+time_t dav_last_modified(struct dav_http *h, const char *href)
+{
+	TALLOC_CTX	*tmp = talloc_new(NULL);
+	struct pst	s;
+	time_t		when = 0;
+
+	if (tmp && report(h, tmp, "PROPFIND", href, depth0_hdrs,
+			  "<?xml version=\"1.0\" encoding=\"utf-8\"?><propfind xmlns=\"DAV:\"><prop><getlastmodified/></prop></propfind>",
+			  &s, NULL) == MAPISTORE_SUCCESS && s.n == 1) {
+		when = dav_http_date(s.r[0].lastmod);
+	}
+	talloc_free(tmp);
+	return when;
 }
 
 /* A request with a status check and no interesting body. */

@@ -280,7 +280,7 @@ void *dav_change_value(TALLOC_CTX *mem_ctx, struct dav_context *ctx, const char 
 	uint64_t	cn;
 	time_t		when;
 
-	if (!uri || !state || mapistore_change_number(ctx->username, uri, state, cn_source, ctx, &cn, &when) != MAPISTORE_SUCCESS) {
+	if (!uri || !state || mapistore_change_number(ctx->username, uri, state, cn_source, ctx, ctx->ictx, &cn, &when) != MAPISTORE_SUCCESS) {
 		return NULL;
 	}
 	return mapistore_change_value(mem_ctx, ctx->username, uri, &ctx->replica_guid, cn, when, tag);
@@ -493,12 +493,50 @@ struct dav_item *dav_item_by_uid(struct dav_context *ctx, const char *uid)
 /* An older MID whose href passed to a newer one (dav_item_put) keeps it, with this suffix, until Outlook deletes it:
    Outlook online writes its answer to someone else's meeting as a new item and still holds its copy meanwhile. */
 #define DAV_ALIAS "#was"
+#define DAV_GONE "#gone"
 
-static bool is_alias(const char *uri)
+static bool uri_ends(const char *uri, const char *suffix)
 {
 	size_t n = uri ? strlen(uri) : 0;
 
-	return n > strlen(DAV_ALIAS) && strcmp(uri + n - strlen(DAV_ALIAS), DAV_ALIAS) == 0;
+	return n > strlen(suffix) && strcmp(uri + n - strlen(suffix), suffix) == 0;
+}
+
+static bool is_alias(const char *uri)
+{
+	return uri_ends(uri, DAV_ALIAS);
+}
+
+/* A MID no item has any more keeps its row as a tombstone, uri + DAV_GONE: no lookup by URI finds it, and
+   indexed_gone reports it to every client that still has it (one away, or back after a restart). Deleting the
+   row lost the deletion for them.
+   shortcut: tombstones are kept for good (a row each); expire them if the index ever grows too large. */
+static enum mapistore_error mid_bury(struct dav_context *ctx, uint64_t mid, const char *uri)
+{
+	char			*gone;
+	enum mapistore_error	ret;
+
+	if (!ctx->ictx->update_fmid) return ctx->ictx->del_fmid(ctx->ictx, ctx->username, mid, MAPISTORE_PERMANENT_DELETE);
+	if (!(gone = talloc_asprintf(NULL, "%.*s%s", (int) (strlen(uri) - (is_alias(uri) ? strlen(DAV_ALIAS) : 0)), uri, DAV_GONE))) {
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	ret = ctx->ictx->update_fmid(ctx->ictx, ctx->username, mid, gone);
+	talloc_free(gone);
+	return ret;
+}
+
+/* The older MIDs uri still keeps leave it (each was reported deleted when it became an alias). */
+static void aliases_drop(struct dav_context *ctx, const char *uri)
+{
+	char		*a = uri ? talloc_asprintf(NULL, "%s%s", uri, DAV_ALIAS) : NULL;
+	uint64_t	mid;
+	bool		soft;
+	int		n;
+
+	/* bounded: a row the update misses must not loop */
+	for (n = 0; a && n < 64 && ctx->ictx->get_fmid(ctx->ictx, ctx->username, a, false, &mid, &soft) == MAPISTORE_SUCCESS &&
+		    mid_bury(ctx, mid, a) == MAPISTORE_SUCCESS; n++);
+	talloc_free(a);
 }
 
 /* The item an older MID still names (see DAV_ALIAS), or NULL. */
@@ -580,6 +618,10 @@ static void item_free(struct dav_context *ctx, size_t i)
 static bool item_remove(struct dav_context *ctx, size_t i)
 {
 	bool ok = deleted_add(ctx, ctx->items[i].mid);
+	char *uri = dav_item_uri(NULL, ctx, ctx->items[i].norm);
+
+	aliases_drop(ctx, uri);
+	talloc_free(uri);
 
 	item_free(ctx, i);
 	return ok;
@@ -653,6 +695,7 @@ static enum mapistore_error prune_gone(struct dav_context *ctx, TALLOC_CTX *tmp)
 	}
 	for (i = 0; i < ngone; i++) {
 		uri = dav_item_uri(tmp, ctx, gone[i]);
+		aliases_drop(ctx, uri);
 		if (uri && ctx->ictx->get_fmid(ctx->ictx, ctx->username, uri, false, &mid, &soft_deleted) == MAPISTORE_SUCCESS &&
 		    !deleted_add(ctx, mid)) {
 			return MAPISTORE_ERR_NO_MEMORY;
@@ -782,7 +825,7 @@ time_t dav_etag_time(struct dav_context *ctx, const char *norm, const char *etag
 	uint64_t	cn;
 	time_t		when;
 
-	if (!uri || !etag || mapistore_change_number(ctx->username, uri, etag, cn_source, ctx, &cn, &when) != MAPISTORE_SUCCESS) {
+	if (!uri || !etag || mapistore_change_number(ctx->username, uri, etag, cn_source, ctx, ctx->ictx, &cn, &when) != MAPISTORE_SUCCESS) {
 		when = time(NULL);
 	}
 	talloc_free(uri);
@@ -814,6 +857,7 @@ enum mapistore_error dav_item_put(struct dav_context *ctx, uint64_t mid, const c
 	   before deleting its copy); the older MID stays an alias of it (DAV_ALIAS), so Outlook can still open its
 	   copy, and its delete then removes nothing. A save through that alias leaves the href with the newer MID. */
 	if (!alias && (it = item_find(ctx, norm, NULL)) && it->mid != mid) {
+		aliases_drop(ctx, uri);	/* only the newest older MID stays openable */
 		if (ictx->update_fmid(ictx, ctx->username, it->mid, talloc_asprintf(tmp, "%s%s", uri, DAV_ALIAS)) != MAPISTORE_SUCCESS ||
 		    !deleted_add(ctx, it->mid)) {
 			talloc_free(tmp);
@@ -904,7 +948,7 @@ void dav_change_record(struct dav_context *ctx, const char *uri, const char *eta
 	}
 	/* the version just stored is that change */
 	if (ret != MAPISTORE_SUCCESS ||
-	    mapistore_change_number(ctx->username, uri, etag, cn_source, ctx, &cn, &when) != MAPISTORE_SUCCESS) {
+	    mapistore_change_number(ctx->username, uri, etag, cn_source, ctx, ctx->ictx, &cn, &when) != MAPISTORE_SUCCESS) {
 		OC_DEBUG(1, "DAV backend: change keys of %s not kept\n", uri);
 	}
 	talloc_free(tmp);
@@ -1106,7 +1150,7 @@ static enum mapistore_error item_reissue(struct dav_context *ctx, TALLOC_CTX *tm
 	ret = dav_context_resync(ctx);
 	if (ret != MAPISTORE_SUCCESS) return ret;
 	if (!(it = item_find(ctx, norm, NULL))) return MAPISTORE_SUCCESS;	/* gone meanwhile */
-	if (!ictx->del_fmid || (ret = ictx->del_fmid(ictx, ctx->username, mid, MAPISTORE_PERMANENT_DELETE)) != MAPISTORE_SUCCESS ||
+	if (!ictx->del_fmid || (ret = mid_bury(ctx, mid, uri)) != MAPISTORE_SUCCESS ||
 	    (ret = fmid_for_uri(ctx, uri, &nmid)) != MAPISTORE_SUCCESS) {
 		OC_DEBUG(1, "DAV backend: %s not given a new ID (%s)\n", norm, mapistore_errstr(ret));
 		return ret ? ret : MAPISTORE_ERR_NOT_IMPLEMENTED;
@@ -1177,6 +1221,10 @@ static enum mapistore_error remove_card(struct dav_folder *f, uint64_t mid, cons
 		uint64_t	now;
 
 		if (ctx->ictx->get_uri(ctx->ictx, ctx->username, NULL, mid, &uri, &soft) == MAPISTORE_SUCCESS && is_alias(uri)) {
+			if (mid_bury(ctx, mid, uri) != MAPISTORE_SUCCESS) {
+				talloc_free(uri);
+				return MAPISTORE_ERR_DATABASE_OPS;
+			}
 			uri[strlen(uri) - strlen(DAV_ALIAS)] = '\0';
 			/* this context may still list the item under the older MID */
 			if ((it = dav_item_by_mid(ctx, mid)) &&
@@ -1184,9 +1232,6 @@ static enum mapistore_error remove_card(struct dav_folder *f, uint64_t mid, cons
 				it->mid = now;
 			}
 			talloc_free(uri);
-			if (ctx->ictx->del_fmid(ctx->ictx, ctx->username, mid, MAPISTORE_PERMANENT_DELETE) != MAPISTORE_SUCCESS) {
-				return MAPISTORE_ERR_DATABASE_OPS;
-			}
 			return deleted_add(ctx, mid) ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
 		}
 		talloc_free(uri);
@@ -1374,6 +1419,47 @@ static enum mapistore_error deleted_books(struct dav_folder *f, struct UI8Array_
 	return ret;
 }
 
+/* Every MID the index ever gave an item of this book that no item has now (Outlook deleted it, the server did,
+   or it became an alias): a cached Outlook that was away when the deletion was seen, or that comes back after a
+   restart, still has its copy, and ICS reports only the MIDs in its IdsetGiven (oxcfxics). */
+static enum mapistore_error indexed_gone(struct dav_context *ctx, struct UI8Array_r *ids)
+{
+	TALLOC_CTX	*tmp;
+	uint64_t	*fmids;
+	char		**uris;
+	const char	*prefix;
+	uint32_t	n = 0, i, k;
+	size_t		j, plen;
+
+	if (!ctx->ictx->list_uris || !ctx->uri) return MAPISTORE_SUCCESS;
+	if (!(tmp = talloc_new(NULL))) return MAPISTORE_ERR_NO_MEMORY;
+	prefix = ctx->uri;
+	if (ctx->ictx->list_uris(ctx->ictx, ctx->username, prefix, tmp, &n, &fmids, &uris) != MAPISTORE_SUCCESS) {
+		/* shortcut: without the index, only the deletions this process saw are reported */
+		talloc_free(tmp);
+		return MAPISTORE_SUCCESS;
+	}
+	plen = strlen(prefix);
+	for (i = 0; i < n; i++) {
+		const char *rest = uris[i] + plen;
+
+		/* items only: not the book, a sub-collection or a record keyed by a suffix ("#deleted"); an alias and a
+		   tombstone are */
+		if (!*rest || strchr(rest, '/') || strchr(rest, '\n') ||
+		    (strchr(rest, '#') && !is_alias(uris[i]) && !uri_ends(uris[i], DAV_GONE))) continue;
+		for (j = 0; j < ctx->nitems && ctx->items[j].mid != fmids[i]; j++);
+		for (k = 0; k < ids->cValues && ids->lpui8[k] != fmids[i]; k++);
+		if (j < ctx->nitems || k < ids->cValues) continue;
+		if (!(ids->lpui8 = talloc_realloc(ids, ids->lpui8, uint64_t, ids->cValues + 1))) {
+			talloc_free(tmp);
+			return MAPISTORE_ERR_NO_MEMORY;
+		}
+		ids->lpui8[ids->cValues++] = fmids[i];
+	}
+	talloc_free(tmp);
+	return MAPISTORE_SUCCESS;
+}
+
 static enum mapistore_error get_deleted_fmids(void *folder, TALLOC_CTX *mem_ctx, enum mapistore_table_type type,
 					      uint64_t since, struct UI8Array_r **idsp, uint64_t *cnp)
 {
@@ -1406,9 +1492,13 @@ static enum mapistore_error get_deleted_fmids(void *folder, TALLOC_CTX *mem_ctx,
 		return MAPISTORE_ERR_NO_MEMORY;
 	}
 	ids->cValues = ctx->ndeleted;
+	ret = indexed_gone(ctx, ids);
+	if (ret != MAPISTORE_SUCCESS) {
+		return ret;
+	}
 	/* The change that carries the deletions: renewed whenever one more is known. */
 	cn = dav_change_value(ids, ctx, talloc_asprintf(ids, "%s#deleted", ctx->uri),
-			      talloc_asprintf(ids, "deleted %u", ctx->deletions), PidTagChangeNumber);
+			      talloc_asprintf(ids, "deleted %u/%u", ctx->deletions, ids->cValues), PidTagChangeNumber);
 	if (!cn) {
 		return MAPISTORE_ERR_NO_MEMORY;
 	}
@@ -1451,12 +1541,19 @@ static char *book_displayname(struct dav_context *ctx)
 	return ctx->displayname;
 }
 
-/* The folder's state for ICS: the sync token, or every ETag when the server keeps no token. */
+/* The folder's state for ICS: the sync token, or every ETag when the server keeps no token, and how many MIDs are
+   gone: a cached Outlook syncs only a folder whose hierarchy row changed, so a deletion alone must change it too. */
 static char *folder_state(TALLOC_CTX *mem_ctx, struct dav_context *ctx)
 {
-	char	*s = talloc_asprintf(mem_ctx, "%zu %s %s %u", ctx->nitems, ctx->token ? ctx->token : "",
-				     book_displayname(ctx) ? ctx->displayname : "", local_changes(ctx->username, ctx->uri));
-	size_t	i;
+	struct UI8Array_r	*gone = talloc_zero(mem_ctx, struct UI8Array_r);
+	char			*s;
+	size_t			i;
+
+	if (!gone || indexed_gone(ctx, gone) != MAPISTORE_SUCCESS) return NULL;
+	s = talloc_asprintf(mem_ctx, "%zu %s %s %u gone %u", ctx->nitems, ctx->token ? ctx->token : "",
+			    book_displayname(ctx) ? ctx->displayname : "", local_changes(ctx->username, ctx->uri),
+			    gone->cValues);
+	talloc_free(gone);
 
 	for (i = 0; s && !ctx->token && i < ctx->nitems; i++) {
 		s = talloc_asprintf_append_buffer(s, " %s", ctx->items[i].etag);
@@ -1469,6 +1566,7 @@ static enum mapistore_error folder_properties(struct dav_folder *f, TALLOC_CTX *
 {
 	struct dav_context	*ctx = f->ctx;
 	bool			tried = false, synced = false;
+	char			*state = NULL;
 	uint16_t		i;
 
 	for (i = 0; i < count; i++) {
@@ -1486,11 +1584,12 @@ static enum mapistore_error folder_properties(struct dav_folder *f, TALLOC_CTX *
 		case PidTagContentCount:
 			if (!tried) {
 				synced = dav_context_sync(ctx) == MAPISTORE_SUCCESS;
+				state = synced ? folder_state(mem_ctx, ctx) : NULL;
 				tried = true;
 			}
 			if (synced) {
 				set(d, tags[i] == PidTagContentCount ? (void *) dav_long(mem_ctx, ctx->nitems)
-				       : dav_change_value(mem_ctx, ctx, ctx->uri, folder_state(mem_ctx, ctx), tags[i]));
+				       : dav_change_value(mem_ctx, ctx, ctx->uri, state, tags[i]));
 			}
 			break;
 		case PidTagContentUnreadCount:
@@ -1591,7 +1690,7 @@ static const enum MAPITAGS attachment_candidates[] = {
 	PidTagAttachNumber, PidTagAttachMethod, PidTagAttachSize, PidTagRenderingPosition, PidTagAttachFlags,
 	PidTagAttachmentHidden, PidTagAttachLongFilename, PidTagAttachFilename, PidTagDisplayName, PidTagAttachExtension,
 	PidTagAttachDataBinary, PidTagAttachmentContactPhoto, PidTagAttachmentFlags, PidTagExceptionStartTime,
-	PidTagExceptionEndTime, PidTagExceptionReplaceTime,
+	PidTagExceptionEndTime, PidTagExceptionReplaceTime, PidTagRecordKey,
 };
 
 /* Candidates for an object type; messages add the contact's (appointment's) named properties of this store. */
@@ -1800,6 +1899,10 @@ static enum mapistore_error table_set_restrictions(void *object, struct mapi_SRe
 	}
 	if (t->table_type != MAPISTORE_MESSAGE_TABLE) {
 		return MAPISTORE_SUCCESS;
+	}
+	/* also run again on a folder change (the view's reload): another context's write must show, with its body */
+	if (dav_context_sync(t->folder->ctx) != MAPISTORE_SUCCESS || dav_context_fetch(t->folder->ctx) != MAPISTORE_SUCCESS) {
+		OC_DEBUG(3, "DAV backend: restricting on the items known so far\n");
 	}
 	nitems = t->folder->ctx->nitems;
 	tmp = talloc_new(NULL);

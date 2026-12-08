@@ -484,15 +484,24 @@ struct tdb_folders_data {
 	char		**uris;
 	uint32_t	count;
 	bool		failed;
+	const char	*prefix;	/* list_uris: every record under it, soft-deleted too; else live folders */
 };
 
-/* Live records only: their key is exactly "0x" and 16 hex digits (soft-deleted ones carry a tag first). */
+/* A record's key is "0x" and 16 hex digits, after MAPISTORE_SOFT_DELETED_TAG once soft-deleted. */
 static int tdb_folders_traverse(struct tdb_context *tdb_ctx, TDB_DATA key, TDB_DATA value, void *data)
 {
 	struct tdb_folders_data	*d = data;
+	size_t			tag = strlen(MAPISTORE_SOFT_DELETED_TAG), plen = d->prefix ? strlen(d->prefix) : 0;
 	char			hex[19];
 
-	if (key.dsize != 18 || memcmp(key.dptr, "0x", 2) != 0 || !value.dsize || value.dptr[value.dsize - 1] != '/') {
+	if (d->prefix && key.dsize == tag + 18 && memcmp(key.dptr, MAPISTORE_SOFT_DELETED_TAG, tag) == 0) {
+		key.dptr += tag;
+		key.dsize -= tag;
+	}
+	if (key.dsize != 18 || memcmp(key.dptr, "0x", 2) != 0 || !value.dsize) {
+		return 0;
+	}
+	if (d->prefix ? value.dsize < plen || memcmp(value.dptr, d->prefix, plen) != 0 : value.dptr[value.dsize - 1] != '/') {
 		return 0;
 	}
 	memcpy(hex, key.dptr, 18);
@@ -526,6 +535,27 @@ static enum mapistore_error tdb_record_list_folders(struct indexing_context *ict
 	MAPISTORE_RETVAL_IF(!username || !countp || !fmidsp || !urisp, MAPISTORE_ERR_INVALID_PARAMETER, NULL);
 
 	d.mem_ctx = mem_ctx;
+	if (tdb_traverse_read(TDB_WRAP(ictx)->tdb, tdb_folders_traverse, &d) == -1 || d.failed) {
+		talloc_free(d.fmids);
+		talloc_free(d.uris);
+		return MAPISTORE_ERR_DATABASE_OPS;
+	}
+	*countp = d.count;
+	*fmidsp = d.fmids;
+	*urisp = d.uris;
+	return MAPISTORE_SUCCESS;
+}
+
+static enum mapistore_error tdb_record_list_uris(struct indexing_context *ictx, const char *username, const char *prefix,
+						TALLOC_CTX *mem_ctx, uint32_t *countp, uint64_t **fmidsp, char ***urisp)
+{
+	struct tdb_folders_data	d = { 0 };
+
+	MAPISTORE_RETVAL_IF(!ictx, MAPISTORE_ERR_NOT_INITIALIZED, NULL);
+	MAPISTORE_RETVAL_IF(!username || !prefix || !countp || !fmidsp || !urisp, MAPISTORE_ERR_INVALID_PARAMETER, NULL);
+
+	d.mem_ctx = mem_ctx;
+	d.prefix = prefix;
 	if (tdb_traverse_read(TDB_WRAP(ictx)->tdb, tdb_folders_traverse, &d) == -1 || d.failed) {
 		talloc_free(d.fmids);
 		talloc_free(d.uris);
@@ -652,6 +682,7 @@ _PUBLIC_ enum mapistore_error mapistore_indexing_tdb_init(struct mapistore_conte
 	ictx->allocate_fmids = tdb_record_allocate_fmids;
 	ictx->update_uri_prefix = tdb_record_update_uri_prefix;
 	ictx->list_folders = tdb_record_list_folders;
+	ictx->list_uris = tdb_record_list_uris;
 
 	*ictxp = ictx;
 

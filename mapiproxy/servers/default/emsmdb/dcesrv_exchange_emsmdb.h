@@ -140,6 +140,12 @@ struct emsmdbp_object_message {
 	struct mapistore_freebusy_properties	*fb_properties;
 };
 
+/* A row of an online view as Outlook last read it: told row by row what changed (emsmdbp_notify.c). */
+struct emsmdbp_table_seen {
+	uint64_t	mid;
+	uint32_t	hash;	/* of the row's columns as QueryRows sends them */
+};
+
 struct emsmdbp_object_table {
 	enum mapistore_table_type		ulType;
 	uint32_t				handle;
@@ -154,6 +160,13 @@ struct emsmdbp_object_table {
 	uint32_t				row_count;	/* openchangedb rows without restriction */
 	struct SSortOrder			*sort;		/* openchangedb: the SortTable order a later Restrict keeps */
 	uint16_t				sort_count;
+	DATA_BLOB				restriction;	/* backend tables: the last Restrict (NDR), applied again when the folder changes */
+	bool					hidden_id;	/* backend tables: the row's MID (FID) follows the columns, for its instance */
+	uint64_t				row_mid;	/* the MID of the row last read from the backend, 0 when unknown */
+	bool					tracked;	/* online view told of its folder's changes (emsmdbp_notify.c) */
+	bool					seen_ok;	/* seen holds the rows as last read */
+	uint32_t				nseen;
+	struct emsmdbp_table_seen		*seen;
 };
 
 struct emsmdbp_object_stream {
@@ -334,6 +347,8 @@ enum emsmdbp_folder_change { EMSMDBP_FOLDER_MODIFIED, EMSMDBP_FOLDER_ADDED, EMSM
 void		      emsmdbp_notify_track_table(struct emsmdbp_context *, struct emsmdbp_object *, uint32_t, uint8_t);
 void		      emsmdbp_notify_track_contents(struct emsmdbp_context *, struct emsmdbp_object *, uint32_t, uint8_t, uint64_t);
 int		      emsmdbp_notify_contents_changed(struct emsmdbp_context *, uint64_t);
+bool		      emsmdbp_object_table_reload(struct emsmdbp_context *, struct emsmdbp_object *);
+void		      emsmdbp_table_remember(struct emsmdbp_context *, struct emsmdbp_object *);
 int		      emsmdbp_notify_folder_changed(struct emsmdbp_context *, uint64_t, enum emsmdbp_folder_change);
 int		      emsmdbp_notify_mailbox_changed(struct emsmdbp_context *, const char *, char, enum emsmdbp_folder_change);
 int		      emsmdbp_notify_poll_changes(struct emsmdbp_context *);
@@ -373,7 +388,7 @@ enum mapistore_error emsmdbp_folder_move_folder(struct emsmdbp_context *, struct
 struct emsmdbp_object *emsmdbp_folder_open_table(TALLOC_CTX *, struct emsmdbp_object *, uint32_t, uint32_t);
 struct emsmdbp_object *emsmdbp_object_table_init(TALLOC_CTX *, struct emsmdbp_context *, struct emsmdbp_object *);
 int emsmdbp_object_table_get_available_properties(TALLOC_CTX *, struct emsmdbp_context *, struct emsmdbp_object *, struct SPropTagArray **);
-void emsmdbp_table_instance_props(TALLOC_CTX *, void **, enum MAPISTATUS *, struct emsmdbp_object_table *, uint32_t);
+void emsmdbp_table_instance_props(TALLOC_CTX *, void **, enum MAPISTATUS *, struct emsmdbp_object_table *, uint32_t, uint64_t *);
 void **emsmdbp_object_table_get_row_props(TALLOC_CTX *, struct emsmdbp_context *, struct emsmdbp_object *, uint32_t, enum mapistore_query_type, enum MAPISTATUS **);
 enum MAPISTATUS emsmdbp_object_table_get_recursive_row_props(TALLOC_CTX *, struct emsmdbp_context *, struct emsmdbp_object *, DATA_BLOB *, struct SPropTagArray *, uint64_t, int64_t *, uint32_t *);
 struct emsmdbp_object *emsmdbp_object_message_init(TALLOC_CTX *, struct emsmdbp_context *, uint64_t, struct emsmdbp_object *);
@@ -424,6 +439,7 @@ enum MAPISTATUS EcDoRpc_RopGetMessageStatus(TALLOC_CTX *, struct emsmdbp_context
 enum MAPISTATUS EcDoRpc_RopGetAttachmentTable(TALLOC_CTX *, struct emsmdbp_context *, struct EcDoRpc_MAPI_REQ *, struct EcDoRpc_MAPI_REPL *, uint32_t *, uint16_t *);
 enum MAPISTATUS EcDoRpc_RopOpenAttach(TALLOC_CTX *, struct emsmdbp_context *, struct EcDoRpc_MAPI_REQ *, struct EcDoRpc_MAPI_REPL *, uint32_t *, uint16_t *);
 enum MAPISTATUS EcDoRpc_RopCreateAttach(TALLOC_CTX *, struct emsmdbp_context *, struct EcDoRpc_MAPI_REQ *, struct EcDoRpc_MAPI_REPL *, uint32_t *, uint16_t *);
+enum MAPISTATUS EcDoRpc_RopDeleteAttach(TALLOC_CTX *, struct emsmdbp_context *, struct EcDoRpc_MAPI_REQ *, struct EcDoRpc_MAPI_REPL *, uint32_t *, uint16_t *);
 enum MAPISTATUS EcDoRpc_RopSaveChangesAttachment(TALLOC_CTX *, struct emsmdbp_context *, struct EcDoRpc_MAPI_REQ *, struct EcDoRpc_MAPI_REPL *, uint32_t *, uint16_t *);
 enum MAPISTATUS EcDoRpc_RopOpenEmbeddedMessage(TALLOC_CTX *, struct emsmdbp_context *, struct EcDoRpc_MAPI_REQ *, struct EcDoRpc_MAPI_REPL *, uint32_t *, uint16_t *);
 

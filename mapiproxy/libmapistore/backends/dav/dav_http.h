@@ -12,6 +12,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <time.h>
 
 #include "mapiproxy/libmapistore/mapistore.h"
 #include "dav_backend.h"
@@ -51,6 +52,8 @@ enum mapistore_error dav_sync(struct dav_http *, TALLOC_CTX *, const char *book_
 enum mapistore_error dav_multiget(struct dav_http *, TALLOC_CTX *, enum dav_kind, const char *book_href, char **hrefs, size_t n,
 				  char ***bodies, char ***etags);
 enum mapistore_error dav_get(struct dav_http *, TALLOC_CTX *, const char *href, char **body, char **etag);
+time_t dav_http_date(const char *);
+time_t dav_last_modified(struct dav_http *, const char *href);
 
 /* *new_etag (in mem_ctx) may stay NULL when the server sends none. */
 enum mapistore_error dav_put(struct dav_http *, TALLOC_CTX *, const char *href, const char *body, const char *content_type,

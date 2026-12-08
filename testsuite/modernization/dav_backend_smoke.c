@@ -1096,6 +1096,20 @@ static enum mapistore_error fi_list_folders(struct indexing_context *c, const ch
     }
     return MAPISTORE_SUCCESS;
 }
+static enum mapistore_error fi_list_uris(struct indexing_context *c, const char *u, const char *prefix, TALLOC_CTX *mem,
+                                        uint32_t *n, uint64_t **fmids, char ***uris)
+{
+    size_t i;
+    *n = 0;
+    *fmids = talloc_array(mem, uint64_t, fidx.n + 1);
+    *uris = talloc_array(mem, char *, fidx.n + 1);
+    for (i = 0; i < fidx.n; i++) {
+        if (strncmp(fidx.uri[i], prefix, strlen(prefix)) != 0) continue;
+        (*fmids)[*n] = fidx.fmid[i];
+        (*uris)[(*n)++] = fidx.uri[i];
+    }
+    return MAPISTORE_SUCCESS;
+}
 static enum mapistore_error fi_allocate(struct indexing_context *c, const char *u, uint64_t *fmid)
 {
     *fmid = fidx.next++;
@@ -1113,7 +1127,7 @@ static enum mapistore_error fi_del_fmid(struct indexing_context *c, const char *
     }
     return MAPISTORE_SUCCESS;
 }
-static struct indexing_context ictx = { .add_fmid = fi_add_fmid, .del_fmid = fi_del_fmid, .update_fmid = fi_update_fmid, .list_folders = fi_list_folders, .get_uri = fi_get_uri, .get_fmid = fi_get_fmid,
+static struct indexing_context ictx = { .add_fmid = fi_add_fmid, .del_fmid = fi_del_fmid, .update_fmid = fi_update_fmid, .list_folders = fi_list_folders, .list_uris = fi_list_uris, .get_uri = fi_get_uri, .get_fmid = fi_get_fmid,
                                         .allocate_fmid = fi_allocate };
 
 /* Named properties: the mapped ID of a PSETID_Address LID is the LID itself. */
@@ -1494,6 +1508,40 @@ static int test_ics_token_invalid_no_dup_mids(void)
     CHECK(has_id(ids, mid_a));
     if (row_of(f2, "tc", &mid, &cn, &n)) return 1;
     CHECK(n == 1 && mid && mid != mid_a && mid != mid_b);
+    backend_down();
+    return 0;
+}
+
+/* A MID the index still has for the book but no card has (Outlook deleted it, soft-deleted; an alias; or a
+   deletion only another process saw): a later session reports it; not a live card's, a sibling book's or a
+   record keyed by a suffix. */
+static int test_deletion_from_index(void)
+{
+    struct dav_folder *f;
+    struct UI8Array_r *ids;
+    uint64_t mid_a, cn, dcn, fcn;
+    enum MAPITAGS ft[] = { PidTagChangeNumber };
+    struct mapistore_property_data fd[1];
+
+    CHECK(!backend_up());
+    if (put("ia.vcf", VC("ia"))) return 1;
+    CHECK((f = book("personal")) != NULL);
+    if (row_of(f, "ia", &mid_a, &cn, NULL)) return 1;
+    CHECK(B.properties.get_properties(f, root, 1, ft, fd) == MAPISTORE_SUCCESS && !fd[0].error);
+    fcn = *(uint64_t *)fd[0].data;
+    CHECK(fi_add_fmid(&ictx, "u", 0x7001, "dav://contacts/personal/gone.vcf") == MAPISTORE_SUCCESS);
+    CHECK(fi_add_fmid(&ictx, "u", 0x7002, "dav://contacts/personal/ia.vcf#was") == MAPISTORE_SUCCESS);
+    CHECK(fi_add_fmid(&ictx, "u", 0x7003, "dav://contacts/personalx/other.vcf") == MAPISTORE_SUCCESS);
+    CHECK(fi_add_fmid(&ictx, "u", 0x7004, "dav://contacts/personal/#deleted") == MAPISTORE_SUCCESS);
+    CHECK((f = book("personal")) != NULL);	/* a new session */
+    CHECK(B.folder.get_deleted_fmids(f, root, MAPISTORE_MESSAGE_TABLE, 0, &ids, &dcn) == MAPISTORE_SUCCESS);
+    CHECK(has_id(ids, 0x7001) && has_id(ids, 0x7002) && !has_id(ids, 0x7003) && !has_id(ids, 0x7004) && !has_id(ids, mid_a));
+    /* a cached Outlook syncs only a folder whose hierarchy row changed: a deletion alone changes it */
+    CHECK(B.properties.get_properties(f, root, 1, ft, fd) == MAPISTORE_SUCCESS && !fd[0].error && *(uint64_t *)fd[0].data != fcn);
+    fi_del_fmid(&ictx, "u", 0x7001, 0);
+    fi_del_fmid(&ictx, "u", 0x7002, 0);
+    fi_del_fmid(&ictx, "u", 0x7003, 0);
+    fi_del_fmid(&ictx, "u", 0x7004, 0);
     backend_down();
     return 0;
 }
@@ -3358,6 +3406,11 @@ static int test_cal_props_series(void)
     ic = cal_ical("BEGIN:VEVENT\r\nUID:s2\r\nDTSTART;TZID=" SP ":20100104T090000\r\nDTEND;TZID=" SP ":20100104T100000\r\n"
                   "RRULE:FREQ=DAILY\r\nEND:VEVENT\r\n");
     CHECK(ic && (b = cprop(ic, cal_tags.recur)) && ftv(cprop(ic, cal_tags.clip_end)) == 0x5AE980DFLL * 600000000LL);
+    /* each clip date in the offset it has on that day: summer start (+01), winter end (+00) */
+    ic = cal_ical("BEGIN:VEVENT\r\nUID:s3\r\nDTSTART;TZID=Europe/Lisbon:20261019T090000\r\n"
+                  "DTEND;TZID=Europe/Lisbon:20261019T100000\r\nRRULE:FREQ=WEEKLY;COUNT=3;BYDAY=MO\r\nEND:VEVENT\r\n");
+    CHECK(ic && ftv(cprop(ic, cal_tags.clip_start)) == ft_utc(2026, 10, 18, 23, 0));
+    CHECK(ftv(cprop(ic, cal_tags.clip_end)) == ft_utc(2026, 11, 2, 0, 0));
     return 0;
 }
 
@@ -4144,6 +4197,16 @@ static int open_exceptions_series(struct dav_folder **fp, uint64_t *mid, void **
 
 /* Each exception is a hidden attachment, in the order of the pattern's ExceptionInfo (Outlook pairs them);
    the stale override is in neither. Columns: what emsmdb asks of an attachment row in a FastTransfer export. */
+/* SOGo's getlastmodified carries a numeric offset; an RFC 9110 server writes GMT. */
+static int test_http_date(void)
+{
+	CHECK(dav_http_date("Fri, 04 Dec 2026 17:30:56 -0300") == dav_http_date("Fri, 04 Dec 2026 20:30:56 GMT"));
+	CHECK(dav_http_date("Fri, 04 Dec 2026 20:30:56 GMT") == 1796416256);
+	CHECK(dav_http_date("Fri, 04 Dec 2026 23:30:56 +0300") == 1796416256);
+	CHECK(dav_http_date("yesterday") == 0 && dav_http_date(NULL) == 0 && dav_http_date("Fri, 04 Dec 2026 20:30:56 EST") == 0);
+	return 0;
+}
+
 static int test_cal_exception_attachments(void)
 {
     enum MAPITAGS cols[] = { PidTagAttachMethod, PidTagAttachTag, PidTagAttachSize, PidTagAttachEncoding, PidTagAttachFlags,
@@ -4195,11 +4258,15 @@ static int test_cal_exception_attachments(void)
     CHECK(B.properties.get_available_properties(att, root, &avail) == MAPISTORE_SUCCESS);
     for (i = 0; i < avail->cValues; i++) start |= avail->aulPropTag[i] == PidTagExceptionStartTime;
     CHECK(start);
+    /* Outlook deletes a series' exceptions before saving its new pattern, which is what drops their overrides */
+    CHECK(B.message.delete_attachment(msg, 1) == MAPISTORE_SUCCESS);
+    CHECK(B.message.delete_attachment(msg, 2) == MAPISTORE_ERR_NOT_FOUND);
     /* a single event has none */
     if (row_of(f, "exc-single", &mid, &cn, NULL)) return 1;
     CHECK(mid && B.folder.open_message(f, root, mid, false, &msg) == MAPISTORE_SUCCESS);
     CHECK(B.message.get_attachment_table(msg, root, &t, &n) == MAPISTORE_SUCCESS && n == 0);
     CHECK(B.message.open_attachment(msg, root, 0, &att) == MAPISTORE_ERR_NOT_FOUND);
+    CHECK(B.message.delete_attachment(msg, 0) == MAPISTORE_ERR_NOT_FOUND);
     backend_down();
     return 0;
 }
@@ -4655,6 +4722,56 @@ static int test_cal_online_answer_create_first(void)
     return 0;
 }
 
+/* One answer after another (lab: M18 had six "#was" rows): only the newest older MID stays an alias, and the
+   meeting's going takes it along; an older MID stays a tombstone, reported deleted to a client that comes later. */
+static int test_cal_online_answer_alias_bounded(void)
+{
+    static const char *const ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:conv-3\r\nSUMMARY:Convite 3\r\n"
+        "DTSTART:20261204T170000Z\r\nDTEND:20261204T180000Z\r\nORGANIZER;CN=Bruno:mailto:bruno@example.invalid\r\n"
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=U:mailto:u\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    struct dav_folder *f, *f2;
+    const struct dav_cal_tags *t;
+    struct indexing_context *ix;
+    struct UI8Array_r *ids;
+    uint64_t dcn;
+    struct Binary_r *goid = dav_cal_goid(root, "conv-3");
+    uint32_t answers[] = { 2, 3 };
+    uint64_t mid, mids[] = { 0x99970101, 0x99960101 };
+    char *uri;
+    bool soft;
+    void *msg;
+    int i;
+
+    CHECK(!cal_up() && goid);
+    if (cal_put(WCAL "conv-3.ics", ev)) return 1;
+    CHECK((f = calendar("personal")) && (mid = cal_mid(f, "Convite 3")));
+    t = &f->ctx->cal_tags;
+    ix = f->ctx->ictx;
+    for (i = 0; i < 2; i++) {
+        /* each answer through a context that saw the meeting's latest MID, as Outlook's are */
+        CHECK((f2 = calendar("personal")) && cal_mid(f2, "Convite 3") == (i ? mids[0] : mid));
+        CHECK(B.folder.create_message(f2, root, mids[i], 0, &msg) == MAPISTORE_SUCCESS);
+        CHECK(B.properties.set_properties(msg, props(6, PidTagMessageClass, "IPM.Appointment", PidTagSubject, "Convite 3",
+                                                     t->start_whole, ft_at(ft_utc(2026, 12, 4, 17, 0)), t->end_whole, ft_at(ft_utc(2026, 12, 4, 18, 0)),
+                                                     t->global_object_id, goid, t->response_status, &answers[i])) == MAPISTORE_SUCCESS);
+        CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    }
+    CHECK((f2 = calendar("personal")) && cal_mid(f2, "Convite 3") == mids[1]);
+    /* the first MID's alias went when the second became one: a tombstone */
+    CHECK(ix->get_uri(ix, "u", root, mid, &uri, &soft) == MAPISTORE_SUCCESS && strstr(uri, "#gone") && !strstr(uri, "#was"));
+    CHECK(ix->get_uri(ix, "u", root, mids[0], &uri, &soft) == MAPISTORE_SUCCESS && strstr(uri, "#was"));
+    /* the meeting leaves the server: its alias leaves the index, a tombstone */
+    CHECK(!ctl("delete?path=" WCAL "conv-3.ics"));
+    CHECK(cal_mid(f2, "Convite 3") == 0);
+    CHECK(ix->get_uri(ix, "u", root, mids[0], &uri, &soft) == MAPISTORE_SUCCESS && !strstr(uri, "#was"));
+    /* a client back later (a new session) still learns both older MIDs went */
+    CHECK((f2 = calendar("personal")) != NULL);
+    CHECK(B.folder.get_deleted_fmids(f2, root, MAPISTORE_MESSAGE_TABLE, 0, &ids, &dcn) == MAPISTORE_SUCCESS);
+    CHECK(has_id(ids, mid) && has_id(ids, mids[0]));
+    backend_down();
+    return 0;
+}
+
 /* ... while the user's own fields are written, attendees and organizer kept. */
 static int test_cal_invite_reminder_allowed(void)
 {
@@ -4939,9 +5056,30 @@ static int test_cal_save_exception_from_outlook(void)
     CHECK(B.folder.open_message(f, root, mid, true, &msg) == MAPISTORE_SUCCESS && B.message.purge(msg) == MAPISTORE_SUCCESS);
     CHECK(B.properties.set_properties(msg, row) == MAPISTORE_SUCCESS);
     CHECK(B.message.create_attachment(msg, root, &att, &aid) == MAPISTORE_SUCCESS && aid == 0);
+    {
+        /* Outlook reads the new exception's record key first; without it, it gave up deleting the occurrence */
+        enum MAPITAGS keytags[] = { PidTagRecordKey, PidTagAttachNumber };
+        struct mapistore_property_data kd[2];
+        CHECK(B.properties.get_properties(att, root, 2, keytags, kd) == MAPISTORE_SUCCESS);
+        CHECK(kd[0].error == MAPISTORE_SUCCESS && ((struct Binary_r *) kd[0].data)->cb == 4);
+        CHECK(kd[1].error == MAPISTORE_SUCCESS && *(uint32_t *) kd[1].data == 0);
+    }
     CHECK(B.properties.set_properties(att, props(2, PidTagAttachMethod, &five, PidTagExceptionReplaceTime,
                                                  ft_at(ft_utc(2026, 12, 3, 9, 0)))) == MAPISTORE_SUCCESS);	/* local, as Outlook */
     CHECK(B.message.create_embedded_message(att, root, &emb, &mm) == MAPISTORE_SUCCESS && mm);
+    {
+        /* read before Outlook sets anything (its delete of one occurrence): the occurrence named by the attachment's
+           local replace time, 09:00 -03 */
+        enum MAPITAGS et[] = { PidTagMessageClass, t->start_whole, t->end_whole, PidTagSubject };
+        struct mapistore_property_data ed[4];
+        const struct FILETIME *st, *en;
+        CHECK(B.properties.get_properties(emb, root, 4, et, ed) == MAPISTORE_SUCCESS);
+        CHECK(ed[0].error == MAPISTORE_SUCCESS && !strcmp(ed[0].data, EXC_CLASS));
+        CHECK(ed[1].error == MAPISTORE_SUCCESS && ed[2].error == MAPISTORE_SUCCESS && (st = ed[1].data) && (en = ed[2].data));
+        CHECK((((int64_t) st->dwHighDateTime << 32) | st->dwLowDateTime) == ft_utc(2026, 12, 3, 12, 0));
+        CHECK((((int64_t) en->dwHighDateTime << 32) | en->dwLowDateTime) == ft_utc(2026, 12, 3, 13, 0));
+        CHECK(ed[3].error == MAPISTORE_SUCCESS && !strcmp(ed[3].data, "Serie x"));
+    }
     CHECK(B.properties.set_properties(emb, props(5, PidTagMessageClass, EXC_CLASS, PidTagSubject, "Excecao",
                                                  t->exception_replace_time, ft_at(ft_utc(2026, 12, 3, 12, 0)),
                                                  t->start_whole, ft_at(ft_utc(2026, 12, 3, 13, 0)),
@@ -5171,6 +5309,40 @@ static int test_cal_reminder_off_before_fire_written(void)
 
 #define DEV(n, extra) "BEGIN:VEVENT\r\nUID:" n "\r\nSUMMARY:" n "\r\nDTSTART:20261125T120000Z\r\nDTEND:20261125T130000Z\r\n" \
     extra "END:VEVENT\r\n"
+
+/* Online: an event edited elsewhere while Outlook's view is open. The view's reload (a Restrict again) syncs; the
+   edited event's row must come with its body, not empty (lab 2026-12-04: no subject, class or times, and Outlook
+   dropped the event from the open calendar until it was opened again). */
+static int test_cal_table_reload_reads_edit(void)
+{
+    enum MAPITAGS cols[] = { PidTagSubject, PidTagMessageClass };
+    struct mapistore_property_data *d;
+    struct dav_folder *f;
+    uint8_t status;
+    uint32_t n, i;
+    void *t;
+    bool seen = false;
+
+    CHECK(!cal_up());
+    if (cal_put(WCAL "rv.ics", cal_text(DEV("rv", "")))) return 1;
+    CHECK((f = calendar("personal")) != NULL);
+    CHECK(B.folder.open_table(f, root, MAPISTORE_MESSAGE_TABLE, 1, &t, &n) == MAPISTORE_SUCCESS && n == 1);
+    CHECK(B.table.set_columns(t, 2, cols) == MAPISTORE_SUCCESS);
+    if (cal_put(WCAL "rv.ics", cal_text("BEGIN:VEVENT\r\nUID:rv\r\nSUMMARY:rv novo\r\nDTSTART:20261125T120000Z\r\n"
+                                       "DTEND:20261125T130000Z\r\nEND:VEVENT\r\n"))) return 1;
+    if (cal_put(WCAL "rw.ics", cal_text(DEV("rw", "")))) return 1;
+    f->ctx->synced_at = 0;	/* the poll saw the change: the window is over */
+    CHECK(B.table.set_restrictions(t, NULL, &status) == MAPISTORE_SUCCESS);
+    CHECK(B.table.get_row_count(t, MAPISTORE_PREFILTERED_QUERY, &n) == MAPISTORE_SUCCESS && n == 2);
+    for (i = 0; i < n; i++) {
+        CHECK(B.table.get_row(t, root, MAPISTORE_PREFILTERED_QUERY, i, &d) == MAPISTORE_SUCCESS);
+        CHECK(d[0].error == MAPISTORE_SUCCESS && d[1].error == MAPISTORE_SUCCESS && !strcmp(d[1].data, "IPM.Appointment"));
+        seen |= !strcmp(d[0].data, "rv novo");
+    }
+    CHECK(seen);
+    backend_down();
+    return 0;
+}
 
 static int test_cal_delete_after_remote_edit_survives(void)
 {
@@ -5646,13 +5818,14 @@ int main(int argc, char **argv)
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()
         || test_cal_list_contexts() || test_cal_contents_rows() || test_cal_ics_incremental() || test_cal_poll_reports()
         || test_cal_fp_rows_written() || test_cal_sogo_down_keeps() || test_cal_bad_url_keeps_contacts()
-        || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_cal_embedded_message_props()
+        || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_http_date() || test_deletion_from_index() || test_cal_embedded_message_props()
         || test_cal_save_new_put() || test_cal_save_patch_only_touched() || test_cal_merge_move_vs_rename()
         || test_cal_merge_both_move_newer_wins_line() || test_cal_merge_rule_vs_override_rule_newer()
         || test_cal_merge_rule_vs_override_override_newer() || test_cal_merge_no_base() || test_cal_outlook_exception_sequence() || test_cal_save_exception_from_outlook() || test_cal_exception_concurrent_edit_line()
-        || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_accept_delete_recreate() || test_cal_online_answer_create_first() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
+        || test_cal_windows_tzid_kept() || test_cal_invite_time_change_denied() || test_cal_accept_delete_recreate() || test_cal_online_answer_create_first() || test_cal_online_answer_alias_bounded() || test_cal_invite_reminder_allowed() || test_cal_unsupported_series_body_edit()
         || test_cal_dismiss_acknowledged() || test_cal_dismiss_without_signal() || test_cal_series_reminder_after_dismiss() || test_cal_reminder_off_before_fire_written()
         || test_cal_delete_after_remote_edit_survives() || test_cal_calendar_create_rename_delete() || test_cal_sequence_bump()
+        || test_cal_table_reload_reads_edit()
         || test_cal_merge_server_rule_newer() || test_cal_merge_outlook_override_newer() || test_cal_merge_locked_server_wins_silent()
         || test_cal_exception_dismiss_not_written() || test_cal_lisbon_series_write() || test_cal_all_day_write()
         || test_cal_merge_dropped_occurrence_line() || test_cal_merge_rule_change_keeps_orphan() || test_cal_merge_locked_dropped_no_line()) {

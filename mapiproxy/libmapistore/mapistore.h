@@ -163,6 +163,8 @@ struct indexing_context {
 	enum mapistore_error	(*update_uri_prefix)(struct indexing_context *, const char *, const char *, const char *);
 	/* The user's folders the store ever indexed and has not soft-deleted: a folder URI ends with '/'. */
 	enum mapistore_error	(*list_folders)(struct indexing_context *, const char *, TALLOC_CTX *, uint32_t *, uint64_t **, char ***);
+	/* Every URI of the user starting with the prefix, soft-deleted ones included. */
+	enum mapistore_error	(*list_uris)(struct indexing_context *, const char *, const char *, TALLOC_CTX *, uint32_t *, uint64_t **, char ***);
 
 	/* Backend URL */
 	const char *url;
@@ -243,6 +245,8 @@ struct mapistore_backend {
 		enum mapistore_error	(*purge)(void *);
                 enum mapistore_error	(*open_attachment)(void *, TALLOC_CTX *, uint32_t, void **);
                 enum mapistore_error	(*create_attachment)(void *, TALLOC_CTX *, void **, uint32_t *);
+		/* removes attachment number aid; the message's save keeps it gone */
+		enum mapistore_error	(*delete_attachment)(void *, uint32_t);
                 enum mapistore_error	(*get_attachment_table)(void *, TALLOC_CTX *, void **, uint32_t *);
 
 		/* attachment operations */
@@ -387,6 +391,7 @@ enum mapistore_error mapistore_message_save(struct mapistore_context *, uint32_t
 enum mapistore_error mapistore_message_submit(struct mapistore_context *, uint32_t, void *, enum SubmitFlags);
 enum mapistore_error mapistore_message_open_attachment(struct mapistore_context *, uint32_t, void *, TALLOC_CTX *, uint32_t, void **);
 enum mapistore_error mapistore_message_create_attachment(struct mapistore_context *, uint32_t, void *, TALLOC_CTX *, void **, uint32_t *);
+enum mapistore_error mapistore_message_delete_attachment(struct mapistore_context *, uint32_t, void *, uint32_t);
 enum mapistore_error mapistore_message_get_attachment_table(struct mapistore_context *, uint32_t, void *, TALLOC_CTX *, void **, uint32_t *);
 enum mapistore_error mapistore_message_attachment_open_embedded_message(struct mapistore_context *, uint32_t, void *, TALLOC_CTX *, void **, uint64_t *, struct mapistore_message **msg);
 enum mapistore_error mapistore_message_attachment_create_embedded_message(struct mapistore_context *, uint32_t, void *, TALLOC_CTX *, void **, struct mapistore_message **msg);
@@ -487,7 +492,9 @@ enum mapistore_error mapistore_notification_payload_newmail(TALLOC_CTX *, char *
 /* mapistore_changes.c: per-item change numbers; source allocates a fresh cn */
 typedef enum mapistore_error (*mapistore_cn_source)(void *, uint64_t *);
 struct Binary_r *mapistore_binary_dup(TALLOC_CTX *, const struct Binary_r *);
-enum mapistore_error mapistore_change_number(const char *, const char *, const char *, mapistore_cn_source, void *, uint64_t *, time_t *);
+enum mapistore_error mapistore_change_number(const char *, const char *, const char *, mapistore_cn_source, void *,
+					     struct indexing_context *, uint64_t *, time_t *);
+void mapistore_change_forget_all(void);
 enum mapistore_error mapistore_change_record_client(const char *, const char *, mapistore_cn_source, void *, const struct Binary_r *, const struct Binary_r *);
 enum mapistore_error mapistore_change_client_keys(const char *, const char *, uint64_t, const struct Binary_r **, const struct Binary_r **);
 void *mapistore_change_value(TALLOC_CTX *, const char *, const char *, const struct GUID *, uint64_t, time_t, enum MAPITAGS);
