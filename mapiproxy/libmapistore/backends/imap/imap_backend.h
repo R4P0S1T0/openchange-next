@@ -154,6 +154,7 @@ struct imap_draft {
 	struct imap_attachment	*attachments;	/* content_id set: inline in the HTML */
 	uint32_t		attachment_count;
 	struct SRow		*props;		/* what Outlook set that the draft does not render: read back, not sent */
+	char			*ical;		/* a meeting response's iCalendar REPLY, sent as text/calendar */
 	bool			dirty;
 };
 
@@ -166,6 +167,7 @@ struct imap_context {
 	struct GUID		replica_guid;	/* of the mailbox, for change keys */
 	struct shared_conn	*shared;
 	struct imap_folder	*root;
+	struct namedprops_context *nprops;	/* the mailbox's named properties (meeting responses) */
 };
 
 struct imap_folder {
@@ -266,6 +268,12 @@ void *imap_change_value(TALLOC_CTX *mem_ctx, struct imap_context *ctx, uint64_t 
    is not a plain addr-spec. */
 char *imap_compose(TALLOC_CTX *mem_ctx, const struct imap_draft *d, const char *from_address, const char *from_name,
 		   time_t now, bool with_bcc, size_t *len);
+/* The named properties a meeting response carries, as mapped in the mailbox (0: not mapped). */
+enum { IMAP_MT_GOID, IMAP_MT_START, IMAP_MT_END, IMAP_MT_SEQUENCE, IMAP_MT_REPLACE_TIME, IMAP_MT_COUNT };
+/* RFC 5546 METHOD:REPLY for a draft of class IPM.Schedule.Meeting.Resp.{Pos,Tent,Neg}, from the attendee
+   to its first To recipient (the organizer); NULL for any other draft or without the meeting's UID. */
+char *imap_meeting_reply(TALLOC_CTX *mem_ctx, const struct imap_draft *d, const uint32_t tags[IMAP_MT_COUNT],
+			 const char *attendee, time_t now);
 /* To, Cc and Bcc addresses, without case-insensitive duplicates. */
 uint32_t imap_draft_envelope(const struct imap_draft *d, TALLOC_CTX *mem_ctx, const char ***rcpts);
 
