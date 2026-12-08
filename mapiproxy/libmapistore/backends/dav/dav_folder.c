@@ -493,15 +493,39 @@ struct dav_item *dav_item_by_uid(struct dav_context *ctx, const char *uid)
 /* An older MID whose href passed to a newer one (dav_item_put) keeps it, with this suffix, until Outlook deletes it:
    Outlook online writes its answer to someone else's meeting as a new item and still holds its copy meanwhile. */
 #define DAV_ALIAS "#was"
+#define DAV_GONE "#gone"
 
-static bool is_alias(const char *uri)
+static bool uri_ends(const char *uri, const char *suffix)
 {
 	size_t n = uri ? strlen(uri) : 0;
 
-	return n > strlen(DAV_ALIAS) && strcmp(uri + n - strlen(DAV_ALIAS), DAV_ALIAS) == 0;
+	return n > strlen(suffix) && strcmp(uri + n - strlen(suffix), suffix) == 0;
 }
 
-/* The older MIDs uri still keeps leave the index (each was reported deleted when it became an alias). */
+static bool is_alias(const char *uri)
+{
+	return uri_ends(uri, DAV_ALIAS);
+}
+
+/* A MID no item has any more keeps its row as a tombstone, uri + DAV_GONE: no lookup by URI finds it, and
+   indexed_gone reports it to every client that still has it (one away, or back after a restart). Deleting the
+   row lost the deletion for them.
+   shortcut: tombstones are kept for good (a row each); expire them if the index ever grows too large. */
+static enum mapistore_error mid_bury(struct dav_context *ctx, uint64_t mid, const char *uri)
+{
+	char			*gone;
+	enum mapistore_error	ret;
+
+	if (!ctx->ictx->update_fmid) return ctx->ictx->del_fmid(ctx->ictx, ctx->username, mid, MAPISTORE_PERMANENT_DELETE);
+	if (!(gone = talloc_asprintf(NULL, "%.*s%s", (int) (strlen(uri) - (is_alias(uri) ? strlen(DAV_ALIAS) : 0)), uri, DAV_GONE))) {
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	ret = ctx->ictx->update_fmid(ctx->ictx, ctx->username, mid, gone);
+	talloc_free(gone);
+	return ret;
+}
+
+/* The older MIDs uri still keeps leave it (each was reported deleted when it became an alias). */
 static void aliases_drop(struct dav_context *ctx, const char *uri)
 {
 	char		*a = uri ? talloc_asprintf(NULL, "%s%s", uri, DAV_ALIAS) : NULL;
@@ -509,9 +533,9 @@ static void aliases_drop(struct dav_context *ctx, const char *uri)
 	bool		soft;
 	int		n;
 
-	/* bounded: a row the delete misses must not loop */
+	/* bounded: a row the update misses must not loop */
 	for (n = 0; a && n < 64 && ctx->ictx->get_fmid(ctx->ictx, ctx->username, a, false, &mid, &soft) == MAPISTORE_SUCCESS &&
-		    ctx->ictx->del_fmid(ctx->ictx, ctx->username, mid, MAPISTORE_PERMANENT_DELETE) == MAPISTORE_SUCCESS; n++);
+		    mid_bury(ctx, mid, a) == MAPISTORE_SUCCESS; n++);
 	talloc_free(a);
 }
 
@@ -1126,7 +1150,7 @@ static enum mapistore_error item_reissue(struct dav_context *ctx, TALLOC_CTX *tm
 	ret = dav_context_resync(ctx);
 	if (ret != MAPISTORE_SUCCESS) return ret;
 	if (!(it = item_find(ctx, norm, NULL))) return MAPISTORE_SUCCESS;	/* gone meanwhile */
-	if (!ictx->del_fmid || (ret = ictx->del_fmid(ictx, ctx->username, mid, MAPISTORE_PERMANENT_DELETE)) != MAPISTORE_SUCCESS ||
+	if (!ictx->del_fmid || (ret = mid_bury(ctx, mid, uri)) != MAPISTORE_SUCCESS ||
 	    (ret = fmid_for_uri(ctx, uri, &nmid)) != MAPISTORE_SUCCESS) {
 		OC_DEBUG(1, "DAV backend: %s not given a new ID (%s)\n", norm, mapistore_errstr(ret));
 		return ret ? ret : MAPISTORE_ERR_NOT_IMPLEMENTED;
@@ -1197,6 +1221,10 @@ static enum mapistore_error remove_card(struct dav_folder *f, uint64_t mid, cons
 		uint64_t	now;
 
 		if (ctx->ictx->get_uri(ctx->ictx, ctx->username, NULL, mid, &uri, &soft) == MAPISTORE_SUCCESS && is_alias(uri)) {
+			if (mid_bury(ctx, mid, uri) != MAPISTORE_SUCCESS) {
+				talloc_free(uri);
+				return MAPISTORE_ERR_DATABASE_OPS;
+			}
 			uri[strlen(uri) - strlen(DAV_ALIAS)] = '\0';
 			/* this context may still list the item under the older MID */
 			if ((it = dav_item_by_mid(ctx, mid)) &&
@@ -1204,9 +1232,6 @@ static enum mapistore_error remove_card(struct dav_folder *f, uint64_t mid, cons
 				it->mid = now;
 			}
 			talloc_free(uri);
-			if (ctx->ictx->del_fmid(ctx->ictx, ctx->username, mid, MAPISTORE_PERMANENT_DELETE) != MAPISTORE_SUCCESS) {
-				return MAPISTORE_ERR_DATABASE_OPS;
-			}
 			return deleted_add(ctx, mid) ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
 		}
 		talloc_free(uri);
@@ -1418,8 +1443,10 @@ static enum mapistore_error indexed_gone(struct dav_context *ctx, struct UI8Arra
 	for (i = 0; i < n; i++) {
 		const char *rest = uris[i] + plen;
 
-		/* items only: not the book, a sub-collection or a record keyed by a suffix ("#deleted"); an alias is one */
-		if (!*rest || strchr(rest, '/') || strchr(rest, '\n') || (strchr(rest, '#') && !is_alias(uris[i]))) continue;
+		/* items only: not the book, a sub-collection or a record keyed by a suffix ("#deleted"); an alias and a
+		   tombstone are */
+		if (!*rest || strchr(rest, '/') || strchr(rest, '\n') ||
+		    (strchr(rest, '#') && !is_alias(uris[i]) && !uri_ends(uris[i], DAV_GONE))) continue;
 		for (j = 0; j < ctx->nitems && ctx->items[j].mid != fmids[i]; j++);
 		for (k = 0; k < ids->cValues && ids->lpui8[k] != fmids[i]; k++);
 		if (j < ctx->nitems || k < ids->cValues) continue;

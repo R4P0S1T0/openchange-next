@@ -4723,7 +4723,7 @@ static int test_cal_online_answer_create_first(void)
 }
 
 /* One answer after another (lab: M18 had six "#was" rows): only the newest older MID stays an alias, and the
-   meeting's going takes it along; every one was reported deleted when it became an alias. */
+   meeting's going takes it along; an older MID stays a tombstone, reported deleted to a client that comes later. */
 static int test_cal_online_answer_alias_bounded(void)
 {
     static const char *const ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:conv-3\r\nSUMMARY:Convite 3\r\n"
@@ -4732,6 +4732,8 @@ static int test_cal_online_answer_alias_bounded(void)
     struct dav_folder *f, *f2;
     const struct dav_cal_tags *t;
     struct indexing_context *ix;
+    struct UI8Array_r *ids;
+    uint64_t dcn;
     struct Binary_r *goid = dav_cal_goid(root, "conv-3");
     uint32_t answers[] = { 2, 3 };
     uint64_t mid, mids[] = { 0x99970101, 0x99960101 };
@@ -4755,13 +4757,17 @@ static int test_cal_online_answer_alias_bounded(void)
         CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
     }
     CHECK((f2 = calendar("personal")) && cal_mid(f2, "Convite 3") == mids[1]);
-    /* the first MID's alias went when the second became one */
-    CHECK(ix->get_uri(ix, "u", root, mid, &uri, &soft) == MAPISTORE_ERR_NOT_FOUND);
+    /* the first MID's alias went when the second became one: a tombstone */
+    CHECK(ix->get_uri(ix, "u", root, mid, &uri, &soft) == MAPISTORE_SUCCESS && strstr(uri, "#gone") && !strstr(uri, "#was"));
     CHECK(ix->get_uri(ix, "u", root, mids[0], &uri, &soft) == MAPISTORE_SUCCESS && strstr(uri, "#was"));
-    /* the meeting leaves the server: its alias leaves the index */
+    /* the meeting leaves the server: its alias leaves the index, a tombstone */
     CHECK(!ctl("delete?path=" WCAL "conv-3.ics"));
     CHECK(cal_mid(f2, "Convite 3") == 0);
-    CHECK(ix->get_uri(ix, "u", root, mids[0], &uri, &soft) == MAPISTORE_ERR_NOT_FOUND);
+    CHECK(ix->get_uri(ix, "u", root, mids[0], &uri, &soft) == MAPISTORE_SUCCESS && !strstr(uri, "#was"));
+    /* a client back later (a new session) still learns both older MIDs went */
+    CHECK((f2 = calendar("personal")) != NULL);
+    CHECK(B.folder.get_deleted_fmids(f2, root, MAPISTORE_MESSAGE_TABLE, 0, &ids, &dcn) == MAPISTORE_SUCCESS);
+    CHECK(has_id(ids, mid) && has_id(ids, mids[0]));
     backend_down();
     return 0;
 }
