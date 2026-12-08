@@ -1519,12 +1519,16 @@ static int test_deletion_from_index(void)
 {
     struct dav_folder *f;
     struct UI8Array_r *ids;
-    uint64_t mid_a, cn, dcn;
+    uint64_t mid_a, cn, dcn, fcn;
+    enum MAPITAGS ft[] = { PidTagChangeNumber };
+    struct mapistore_property_data fd[1];
 
     CHECK(!backend_up());
     if (put("ia.vcf", VC("ia"))) return 1;
     CHECK((f = book("personal")) != NULL);
     if (row_of(f, "ia", &mid_a, &cn, NULL)) return 1;
+    CHECK(B.properties.get_properties(f, root, 1, ft, fd) == MAPISTORE_SUCCESS && !fd[0].error);
+    fcn = *(uint64_t *)fd[0].data;
     CHECK(fi_add_fmid(&ictx, "u", 0x7001, "dav://contacts/personal/gone.vcf") == MAPISTORE_SUCCESS);
     CHECK(fi_add_fmid(&ictx, "u", 0x7002, "dav://contacts/personal/ia.vcf#was") == MAPISTORE_SUCCESS);
     CHECK(fi_add_fmid(&ictx, "u", 0x7003, "dav://contacts/personalx/other.vcf") == MAPISTORE_SUCCESS);
@@ -1532,6 +1536,8 @@ static int test_deletion_from_index(void)
     CHECK((f = book("personal")) != NULL);	/* a new session */
     CHECK(B.folder.get_deleted_fmids(f, root, MAPISTORE_MESSAGE_TABLE, 0, &ids, &dcn) == MAPISTORE_SUCCESS);
     CHECK(has_id(ids, 0x7001) && has_id(ids, 0x7002) && !has_id(ids, 0x7003) && !has_id(ids, 0x7004) && !has_id(ids, mid_a));
+    /* a cached Outlook syncs only a folder whose hierarchy row changed: a deletion alone changes it */
+    CHECK(B.properties.get_properties(f, root, 1, ft, fd) == MAPISTORE_SUCCESS && !fd[0].error && *(uint64_t *)fd[0].data != fcn);
     fi_del_fmid(&ictx, "u", 0x7001, 0);
     fi_del_fmid(&ictx, "u", 0x7002, 0);
     fi_del_fmid(&ictx, "u", 0x7003, 0);

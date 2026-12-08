@@ -1514,12 +1514,19 @@ static char *book_displayname(struct dav_context *ctx)
 	return ctx->displayname;
 }
 
-/* The folder's state for ICS: the sync token, or every ETag when the server keeps no token. */
+/* The folder's state for ICS: the sync token, or every ETag when the server keeps no token, and how many MIDs are
+   gone: a cached Outlook syncs only a folder whose hierarchy row changed, so a deletion alone must change it too. */
 static char *folder_state(TALLOC_CTX *mem_ctx, struct dav_context *ctx)
 {
-	char	*s = talloc_asprintf(mem_ctx, "%zu %s %s %u", ctx->nitems, ctx->token ? ctx->token : "",
-				     book_displayname(ctx) ? ctx->displayname : "", local_changes(ctx->username, ctx->uri));
-	size_t	i;
+	struct UI8Array_r	*gone = talloc_zero(mem_ctx, struct UI8Array_r);
+	char			*s;
+	size_t			i;
+
+	if (!gone || indexed_gone(ctx, gone) != MAPISTORE_SUCCESS) return NULL;
+	s = talloc_asprintf(mem_ctx, "%zu %s %s %u gone %u", ctx->nitems, ctx->token ? ctx->token : "",
+			    book_displayname(ctx) ? ctx->displayname : "", local_changes(ctx->username, ctx->uri),
+			    gone->cValues);
+	talloc_free(gone);
 
 	for (i = 0; s && !ctx->token && i < ctx->nitems; i++) {
 		s = talloc_asprintf_append_buffer(s, " %s", ctx->items[i].etag);
@@ -1532,6 +1539,7 @@ static enum mapistore_error folder_properties(struct dav_folder *f, TALLOC_CTX *
 {
 	struct dav_context	*ctx = f->ctx;
 	bool			tried = false, synced = false;
+	char			*state = NULL;
 	uint16_t		i;
 
 	for (i = 0; i < count; i++) {
@@ -1549,11 +1557,12 @@ static enum mapistore_error folder_properties(struct dav_folder *f, TALLOC_CTX *
 		case PidTagContentCount:
 			if (!tried) {
 				synced = dav_context_sync(ctx) == MAPISTORE_SUCCESS;
+				state = synced ? folder_state(mem_ctx, ctx) : NULL;
 				tried = true;
 			}
 			if (synced) {
 				set(d, tags[i] == PidTagContentCount ? (void *) dav_long(mem_ctx, ctx->nitems)
-				       : dav_change_value(mem_ctx, ctx, ctx->uri, folder_state(mem_ctx, ctx), tags[i]));
+				       : dav_change_value(mem_ctx, ctx, ctx->uri, state, tags[i]));
 			}
 			break;
 		case PidTagContentUnreadCount:
