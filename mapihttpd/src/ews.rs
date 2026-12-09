@@ -40,14 +40,25 @@ pub async fn check_headers<A: Authenticator, B: Backend>(
     Ok((user, password))
 }
 
-/// Answers a GetUserAvailability whose credentials passed `check_headers`; anything else is a 400.
+/// Answers a request whose credentials passed `check_headers`: GetUserAvailability, and the calls
+/// Outlook makes around it with fixed answers; anything else is a 400.
 pub async fn handle_body<A: Authenticator, B: Backend>(
     srv: &Server<A, B>,
     req: &MapiRequest<'_>,
     user: &str,
     password: Password,
 ) -> MapiReply {
+    let leaves = leaves(req.body);
+    if let Some(body) = leaves.as_deref().and_then(fixed_reply) {
+        return MapiReply {
+            xml: true,
+            body: body.into_bytes(),
+            ..request::reply(req, 200, 0)
+        };
+    }
     let Some(q) = parse(req.body) else {
+        let op = leaves.as_deref().and_then(operation).unwrap_or("malformed");
+        eprintln!("openchange-mapihttpd: ews: unsupported request {op}");
         return request::reply(req, 400, 0);
     };
     let ical = vfreebusy(user, &q, now());
@@ -146,6 +157,59 @@ fn leaves(body: &[u8]) -> Option<Vec<(String, String)>> {
             _ => {}
         }
     }
+}
+
+const ENVELOPE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Header><h:ServerVersionInfo MajorVersion="15" MinorVersion="1" MajorBuildNumber="2507" MinorBuildNumber="0" Version="V2017_07_11" xmlns:h="http://schemas.microsoft.com/exchange/services/2006/types"/></s:Header><s:Body>"#;
+const MESSAGES: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
+
+/// The operations with a fixed answer: no room lists, no mail tips, out of office off (this server
+/// keeps no OOF state). Without them Outlook gets a 400 at each meeting it schedules.
+fn fixed_reply(leaves: &[(String, String)]) -> Option<String> {
+    let body = match operation(leaves)? {
+        "GetRoomLists" => format!(
+            r#"<m:GetRoomListsResponse ResponseClass="Success" xmlns:m="{MESSAGES}"><m:ResponseCode>NoError</m:ResponseCode><m:RoomLists/></m:GetRoomListsResponse>"#
+        ),
+        "GetServiceConfiguration" => format!(
+            r#"<m:GetServiceConfigurationResponse ResponseClass="Success" xmlns:m="{MESSAGES}"><m:ResponseCode>NoError</m:ResponseCode><m:ResponseMessages><m:ServiceConfigurationResponseMessageType ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:MailTipsConfiguration><MailTipsEnabled xmlns="{TYPES}">false</MailTipsEnabled><MaxRecipientsPerGetMailTipsRequest xmlns="{TYPES}">50</MaxRecipientsPerGetMailTipsRequest><MaxMessageSize xmlns="{TYPES}">0</MaxMessageSize><LargeAudienceThreshold xmlns="{TYPES}">25</LargeAudienceThreshold><ShowExternalRecipientCount xmlns="{TYPES}">false</ShowExternalRecipientCount><InternalDomains xmlns="{TYPES}"/><PolicyTipsEnabled xmlns="{TYPES}">false</PolicyTipsEnabled><LargeAudienceCap xmlns="{TYPES}">0</LargeAudienceCap></m:MailTipsConfiguration></m:ServiceConfigurationResponseMessageType></m:ResponseMessages></m:GetServiceConfigurationResponse>"#
+        ),
+        "GetUserOofSettingsRequest" => format!(
+            r#"<GetUserOofSettingsResponse xmlns="{MESSAGES}"><ResponseMessage ResponseClass="Success"><ResponseCode>NoError</ResponseCode></ResponseMessage><OofSettings xmlns="{TYPES}"><OofState>Disabled</OofState><ExternalAudience>None</ExternalAudience><Duration><StartTime>2000-01-01T00:00:00Z</StartTime><EndTime>2000-01-02T00:00:00Z</EndTime></Duration><InternalReply><Message/></InternalReply><ExternalReply><Message/></ExternalReply></OofSettings><AllowExternalOof>None</AllowExternalOof></GetUserOofSettingsResponse>"#
+        ),
+        // No mail tips: each recipient gets an entry with only its address (the schema's minimum).
+        "GetMailTips" => {
+            let mut tips = String::new();
+            let recipients = leaves
+                .iter()
+                .filter(|(p, _)| p == "Envelope/Body/GetMailTips/Recipients/Mailbox/EmailAddress")
+                .take(MAX_MAILBOXES);
+            for (_, address) in recipients {
+                let _ = write!(
+                    tips,
+                    r#"<m:MailTipsResponseMessageType ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:MailTips><RecipientAddress xmlns="{TYPES}"><EmailAddress>{}</EmailAddress><RoutingType>SMTP</RoutingType></RecipientAddress><PendingMailTips xmlns="{TYPES}"/></m:MailTips></m:MailTipsResponseMessageType>"#,
+                    escape(address.as_str())
+                );
+            }
+            format!(
+                r#"<m:GetMailTipsResponse ResponseClass="Success" xmlns:m="{MESSAGES}"><m:ResponseCode>NoError</m:ResponseCode><m:ResponseMessages>{tips}</m:ResponseMessages></m:GetMailTipsResponse>"#
+            )
+        }
+        _ => return None,
+    };
+    Some(format!("{ENVELOPE}{body}</s:Body></s:Envelope>\n"))
+}
+
+/// The SOAP operation: the element under Body, cut to a log-safe name.
+fn operation(leaves: &[(String, String)]) -> Option<&str> {
+    let op = leaves
+        .iter()
+        .find_map(|(p, _)| p.strip_prefix("Envelope/Body/"))?;
+    let op = op.split('/').next()?;
+    let end = op
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(op.len())
+        .min(64);
+    Some(&op[..end])
 }
 
 fn parse(body: &[u8]) -> Option<Query> {
@@ -533,9 +597,9 @@ fn response_prefixed(q: &Query, periods: Option<&[(String, Vec<Period>)]>) -> St
                 .map(|(_, p)| p.clone())
         })
         .collect();
-    let mut s = String::from(
-        r#"<?xml version="1.0" encoding="utf-8"?>
-<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Header><h:ServerVersionInfo MajorVersion="15" MinorVersion="1" MajorBuildNumber="2507" MinorBuildNumber="0" Version="V2017_07_11" xmlns:h="http://schemas.microsoft.com/exchange/services/2006/types"/></s:Header><s:Body><GetUserAvailabilityResponse xmlns="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><FreeBusyResponseArray>"#,
+    let mut s = String::from(ENVELOPE);
+    s.push_str(
+        r#"<GetUserAvailabilityResponse xmlns="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><FreeBusyResponseArray>"#,
     );
     for (mailbox, busy) in q.mailboxes.iter().zip(answer) {
         s.push_str("<FreeBusyResponse>");
@@ -742,6 +806,38 @@ mod tests {
             ..Rule::default()
         };
         assert_eq!(r.at(2026), local_time("2026-10-25T00:00:00").unwrap());
+    }
+
+    #[test]
+    fn test_fixed_replies() {
+        let ask = |op: &str| {
+            let body = format!(
+                r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><{op} xmlns="{MESSAGES}"><Mailbox/></{op}></s:Body></s:Envelope>"#
+            );
+            fixed_reply(&leaves(body.as_bytes()).unwrap())
+        };
+        assert!(ask("GetRoomLists").unwrap().contains("<m:RoomLists/>"));
+        assert!(ask("GetServiceConfiguration")
+            .unwrap()
+            .contains(">false</MailTipsEnabled>"));
+        let oof = ask("GetUserOofSettingsRequest").unwrap();
+        assert!(oof.contains("<OofState>Disabled</OofState>") && oof.ends_with("</s:Envelope>\n"));
+        assert!(leaves(oof.as_bytes()).is_some(), "well-formed");
+        assert!(
+            ask("GetUserAvailabilityRequest").is_none() && ask("GetAppMarketplaceUrl").is_none()
+        );
+        let tips = fixed_reply(
+            &leaves(
+                br#"<Envelope><Body><GetMailTips><SendingAs><EmailAddress>me@example.invalid</EmailAddress></SendingAs><Recipients><Mailbox><EmailAddress>a&amp;b@example.invalid</EmailAddress></Mailbox><Mailbox><EmailAddress>c@example.invalid</EmailAddress></Mailbox></Recipients></GetMailTips></Body></Envelope>"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tips.matches("<m:MailTipsResponseMessageType ").count(), 2);
+        assert!(tips.contains("<EmailAddress>a&amp;b@example.invalid</EmailAddress>"));
+        assert!(!tips.contains("me@example.invalid") && leaves(tips.as_bytes()).is_some());
+        let l = leaves("<Envelope><Body><GetéX/></Body></Envelope>".as_bytes()).unwrap();
+        assert_eq!(operation(&l), Some("Get"), "log-safe");
     }
 
     #[test]

@@ -795,8 +795,14 @@ What Outlook needs, found in the lab with M365 Outlook 16.0.19127:
 - NSPI gives users PidTagAddressBookHomeMessageDatabase and PidTagAddressBookObjectGuid.
 
 Acceptance (lab, Outlook cached mode): a new meeting with a second lab user shows that user busy in
-the grid at the time of an event created for them in SOGo webmail. Not served: room lists, service
-configuration and out-of-office over EWS answer 400 (Outlook goes on without them).
+the grid at the time of an event created for them in SOGo webmail. The other calls Outlook makes
+around it get fixed answers: no room lists, mail tips off (GetServiceConfiguration) and none per
+recipient (GetMailTips), out of office off (GetUserOofSettings; this server keeps no OOF state).
+Any other EWS request is a 400, logged with its operation name.
+
+After a daemon restart Outlook needs no restart: the request in flight gets "context not found" (10)
+and Outlook binds again (NSPI) or connects again (EMSMDB) by itself. A dialog open at that moment,
+such as the address book, can show "The connection to Microsoft Exchange is unavailable" once.
 ## Status on 2026-10-28
 
 The complete default native build and selected Python components now build/run with modern
