@@ -4,6 +4,7 @@ mod auth;
 mod autodiscover;
 mod davpoll;
 mod emsmdb;
+mod ews;
 mod imapwatch;
 mod nspi;
 // Request handling uses the backend from Task 5; until then only the tests use it.
@@ -138,6 +139,10 @@ async fn serve<A: Authenticator, B: Backend>(
         let rep = serve_autodiscover(&srv, base, declared, body, cap).await?;
         return Ok(to_response(&rep, t0.elapsed(), start));
     }
+    if ews::is_path(base.path) {
+        let rep = serve_ews(&srv, base, declared, body).await?;
+        return Ok(to_response(&rep, t0.elapsed(), start));
+    }
     let rep = match check_headers(&srv, &base, declared).await {
         Err(rep) => rep,
         Ok(admitted) => match Limited::new(body, MAX_BODY).collect().await {
@@ -154,6 +159,30 @@ async fn serve<A: Authenticator, B: Backend>(
         },
     };
     Ok(to_response(&rep, t0.elapsed(), start))
+}
+
+async fn serve_ews<A: Authenticator, B: Backend>(
+    srv: &Server<A, B>,
+    base: MapiRequest<'_>,
+    declared: Option<u64>,
+    body: Incoming,
+) -> Result<MapiReply, Box<dyn std::error::Error + Send + Sync>> {
+    let (user, password) = match ews::check_headers(srv, &base, declared).await {
+        Ok(found) => found,
+        Err(rep) => return Ok(rep),
+    };
+    Ok(match Limited::new(body, ews::MAX_BODY).collect().await {
+        Ok(collected) => {
+            let bytes = collected.to_bytes();
+            let req = MapiRequest {
+                body: &bytes,
+                ..base
+            };
+            ews::handle_body(srv, &req, &user, password).await
+        }
+        Err(e) if e.is::<LengthLimitError>() => request::reply(&base, 413, 0),
+        Err(e) => return Err(e),
+    })
 }
 
 async fn serve_autodiscover<A: Authenticator, B: Backend>(

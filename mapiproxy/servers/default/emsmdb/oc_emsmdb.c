@@ -236,6 +236,30 @@ uint32_t oc_emsmdb_imap_watch_params(char **host, uint16_t *port, char **master_
 	return MAPI_E_SUCCESS;
 }
 
+uint32_t oc_emsmdb_freebusy(const char *username, const char *password, const char *request, char **reply)
+{
+	static struct mapistore_context	*loader;
+	TALLOC_CTX		*tmp;
+	char			*r = NULL;
+	enum mapistore_error	ret;
+
+	if (username == NULL || password == NULL || request == NULL || reply == NULL) return MAPI_E_INVALID_PARAMETER;
+	*reply = NULL;
+	if (oc_root == NULL) return MAPI_E_NOT_INITIALIZED;
+	/* Backends load with a mapistore context: free/busy may be asked before any session made one. */
+	if (loader == NULL && (loader = mapistore_init(oc_root, oc_lp_ctx, NULL)) == NULL) return MAPI_E_NOT_INITIALIZED;
+	if ((tmp = talloc_new(NULL)) == NULL) return MAPI_E_NOT_ENOUGH_RESOURCES;
+	ret = mapistore_freebusy(tmp, username, password, request, &r);
+	if (ret == MAPISTORE_SUCCESS) *reply = strdup(r ? r : "");
+	talloc_free(tmp);
+	switch (ret) {
+	case MAPISTORE_SUCCESS:			return *reply ? MAPI_E_SUCCESS : MAPI_E_NOT_ENOUGH_RESOURCES;
+	case MAPISTORE_ERR_NOT_IMPLEMENTED:	return MAPI_E_NO_SUPPORT;
+	case MAPISTORE_ERR_DENIED:		return MAPI_E_NO_ACCESS;
+	default:				return MAPI_E_CALL_FAILED;
+	}
+}
+
 void oc_emsmdb_free(void *p)
 {
 	if (p) {

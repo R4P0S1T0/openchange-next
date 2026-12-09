@@ -72,6 +72,11 @@ pub fn handle_body<A: Authenticator, B: Backend>(
     let (user, dn, host) = (escape(user), escape(&legacy_dn), escape(&s.external_host));
     let url = |endpoint: &str| format!("https://{host}/mapi/{endpoint}/?MailboxId={guid}@{host}");
     let (emsmdb, nspi) = (url("emsmdb"), url("nspi"));
+    // The availability service (ews.rs) in an EXHTTP block, as Exchange 2019 answers MAPI/HTTP
+    // clients: Outlook's scheduling grid asks it for free/busy only when the block is there (Type as
+    // an element, with a Server); with EXCH/EXPR alone just the Room Finder does. The mapiHttp block
+    // still wins over RPC/HTTP.
+    let ews = format!("https://{host}{}", crate::ews::PATH);
     // Version 1 is the only response format, so the highest one <= any valid value.
     xml(
         req,
@@ -98,6 +103,18 @@ pub fn handle_body<A: Authenticator, B: Backend>(
      <InternalUrl>{nspi}</InternalUrl>
      <ExternalUrl>{nspi}</ExternalUrl>
     </AddressBook>
+   </Protocol>
+   <Protocol>
+    <OOFUrl>{ews}</OOFUrl>
+    <Type>EXHTTP</Type>
+    <Server>{host}</Server>
+    <SSL>On</SSL>
+    <CertPrincipalName>None</CertPrincipalName>
+    <AuthPackage>basic</AuthPackage>
+    <ServerExclusiveConnect>on</ServerExclusiveConnect>
+    <ASUrl>{ews}</ASUrl>
+    <EwsUrl>{ews}</EwsUrl>
+    <EmwsUrl>{ews}</EmwsUrl>
    </Protocol>
   </Account>
  </Response>
@@ -232,14 +249,19 @@ pub fn nickname(address: &str) -> String {
 }
 
 /// RFC 9562 version 8 UUID from SHA-256 of the lower-cased address: stable per mailbox.
-fn mailbox_guid(address: &str) -> String {
+/// The bytes are in the order the text form prints them.
+pub fn mailbox_guid_bytes(address: &str) -> [u8; 16] {
     let h = Sha256::digest(address.to_lowercase().as_bytes());
     let mut b = [0u8; 16];
     b.copy_from_slice(&h[..16]);
     b[6] = (b[6] & 0x0f) | 0x80;
     b[8] = (b[8] & 0x3f) | 0x80;
+    b
+}
+
+fn mailbox_guid(address: &str) -> String {
     let mut out = String::new();
-    for (i, x) in b.iter().enumerate() {
+    for (i, x) in mailbox_guid_bytes(address).iter().enumerate() {
         if matches!(i, 4 | 6 | 8 | 10) {
             out.push('-');
         }
@@ -326,7 +348,16 @@ mod tests {
         ] {
             assert!(text(&rep).contains(want), "{want}");
         }
-        assert!(!text(&rep).contains("EXCH") && !text(&rep).contains("EXPR"));
+        // One EXHTTP block with the web service URLs; no EXCH/EXPR (RPC/HTTP) block.
+        assert!(
+            text(&rep).contains("<Type>EXHTTP</Type>\n    <Server>mail.example.invalid</Server>")
+        );
+        assert!(
+            !text(&rep).contains("<Type>EXCH</Type>") && !text(&rep).contains("<Type>EXPR</Type>")
+        );
+        assert!(
+            text(&rep).contains("<ASUrl>https://mail.example.invalid/EWS/Exchange.asmx</ASUrl>")
+        );
         // Stable per mailbox, whatever the case of the login.
         let again = MapiRequest {
             authorization: Some("Basic QUxJQ0VAZXhhbXBsZS5pbnZhbGlkOnBhc3M="), // ALICE@example.invalid:pass

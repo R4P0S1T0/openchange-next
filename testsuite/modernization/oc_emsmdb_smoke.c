@@ -2138,6 +2138,39 @@ static int test_ffi_poll_changes(void)
     return 0;
 }
 
+/* M6 FFI: free/busy needs no session; the first backend that implements it answers, with the given credentials. */
+static char fb_seen[128];
+static enum mapistore_error fake_freebusy(TALLOC_CTX *mem, const char *user, const char *password, const char *request,
+                                          char **reply)
+{
+    snprintf(fb_seen, sizeof fb_seen, "%s:%s:%s", user, password, request);
+    if (!strcmp(request, "fail")) return MAPISTORE_ERR_CONN_REFUSED;
+    *reply = talloc_strdup(mem, "<schedule-response/>");
+    return MAPISTORE_SUCCESS;
+}
+
+static int test_ffi_freebusy(void)
+{
+    static struct mapistore_backend fake;
+    char *reply = (char *) "x";
+
+    CHECK(oc_emsmdb_freebusy(NULL, "p", "r", &reply) == MAPI_E_INVALID_PARAMETER);
+    CHECK(oc_emsmdb_freebusy("u", "p", "r", NULL) == MAPI_E_INVALID_PARAMETER);
+    CHECK(oc_emsmdb_freebusy("u", "p", "r", &reply) == MAPI_E_NO_SUPPORT && reply == NULL);
+    memset(&fake, 0, sizeof fake);
+    CHECK(mapistore_backend_init_defaults(&fake) == MAPISTORE_SUCCESS);
+    fake.backend.name = "fbfake"; fake.backend.description = "test"; fake.backend.namespace = "fbfake://";
+    fake.backend.init = fake_backend_init; fake.backend.list_contexts = no_contexts;
+    fake.backend.freebusy = fake_freebusy;
+    CHECK(mapistore_backend_register(&fake) == MAPISTORE_SUCCESS);
+    CHECK(oc_emsmdb_freebusy("alice@example.invalid", "pw", "BEGIN:VCALENDAR", &reply) == MAPI_E_SUCCESS);
+    CHECK(reply && strcmp(reply, "<schedule-response/>") == 0);
+    CHECK(strcmp(fb_seen, "alice@example.invalid:pw:BEGIN:VCALENDAR") == 0);
+    oc_emsmdb_free(reply);
+    CHECK(oc_emsmdb_freebusy("alice@example.invalid", "pw", "fail", &reply) == MAPI_E_CALL_FAILED && reply == NULL);
+    return 0;
+}
+
 /* M6: a recurring appointment's exception is an embedded message in a hidden attachment (MS-OXOCAL 2.2.10.1);
    emsmdb's FastTransfer export writes it as NewAttach props StartEmbed props EndEmbed EndAttach. */
 static int exc_marker;
@@ -2475,7 +2508,7 @@ int main(int argc, char **argv)
         test_provision_backend_takes_over_inbox() || test_provision_fallback_after_native() || test_provision_store_down_keeps_folders() ||
         test_provision_backend_takes_over_drafts() || test_outbox_taken_over() ||
         test_fai_in_backend_root_kept_in_openchangedb() || test_unread_count_from_backend() || test_native_message_without_freebusy_subject_opens() ||
-        test_connect_fails_closed() || test_connect_passes_credentials() || test_execute() || test_fid_for_mailbox_utf7() || test_ffi_folder_changed() || test_ffi_poll_changes() || test_notify_new_top_level_mailbox() ||
+        test_connect_fails_closed() || test_connect_passes_credentials() || test_execute() || test_fid_for_mailbox_utf7() || test_ffi_folder_changed() || test_ffi_poll_changes() || test_ffi_freebusy() || test_notify_new_top_level_mailbox() ||
         test_fasttransfer_exception_attachment() || test_move_across_stores_copies_then_deletes() ||
         test_ffi_watch_params(argv[1])) return 1;  /* last: it leaves mapistore:imap_* options set */
     talloc_free(oc_root);

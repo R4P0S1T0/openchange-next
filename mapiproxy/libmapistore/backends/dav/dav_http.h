@@ -64,5 +64,7 @@ enum mapistore_error dav_rename_book(struct dav_http *, const char *href, const 
 /* The user's own addresses from the principal's calendar-user-address-set; any failure gives success with *n = 0. */
 enum mapistore_error dav_user_addresses(struct dav_http *, TALLOC_CTX *, char ***addrs, size_t *n);
 enum mapistore_error dav_delete_book(struct dav_http *, const char *href);
+/* POST a VFREEBUSY request to the user's scheduling outbox; *reply is the schedule-response body. */
+enum mapistore_error dav_freebusy(struct dav_http *, TALLOC_CTX *, const char *request, char **reply);
 
 #endif /* ! __DAV_HTTP_H__ */

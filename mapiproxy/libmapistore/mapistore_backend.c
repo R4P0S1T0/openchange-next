@@ -367,6 +367,23 @@ enum mapistore_error mapistore_backend_forget_credentials(const char *username)
 	return retval;
 }
 
+/* The first backend that answers free/busy; NOT_IMPLEMENTED when none does. */
+enum mapistore_error mapistore_backend_freebusy(TALLOC_CTX *mem_ctx, const char *username, const char *password,
+						const char *request, char **reply)
+{
+	enum mapistore_error	ret = MAPISTORE_ERR_NOT_IMPLEMENTED, r;
+	int			i;
+
+	MAPISTORE_RETVAL_IF(!username || !password || !request || !reply, MAPISTORE_ERR_INVALID_PARAMETER, NULL);
+	*reply = NULL;
+	for (i = 0; i < num_backends; i++) {
+		r = backends[i].backend->backend.freebusy(mem_ctx, username, password, request, reply);
+		if (r == MAPISTORE_SUCCESS) return r;
+		if (r != MAPISTORE_ERR_NOT_IMPLEMENTED) ret = r;
+	}
+	return ret;
+}
+
 /* Every backend's changes for the session, in backend order; a failing backend is skipped (its changes wait for
    the next poll) so the others are still reported. */
 enum mapistore_error mapistore_backend_poll_changes(struct mapistore_connection_info *conn_info, TALLOC_CTX *mem_ctx,

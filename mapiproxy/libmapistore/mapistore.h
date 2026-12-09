@@ -205,6 +205,9 @@ struct mapistore_backend {
 		enum mapistore_error	(*forget_credentials)(const char *);
 		/* Per session (conn_info): the changes since that session's previous call; the first call only learns the state. */
 		enum mapistore_error	(*poll_changes)(struct mapistore_connection_info *, TALLOC_CTX *, struct mapistore_change **, size_t *);
+		/* RFC 6638 free/busy: POST the VFREEBUSY request (iCalendar) to the user's scheduling outbox as the user
+		   (name, verified password); *reply (in mem_ctx) is the schedule-response body. */
+		enum mapistore_error	(*freebusy)(TALLOC_CTX *, const char *, const char *, const char *, char **);
 	} backend;
 
 	/** context operations */
@@ -361,6 +364,7 @@ const char *mapistore_errstr(enum mapistore_error);
 enum mapistore_error mapistore_list_contexts_for_user(struct mapistore_context *, const char *, TALLOC_CTX *, struct mapistore_contexts_list **);
 enum mapistore_error mapistore_set_credentials(struct mapistore_context *, const char *, const char *);
 enum mapistore_error mapistore_forget_credentials(struct mapistore_context *, const char *);
+enum mapistore_error mapistore_freebusy(TALLOC_CTX *, const char *, const char *, const char *, char **);
 enum mapistore_error mapistore_poll_changes(struct mapistore_context *, const char *, TALLOC_CTX *, struct mapistore_change **, size_t *);
 enum mapistore_error mapistore_create_root_folder(const char *, enum mapistore_context_role, uint64_t, const char *, TALLOC_CTX *, char **);
 

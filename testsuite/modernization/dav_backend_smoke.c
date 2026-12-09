@@ -836,6 +836,26 @@ static int test_http_user_addresses(void)
     return 0;
 }
 
+static int test_http_freebusy(void)
+{
+    struct dav_http *h;
+    char *reply;
+
+    CHECK(!fake_start_mode("--caldav", "/dav/u/Calendar/"));
+    h = client("p");
+    CHECK(dav_freebusy(h, root, "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\n"
+                       "ATTENDEE:mailto:ana@example.com\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n",
+                       &reply) == MAPISTORE_SUCCESS);
+    CHECK(strstr(reply, "<C:recipient>mailto:ana@example.com</C:recipient>") != NULL);
+    CHECK(strstr(reply, "FREEBUSY:20261209T120000Z/20261209T130000Z") != NULL);
+    CHECK(dav_freebusy(h, root, "not a calendar", &reply) == MAPISTORE_ERR_INVALID_DATA && reply == NULL);
+    CHECK(!ctl("noprincipal"));
+    CHECK(dav_freebusy(h, root, "BEGIN:VFREEBUSY", &reply) == MAPISTORE_ERR_NOT_FOUND);
+    talloc_free(h);
+    fake_stop();
+    return 0;
+}
+
 static int test_http_sync_incremental(void)
 {
     struct dav_http *h;
@@ -5787,7 +5807,7 @@ int main(int argc, char **argv)
         || test_vcard_trailing_data_rejected() || test_map_contact_full() || test_map_props_to_fields_roundtrip()
         || test_field_set_no_line_injection() || test_map_list_members() || test_map_list_empty() || test_photo_cap()
         || test_http_list_books() || test_http_list_calendars() || test_http_mkcalendar()
-        || test_http_calendar_multiget() || test_http_calendar_sync_token() || test_http_user_addresses() || test_http_sync_incremental() || test_http_sync_invalid_token_full()
+        || test_http_calendar_multiget() || test_http_calendar_sync_token() || test_http_user_addresses() || test_http_freebusy() || test_http_sync_incremental() || test_http_sync_invalid_token_full()
         || test_http_put_if_match_412() || test_http_put_if_none_match_exists() || test_http_sogo_fixtures() || test_href_norm()
         || test_http_hrefs_under_book() || test_http_401_denied()
         || test_http_timeout_conn_refused() || test_fpstore_memory() || test_list_contexts_books()
