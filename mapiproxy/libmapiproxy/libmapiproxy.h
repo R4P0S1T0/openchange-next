@@ -256,10 +256,12 @@ enum MAPISTATUS openchangedb_message_create(TALLOC_CTX *, struct openchangedb_co
 enum MAPISTATUS openchangedb_message_save(struct openchangedb_context *, void *, uint8_t);
 enum MAPISTATUS openchangedb_message_delete(struct openchangedb_context *, const char *, uint64_t, uint64_t);
 enum MAPISTATUS openchangedb_message_get_property(TALLOC_CTX *, struct openchangedb_context *, void *, uint32_t, void **);
+enum MAPISTATUS openchangedb_message_get_proptags(TALLOC_CTX *, struct openchangedb_context *, void *, struct SPropTagArray **);
 enum MAPISTATUS openchangedb_message_set_properties(TALLOC_CTX *, struct openchangedb_context *, void *, struct SRow *);
 
 /* definitions from auto-generated openchangedb_property.c */
 const char *openchangedb_property_get_attribute(uint32_t);
+uint32_t openchangedb_property_get_tag(const char *);
 
 /* definitions from mapi_handles.c */
 struct mapi_handles_context *mapi_handles_init(TALLOC_CTX *);

@@ -784,11 +784,33 @@ static void oxcfxics_push_messageChange_attachments(struct emsmdbp_context *emsm
 	talloc_free(table_object);
 }
 
+/* What ICS sends of an openchangedb message: the synchronization's properties (the fixed header ones first)
+   and the message's own; its table only lists a folder's.
+   shortcut: the properties RopSynchronizationConfigure excluded are not filtered out of the message's own. */
+static struct SPropTagArray *oxcfxics_native_properties(TALLOC_CTX *mem_ctx, struct emsmdbp_context *emsmdbp_ctx,
+							struct SPropTagArray *properties, struct emsmdbp_object *message)
+{
+	struct SPropTagArray	*own = NULL, *all;
+	uint32_t		i, j;
+
+	if (openchangedb_message_get_proptags(mem_ctx, emsmdbp_ctx->oc_ctx, message->backend_object, &own) != MAPI_E_SUCCESS ||
+	    !(all = talloc_zero(mem_ctx, struct SPropTagArray)) ||
+	    !(all->aulPropTag = talloc_memdup(all, properties->aulPropTag, properties->cValues * sizeof (enum MAPITAGS)))) {
+		return properties;
+	}
+	all->cValues = properties->cValues;
+	for (i = 0; i < own->cValues; i++) {
+		for (j = 0; j < all->cValues && (all->aulPropTag[j] >> 16) != (own->aulPropTag[i] >> 16); j++);
+		if (j == all->cValues) SPropTagArray_add(all, all, own->aulPropTag[i]);
+	}
+	return all;
+}
+
 static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, struct emsmdbp_object_synccontext *synccontext, const char *owner, struct oxcfxics_sync_data *sync_data, struct emsmdbp_object *folder_object)
 {
 	TALLOC_CTX			*mem_ctx, *msg_ctx;
 	bool				folder_is_mapistore, changed_prop_index = false;
-	bool				end_of_table = false;
+	bool				end_of_table = false, native;
 	struct emsmdbp_object		*table_object, *message_object;
 	uint32_t			i;
 	enum MAPISTATUS			*retvals, *header_retvals, retval_msg_class = MAPI_E_NOT_FOUND;
@@ -872,37 +894,38 @@ static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, str
 			}
 
 			mapistore_table_get_row_count(emsmdbp_ctx->mstore_ctx, contextID, table_object->backend_object, MAPISTORE_PREFILTERED_QUERY, &table_object->object.table->denominator);
-			synccontext->total_objects += table_object->object.table->denominator;
+		}
+		/* an openchangedb table (FAI kept in openchangedb, an openchangedb folder) counted its rows when opened */
+		synccontext->total_objects += table_object->object.table->denominator;
 
-			OC_DEBUG(5, "push_messageChange: %d objects in table\n", table_object->object.table->denominator);
+		OC_DEBUG(5, "push_messageChange: %d objects in table\n", table_object->object.table->denominator);
 
-			/* fetch maching mids */
-			message_sync_data->mids = talloc_zero_array(message_sync_data, uint64_t, table_object->object.table->denominator);
-			if (!message_sync_data->mids) {
-				OC_DEBUG(1, "Error allocating mid array");
-				goto end;
-			}
-			message_sync_data->cns = talloc_zero_array(message_sync_data, uint64_t,
-								   table_object->object.table->denominator);
-			if (!message_sync_data->cns) {
-				OC_DEBUG(1, "Error allocating change number array");
-				goto end;
-			}
+		/* fetch maching mids */
+		message_sync_data->mids = talloc_zero_array(message_sync_data, uint64_t, table_object->object.table->denominator);
+		if (!message_sync_data->mids) {
+			OC_DEBUG(1, "Error allocating mid array");
+			goto end;
+		}
+		message_sync_data->cns = talloc_zero_array(message_sync_data, uint64_t,
+							   table_object->object.table->denominator);
+		if (!message_sync_data->cns) {
+			OC_DEBUG(1, "Error allocating change number array");
+			goto end;
+		}
 
-			for (i = 0; i < table_object->object.table->denominator; i++) {
-				data_pointers = emsmdbp_object_table_get_row_props(mem_ctx, emsmdbp_ctx, table_object, i, MAPISTORE_PREFILTERED_QUERY, &retvals);
-				if (data_pointers) {
-					if (retvals[0] == MAPI_E_SUCCESS) {
-						message_sync_data->mids[message_sync_data->max] = *(uint64_t *) data_pointers[0];
-						if (retvals[1] == MAPI_E_SUCCESS) {
-							message_sync_data->cns[message_sync_data->max] = *(uint64_t *) data_pointers[1];
-						} else {
-							OC_DEBUG(5, "Unable to get change number for mid: %" PRIx64,
-								 *(uint64_t *) data_pointers[0]);
-							message_sync_data->cns[message_sync_data->max] = 0;
-						}
-						message_sync_data->max++;
+		for (i = 0; i < table_object->object.table->denominator; i++) {
+			data_pointers = emsmdbp_object_table_get_row_props(mem_ctx, emsmdbp_ctx, table_object, i, MAPISTORE_PREFILTERED_QUERY, &retvals);
+			if (data_pointers) {
+				if (retvals[0] == MAPI_E_SUCCESS) {
+					message_sync_data->mids[message_sync_data->max] = *(uint64_t *) data_pointers[0];
+					if (retvals[1] == MAPI_E_SUCCESS) {
+						message_sync_data->cns[message_sync_data->max] = *(uint64_t *) data_pointers[1];
+					} else {
+						OC_DEBUG(5, "Unable to get change number for mid: %" PRIx64,
+							 *(uint64_t *) data_pointers[0]);
+						message_sync_data->cns[message_sync_data->max] = 0;
 					}
+					message_sync_data->max++;
 				}
 			}
 		}
@@ -911,6 +934,7 @@ static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, str
 	}
 
 	folder_is_mapistore = emsmdbp_is_mapistore(folder_object);
+	native = !folder_is_mapistore || (sync_data->table_type == MAPISTORE_FAI_TABLE && emsmdbp_fai_is_native(folder_object));
 	if (folder_is_mapistore) {
 		contextID = emsmdbp_get_contextID(folder_object);
 	}
@@ -935,7 +959,7 @@ static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, str
 		emsmdbp_replid_to_guid(emsmdbp_ctx, owner, eid & 0xffff, &replica_guid);
 		RAWIDSET_push_guid_glob(sync_data->eid_set, &replica_guid, (eid >> 16) & 0x0000ffffffffffff);
 
-		if (folder_is_mapistore && message_sync_data->cns[message_sync_data->count] != 0) {
+		if (message_sync_data->cns[message_sync_data->count] != 0) {
 			cn = ((message_sync_data->cns[message_sync_data->count] >> 16) & 0x0000ffffffffffff);
 			if (IDSET_includes_guid_glob(original_cnset_seen, &sync_data->replica_guid, cn)) {
 				synccontext->skipped_objects++;
@@ -944,7 +968,7 @@ static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, str
 			}
 		}
 
-		if (folder_is_mapistore && (message_sync_data->count % message_preload_interval) == 0) {
+		if (folder_is_mapistore && !native && (message_sync_data->count % message_preload_interval) == 0) {
 			preload_mids.lpui8 = message_sync_data->mids + message_sync_data->count;
 			if ((message_sync_data->count + message_preload_interval) < message_sync_data->max) {
 				preload_mids.cValues = message_preload_interval;
@@ -960,6 +984,16 @@ static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, str
 			goto end_row;
 		}
 
+		if (native) {
+			/* saved before openchangedb messages got a change number: give it one now */
+			if (message_sync_data->cns[message_sync_data->count] == 0 &&
+			    (emsmdbp_native_message_stamp(emsmdbp_ctx, message_object->backend_object) != MAPI_E_SUCCESS ||
+			     openchangedb_message_save(emsmdbp_ctx->oc_ctx, message_object->backend_object, 0) != MAPI_E_SUCCESS)) {
+				OC_DEBUG(5, "message '%.16"PRIx64"' got no change number, skipped\n", eid);
+				goto end_row;
+			}
+			msg_properties = oxcfxics_native_properties(msg_ctx, emsmdbp_ctx, properties, message_object);
+		}
 		data_pointers = emsmdbp_object_get_properties(msg_ctx, emsmdbp_ctx, message_object, msg_properties, &retvals);
 		if (!data_pointers) {
 			OC_DEBUG(5, "message '%.16"PRIx64"' returned no value, skipped\n", eid);
@@ -1054,12 +1088,13 @@ static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, str
 
 		/* change key */
 		/* bin_data = oxcfxics_make_gid(header_data_pointers, &sync_data->replica_guid, cn); */
-		if (retvals[msg_prop_index.change_key]) {
+		if (retvals[msg_prop_index.change_key] && !native) {
 			OC_DEBUG(5, "mandatory property PidTagChangeKey not returned for message\n");
 			abort();
 		}
 		query_props.aulPropTag[i] = PidTagChangeKey;
-		bin_data = data_pointers[msg_prop_index.change_key];
+		/* openchangedb keeps no change key: the server's XID of the change */
+		bin_data = native ? oxcfxics_make_gid(header_data_pointers, &sync_data->replica_guid, cn) : data_pointers[msg_prop_index.change_key];
 		header_data_pointers[i] = bin_data;
 		i++;
 
@@ -1075,6 +1110,15 @@ static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, str
 			memcpy(predecessors_data.lpb + 1, bin_data->lpb, bin_data->cb);
 			header_data_pointers[i] = &predecessors_data;
 		}
+		else if (native) {
+			/* the list Outlook uploaded, with this change: its own changes are in it, so no conflict */
+			struct Binary_r xid = { .cb = bin_data->cb + 1 }, *pcl;
+			xid.lpb = talloc_array(header_data_pointers, uint8_t, xid.cb);
+			xid.lpb[0] = bin_data->cb & 0xff;
+			memcpy(xid.lpb + 1, bin_data->lpb, bin_data->cb);
+			pcl = mapistore_pcl_with(header_data_pointers, data_pointers[msg_prop_index.predecessor_change_list], &xid);
+			header_data_pointers[i] = pcl ? pcl : talloc_memdup(header_data_pointers, &xid, sizeof xid);
+		}
 		else {
 			bin_data = data_pointers[msg_prop_index.predecessor_change_list];
 			header_data_pointers[i] = bin_data;
@@ -1085,6 +1129,7 @@ static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, str
 		query_props.aulPropTag[i] = PidTagAssociated;
 		if (retvals[msg_prop_index.associated]) {
 			header_data_pointers[i] = talloc_zero(header_data_pointers, uint8_t);
+			*(uint8_t *) header_data_pointers[i] = sync_data->table_type == MAPISTORE_FAI_TABLE;
 		}
 		else {
 			header_data_pointers[i] = data_pointers[msg_prop_index.associated];
@@ -1102,7 +1147,7 @@ static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, str
 		if (synccontext->request.request_message_size) {
 			query_props.aulPropTag[i] = PidTagMessageSize;
 			header_data_pointers[i] = data_pointers[msg_prop_index.message_size];
-			if (retvals[msg_prop_index.parent_fid]) {
+			if (retvals[msg_prop_index.message_size]) {
 				header_data_pointers[i] = talloc_zero(header_data_pointers, uint32_t);
 			}
 			else {
@@ -1189,6 +1234,17 @@ static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, str
 					RAWIDSET_push_guid_glob(sync_data->cnset_seen, &sync_data->replica_guid, (cn >> 16) & 0x0000ffffffffffff);
 				}
 			}
+		}
+		if (native) {
+			/* openchangedb messages deleted since (emsmdbp_native_messages_gone) that the client still has */
+			deleted_eids = emsmdbp_native_messages_gone(mem_ctx, emsmdbp_ctx, folder_object->object.folder->folderID);
+			for (i = 0; deleted_eids && i < deleted_eids->cValues; i++) {
+				if (IDSET_includes_guid_glob(synccontext->idset_given, &sync_data->replica_guid, (deleted_eids->lpui8[i] >> 16) & 0x0000ffffffffffff)) {
+					RAWIDSET_push_guid_glob(sync_data->deleted_eid_set, &sync_data->replica_guid, (deleted_eids->lpui8[i] >> 16) & 0x0000ffffffffffff);
+				}
+			}
+		}
+		if (folder_is_mapistore) {
 			preload_mids.cValues = 0;
 			mapistore_folder_preload_message_bodies(emsmdbp_ctx->mstore_ctx, contextID, folder_object->backend_object, mstore_type, &preload_mids);
 		}
@@ -2750,12 +2806,6 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSyncImportDeletes(TALLOC_CTX *mem_ctx,
 		}
 	}
 	else {
-		if (!emsmdbp_is_mapistore(synccontext_object)) {
-			OC_DEBUG(5, "  no message deletes on non-mapistore store\n");
-			mapi_repl->error_code = MAPI_E_INVALID_OBJECT;
-			goto end;
-		}
-
 		contextID = emsmdbp_get_contextID(synccontext_object);
 
 		for (i = 0; i < object_array->cValues; i++) {
@@ -2769,6 +2819,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSyncImportDeletes(TALLOC_CTX *mem_ctx,
 					continue;
 				}
 				object_ids[i] = objectID;
+				if (!emsmdbp_is_mapistore(synccontext_object)) continue;	/* openchangedb: recorded by the delete */
 				ret = mapistore_indexing_record_del_mid(emsmdbp_ctx->mstore_ctx, contextID, owner, objectID, delete_type);
 				if (ret != MAPISTORE_SUCCESS) {
 					OC_DEBUG(5, "message deletion of index record failed for fmid: 0x%.16"PRIx64"\n", objectID);

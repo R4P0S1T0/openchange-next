@@ -158,6 +158,24 @@ enum MAPISTATUS openchangedb_message_get_property(TALLOC_CTX *mem_ctx,
 }
 
 /**
+   \details The property tags an openchangedb message holds (what ICS sends of it)
+
+   \return MAPI_E_SUCCESS on success, MAPI_E_NO_SUPPORT when the backend cannot list them
+ */
+_PUBLIC_
+enum MAPISTATUS openchangedb_message_get_proptags(TALLOC_CTX *mem_ctx,
+						  struct openchangedb_context *oc_ctx,
+						  void *message_object,
+						  struct SPropTagArray **tagsp)
+{
+	OPENCHANGE_RETVAL_IF(!oc_ctx, MAPI_E_NOT_INITIALIZED, NULL);
+	OPENCHANGE_RETVAL_IF(!message_object || !tagsp, MAPI_E_NOT_INITIALIZED, NULL);
+	OPENCHANGE_RETVAL_IF(!oc_ctx->message_get_proptags, MAPI_E_NO_SUPPORT, NULL);
+
+	return oc_ctx->message_get_proptags(mem_ctx, oc_ctx, message_object, tagsp);
+}
+
+/**
    \details Set a list of properties on a message
 
    \param mem_ctx pointer to the memory context

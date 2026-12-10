@@ -748,6 +748,11 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
     uint64_t fid, mid;
     void *data;
 
+    /* openchangedb's attribute names back to tags */
+    CHECK(openchangedb_property_get_tag("Unknown7ff10102") == 0x7FF10102);
+    CHECK(openchangedb_property_get_tag("PidTagChangeNumber") == PidTagChangeNumber);
+    CHECK(openchangedb_property_get_tag("PidTagSubject") == PR_SUBJECT_UNICODE && !openchangedb_property_get_tag("Nonsense"));
+
     memset(&fake, 0, sizeof fake);
     CHECK(mapistore_backend_init_defaults(&fake) == MAPISTORE_SUCCESS);
     fake.backend.name = "faifake"; fake.backend.description = "test"; fake.backend.namespace = "faifake://";
@@ -801,6 +806,21 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
         CHECK(openchangedb_message_open(session, session->ctx->oc_ctx, "alice@example.invalid", mid, fid, &reopened, NULL) == MAPI_E_SUCCESS);
         CHECK(openchangedb_message_get_property(session, session->ctx->oc_ctx, reopened, PidTagRwRulesStream, &saved) == MAPI_E_SUCCESS);
         CHECK(((struct Binary_r *) saved)->cb == sizeof rules_blob && memcmp(((struct Binary_r *) saved)->lpb, rules_blob, sizeof rules_blob) == 0);
+        /* saved with a change number, so ICS sends it to the user's other clients */
+        CHECK(openchangedb_message_get_property(session, session->ctx->oc_ctx, reopened, PidTagChangeNumber, &saved) == MAPI_E_SUCCESS &&
+              *(uint64_t *) saved != 0);
+        /* and ICS learns its properties from openchangedb (the FAI table only lists a folder's) */
+        {
+            struct SPropTagArray *own = NULL;
+            uint32_t k;
+            bool rules = false, cls = false;
+            CHECK(openchangedb_message_get_proptags(session, session->ctx->oc_ctx, reopened, &own) == MAPI_E_SUCCESS);
+            for (k = 0; k < own->cValues; k++) {
+                rules |= own->aulPropTag[k] == PidTagRwRulesStream;
+                cls |= own->aulPropTag[k] == PR_MESSAGE_CLASS_UNICODE;
+            }
+            CHECK(rules && cls);
+        }
     }
 
     /* Outlook's other order: it releases the stream (RopRelease) before it saves the message. */
@@ -959,6 +979,42 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
         req.u.mapi_GetContentsTable.handle_idx = 1; req.u.mapi_GetContentsTable.TableFlags = TableFlags_Associated;
         CHECK(EcDoRpc_RopGetContentsTable(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
         CHECK(repl.error_code == MAPI_E_SUCCESS && repl.u.mapi_GetContentsTable.RowCount == 0);
+        /* recorded, so ICS tells the user's other clients */
+        {
+            struct UI8Array_r *gone = emsmdbp_native_messages_gone(session, session->ctx, fid);
+            CHECK(gone && gone->cValues == 2 && gone->lpui8[0] == mid && gone->lpui8[1] == mid2);
+        }
+    }
+    /* A message of an openchangedb folder deletes too (it answered MAPI_E_NO_SUPPORT) */
+    {
+        struct emsmdbp_object *ipm_folder;
+        struct mapi_handles *ih;
+        uint32_t h4[3];
+        uint64_t ipm, nmid;
+        struct UI8Array_r *gone;
+        CHECK(openchangedb_get_SystemFolderID(session->ctx->oc_ctx, "alice@example.invalid", EMSMDBP_TOP_INFORMATION_STORE, &ipm) == MAPI_E_SUCCESS);
+        CHECK(mapi_handles_add(session->ctx->handles_ctx, 0, &ih) == MAPI_E_SUCCESS);
+        CHECK(emsmdbp_object_open_folder(ih, session->ctx, mailbox, ipm, &ipm_folder) == MAPISTORE_SUCCESS);
+        CHECK(!emsmdbp_is_mapistore(ipm_folder) && mapi_handles_set_private_data(ih, ipm_folder) == MAPI_E_SUCCESS);
+        h4[0] = ih->handle; h4[1] = h4[2] = 0xFFFFFFFF;
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_CreateMessage; req.u.mapi_CreateMessage.handle_idx = 1;
+        req.u.mapi_CreateMessage.CodePageId = 0x4e4; req.u.mapi_CreateMessage.FolderId = ipm;
+        CHECK(EcDoRpc_RopCreateMessage(session, session->ctx, &req, &repl, h4, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        nmid = repl.u.mapi_CreateMessage.MessageId.MessageId;
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_SaveChangesMessage; req.u.mapi_SaveChangesMessage.handle_idx = 1;
+        req.u.mapi_SaveChangesMessage.SaveFlags = KeepOpenReadWrite;
+        h4[0] = h4[1];
+        CHECK(EcDoRpc_RopSaveChangesMessage(session, session->ctx, &req, &repl, h4, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        h4[0] = ih->handle;
+        req.opnum = op_MAPI_DeleteMessages;
+        req.u.mapi_DeleteMessages.cn_ids = 1;
+        req.u.mapi_DeleteMessages.message_ids = &nmid;
+        CHECK(EcDoRpc_RopDeleteMessages(session, session->ctx, &req, &repl, h4, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        gone = emsmdbp_native_messages_gone(session, session->ctx, ipm);
+        CHECK(gone && gone->cValues == 1 && gone->lpui8[0] == nmid);
     }
     /* SortTable on the native FAI table: openchangedb never applied it. Outlook walks its configuration messages
        in class order from FindRow(class > "IPM.Configuration.") and made a new one per start without (lab). */

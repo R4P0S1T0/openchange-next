@@ -594,6 +594,25 @@ static const char *_openchangedb_property_get_string_attribute(uint32_t proptag)
 	return NULL;
 }
 
+/* The tag an attribute name stands for: a known PidTag name, or "Unknown%.8x"; 0 when neither. A string is
+   PT_UNICODE (both string types share one name). */
+_PUBLIC_ uint32_t openchangedb_property_get_tag(const char *attr)
+{
+	unsigned int	tag;
+	uint32_t	i;
+	char		end;
+
+	if (!attr) return 0;
+	if (sscanf(attr, "Unknown%8x%c", &tag, &end) == 1) return tag;
+	for (i = 0; pidtags[i].pidtag; i++) {
+		if (strcmp(pidtags[i].pidtag, attr) == 0) {
+			tag = pidtags[i].proptag;
+			return (tag & 0x0FFF) == PT_STRING8 ? (tag & 0xFFFF0000) | PT_UNICODE : tag;
+		}
+	}
+	return 0;
+}
+
 _PUBLIC_ const char *openchangedb_property_get_attribute(uint32_t proptag)
 {
 	uint32_t i;

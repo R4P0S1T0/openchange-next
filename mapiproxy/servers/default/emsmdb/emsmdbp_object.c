@@ -148,18 +148,98 @@ uint32_t emsmdbp_table_row_position(struct emsmdbp_object_table *table, uint32_t
 }
 
 /**
-   \details Delete a message of a backend folder; one the backend does not know may be a FAI
-   message of its root folder (emsmdbp_fai_is_native), deleted from openchangedb.
+   \details A new change on an openchangedb message, as each folder change gets one: ICS sends the
+   message to the user's other clients when its change number is not in their state.
+ */
+enum MAPISTATUS emsmdbp_native_message_stamp(struct emsmdbp_context *emsmdbp_ctx, void *message)
+{
+	struct SPropValue	p[2];
+	struct SRow		row = { .cValues = 2, .lpProps = p };
+	uint64_t		cn;
+	NTTIME			nt;
+	enum MAPISTATUS		retval;
+
+	retval = openchangedb_get_new_changeNumber(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, &cn);
+	if (retval != MAPI_E_SUCCESS) return retval;
+	unix_to_nt_time(&nt, time(NULL));
+	p[0].ulPropTag = PidTagChangeNumber;
+	p[0].value.d = cn;
+	p[1].ulPropTag = PidTagLastModificationTime;
+	p[1].value.ft.dwLowDateTime = nt & 0xffffffff;
+	p[1].value.ft.dwHighDateTime = nt >> 32;
+	return openchangedb_message_set_properties(message, emsmdbp_ctx->oc_ctx, message, &row);
+}
+
+/* The IDs of a folder's deleted openchangedb messages (8 bytes each, little-endian, newest last), so ICS
+   reports the deletion to the other clients; openchangedb keeps no other trace of them.
+   shortcut: the last EMSMDBP_NATIVE_GONE_MAX only; a client offline for longer keeps older ones. */
+static void emsmdbp_native_message_gone(struct emsmdbp_context *emsmdbp_ctx, uint64_t fid, uint64_t mid)
+{
+	TALLOC_CTX		*mem_ctx = talloc_new(NULL);
+	struct SPropValue	p;
+	struct SRow		row = { .cValues = 1, .lpProps = &p };
+	struct Binary_r		*old = NULL;
+	void			*v = NULL;
+	uint32_t		keep = 0, i;
+
+	if (!mem_ctx) return;
+	if (openchangedb_get_folder_property(mem_ctx, emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, EMSMDBP_NATIVE_GONE, fid, &v)
+	    == MAPI_E_SUCCESS && v) {
+		old = v;
+		keep = old->cb / 8 < EMSMDBP_NATIVE_GONE_MAX ? old->cb / 8 : EMSMDBP_NATIVE_GONE_MAX - 1;
+	}
+	p.ulPropTag = EMSMDBP_NATIVE_GONE;
+	p.value.bin.cb = (keep + 1) * 8;
+	p.value.bin.lpb = talloc_array(mem_ctx, uint8_t, p.value.bin.cb);
+	if (p.value.bin.lpb) {
+		if (keep) memcpy(p.value.bin.lpb, old->lpb + (old->cb / 8 - keep) * 8, keep * 8);
+		for (i = 0; i < 8; i++) p.value.bin.lpb[keep * 8 + i] = (mid >> (8 * i)) & 0xff;
+		openchangedb_set_folder_properties(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, fid, &row);
+	}
+	talloc_free(mem_ctx);
+}
+
+/* The deleted openchangedb messages of a folder (emsmdbp_native_message_gone); NULL when none. */
+struct UI8Array_r *emsmdbp_native_messages_gone(TALLOC_CTX *mem_ctx, struct emsmdbp_context *emsmdbp_ctx, uint64_t fid)
+{
+	struct UI8Array_r	*ids;
+	struct Binary_r		*b;
+	void			*v = NULL;
+	uint32_t		i, k;
+
+	if (openchangedb_get_folder_property(mem_ctx, emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, EMSMDBP_NATIVE_GONE, fid, &v)
+	    != MAPI_E_SUCCESS || !(b = v) || b->cb < 8) {
+		return NULL;
+	}
+	ids = talloc_zero(mem_ctx, struct UI8Array_r);
+	if (!ids || !(ids->lpui8 = talloc_zero_array(ids, uint64_t, b->cb / 8))) return NULL;
+	for (i = 0; i < b->cb / 8; i++) {
+		for (k = 0; k < 8; k++) ids->lpui8[i] |= (uint64_t) b->lpb[i * 8 + k] << (8 * k);
+	}
+	ids->cValues = b->cb / 8;
+	return ids;
+}
+
+/**
+   \details Delete a message of a folder. One a backend folder does not know may be a FAI message of
+   its root folder (emsmdbp_fai_is_native); those and the messages of openchangedb folders are
+   deleted from openchangedb, and recorded for ICS.
  */
 enum mapistore_error emsmdbp_folder_delete_message(struct emsmdbp_context *emsmdbp_ctx, struct emsmdbp_object *folder,
 						   uint64_t mid, uint8_t flags)
 {
 	enum mapistore_error ret;
 
-	ret = mapistore_folder_delete_message(emsmdbp_ctx->mstore_ctx, emsmdbp_get_contextID(folder), folder->backend_object, mid, flags);
-	if (ret == MAPISTORE_ERR_NOT_FOUND && emsmdbp_fai_is_native(folder)) {
-		ret = mapi_error_to_mapistore(openchangedb_message_delete(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username,
-									  folder->object.folder->folderID, mid));
+	if (emsmdbp_is_mapistore(folder)) {
+		ret = mapistore_folder_delete_message(emsmdbp_ctx->mstore_ctx, emsmdbp_get_contextID(folder), folder->backend_object, mid, flags);
+		if (ret != MAPISTORE_ERR_NOT_FOUND || !emsmdbp_fai_is_native(folder)) {
+			return ret;
+		}
+	}
+	ret = mapi_error_to_mapistore(openchangedb_message_delete(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username,
+								  folder->object.folder->folderID, mid));
+	if (ret == MAPISTORE_SUCCESS) {
+		emsmdbp_native_message_gone(emsmdbp_ctx, folder->object.folder->folderID, mid);
 	}
 	return ret;
 }

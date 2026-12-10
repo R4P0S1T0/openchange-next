@@ -829,6 +829,15 @@ static enum MAPISTATUS message_get_property(TALLOC_CTX *mem_ctx,
 	return retval;
 }
 
+static enum MAPISTATUS message_get_proptags(TALLOC_CTX *mem_ctx, struct openchangedb_context *self, void *message_object,
+					   struct SPropTagArray **tagsp)
+{
+	struct ocdb_logger_data *priv_data = _ocdb_logger_data_get(self);
+
+	if (!priv_data->backend->message_get_proptags) return MAPI_E_NO_SUPPORT;
+	return priv_data->backend->message_get_proptags(mem_ctx, priv_data->backend, message_object, tagsp);
+}
+
 static enum MAPISTATUS message_set_properties(TALLOC_CTX *mem_ctx,
 					      struct openchangedb_context *self,
 					      void *message_object,
@@ -915,6 +924,7 @@ _PUBLIC_ enum MAPISTATUS openchangedb_logger_initialize(TALLOC_CTX *mem_ctx,
 	oc_ctx->message_delete = message_delete;
 	oc_ctx->message_get_property = message_get_property;
 	oc_ctx->message_set_properties = message_set_properties;
+	oc_ctx->message_get_proptags = message_get_proptags;
 
 	oc_ctx->transaction_start = transaction_start;
 	oc_ctx->transaction_commit = transaction_commit;

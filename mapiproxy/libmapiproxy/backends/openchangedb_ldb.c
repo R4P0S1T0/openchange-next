@@ -2253,6 +2253,38 @@ static enum MAPISTATUS message_open(TALLOC_CTX *mem_ctx,
 	return MAPI_E_SUCCESS;
 }
 
+/* The tags of the message's attributes that are properties: a PidTag name, or the tag in 8 hex digits */
+static enum MAPISTATUS message_get_proptags(TALLOC_CTX *mem_ctx, struct openchangedb_context *self,
+					    void *message_object, struct SPropTagArray **tagsp)
+{
+	struct openchangedb_message	*msg = (struct openchangedb_message *)message_object;
+	struct ldb_message		*message = NULL;
+	struct SPropTagArray		*tags;
+	const char			*name;
+	unsigned int			i, tag;
+
+	if (msg->status == OPENCHANGEDB_MESSAGE_CREATE) {
+		message = msg->msg;
+	} else if (msg->status == OPENCHANGEDB_MESSAGE_OPEN && msg->res && msg->res->count) {
+		message = msg->res->msgs[0];
+	}
+	OPENCHANGE_RETVAL_IF(!message, MAPI_E_NOT_INITIALIZED, NULL);
+	tags = talloc_zero(mem_ctx, struct SPropTagArray);
+	OPENCHANGE_RETVAL_IF(!tags, MAPI_E_NOT_ENOUGH_MEMORY, NULL);
+	tags->aulPropTag = talloc_zero_array(tags, enum MAPITAGS, message->num_elements + 1);
+	OPENCHANGE_RETVAL_IF(!tags->aulPropTag, MAPI_E_NOT_ENOUGH_MEMORY, tags);
+	for (i = 0; i < message->num_elements; i++) {
+		name = message->elements[i].name;
+		tag = openchangedb_property_get_tag(name);
+		if (!tag && strlen(name) == 8 && strspn(name, "0123456789abcdefABCDEF") == 8) {
+			tag = strtoul(name, NULL, 16);
+		}
+		if (tag) tags->aulPropTag[tags->cValues++] = (enum MAPITAGS) tag;
+	}
+	*tagsp = tags;
+	return MAPI_E_SUCCESS;
+}
+
 static enum MAPISTATUS message_get_property(TALLOC_CTX *mem_ctx,
 					    struct openchangedb_context *self,
 					    void *message_object,
@@ -2485,6 +2517,7 @@ _PUBLIC_ enum MAPISTATUS openchangedb_ldb_initialize(TALLOC_CTX *mem_ctx,
 	oc_ctx->message_delete = message_delete;
 	oc_ctx->message_get_property = message_get_property;
 	oc_ctx->message_set_properties = message_set_properties;
+	oc_ctx->message_get_proptags = message_get_proptags;
 
 	oc_ctx->transaction_start = transaction_start;
 	oc_ctx->transaction_commit = transaction_commit;
