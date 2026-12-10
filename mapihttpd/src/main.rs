@@ -47,7 +47,7 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const USAGE: &str = "usage: openchange-mapihttpd --port PORT --dovecot-socket PATH \
      --external-host HOST [--org NAME] [--ou NAME] [--dovecot-service NAME] \
-     [--session-idle-seconds SECONDS] [--notification-wait-seconds SECONDS] [--smb-conf PATH]";
+     [--session-idle-seconds SECONDS] [--notification-wait-seconds SECONDS] [--dav-poll-seconds SECONDS] [--smb-conf PATH]";
 
 /// Builds the HTTP response; the only place reply headers and bodies are laid out.
 fn to_response(rep: &MapiReply, elapsed: Duration, start: SystemTime) -> Response<Full<Bytes>> {
@@ -234,6 +234,7 @@ struct Args {
     dovecot_service: String,
     session_idle_seconds: u64,
     notification_wait_seconds: u64,
+    dav_poll_seconds: u64,
     smb_conf: Option<PathBuf>,
     external_host: String,
     org: String,
@@ -252,7 +253,7 @@ fn seconds(what: &str, value: &str) -> Result<u64, String> {
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut port, mut socket, mut service, mut idle) = (None, None, "openchange".to_owned(), 1800);
-    let (mut wait, mut smb_conf) = (300, None);
+    let (mut wait, mut dav_poll, mut smb_conf) = (300, davpoll::POLL_EVERY.as_secs(), None);
     let mut host = None;
     let mut snapshot = PathBuf::from("/var/lib/openchange/directory.tsv");
     let mut org = "First Organization".to_owned();
@@ -275,6 +276,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .ok_or(format!("bad session idle seconds: {value}"))?
             }
             "--notification-wait-seconds" => wait = seconds("notification wait seconds", &value)?,
+            "--dav-poll-seconds" => dav_poll = seconds("dav poll seconds", &value)?,
             "--smb-conf" => smb_conf = Some(PathBuf::from(value)),
             // Becomes the authority of the advertised URLs.
             "--external-host"
@@ -298,6 +300,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         dovecot_service: service,
         session_idle_seconds: idle,
         notification_wait_seconds: wait,
+        dav_poll_seconds: dav_poll,
         smb_conf,
         external_host: host.ok_or("--external-host is required")?,
         org,
@@ -382,7 +385,11 @@ fn main() -> ExitCode {
             watch,
             poll,
         });
-        tokio::spawn(davpoll::supervise(srv.clone(), polled, davpoll::POLL_EVERY));
+        tokio::spawn(davpoll::supervise(
+            srv.clone(),
+            polled,
+            Duration::from_secs(args.dav_poll_seconds),
+        ));
         let log: imapwatch::Log = Arc::new(|line| eprintln!("openchange-mapihttpd: {line}"));
         tokio::spawn(imapwatch::supervise(
             srv.clone(),
@@ -492,6 +499,7 @@ mod tests {
                 dovecot_service: "openchange".into(),
                 session_idle_seconds: 1800,
                 notification_wait_seconds: 300,
+                dav_poll_seconds: 10,
                 smb_conf: None,
                 external_host: "mail.example.invalid".into(),
                 org: "First Organization".into(),
@@ -547,11 +555,15 @@ mod tests {
         let a = with(&[
             "--notification-wait-seconds",
             "5",
+            "--dav-poll-seconds",
+            "30",
             "--smb-conf",
             "/etc/samba/smb.conf",
         ]);
         let a = a.unwrap();
         assert_eq!(a.notification_wait_seconds, 5);
+        assert_eq!(a.dav_poll_seconds, 30);
+        assert!(with(&["--dav-poll-seconds", "0"]).is_err());
         assert_eq!(a.smb_conf, Some(PathBuf::from("/etc/samba/smb.conf")));
         assert!(with(&["--notification-wait-seconds", "0"]).is_err());
         assert!(args(&["--port"]).is_err());

@@ -77,6 +77,12 @@ _PUBLIC_ enum mapistore_error dav_cal_tags_resolve(struct namedprops_context *np
 		{ PSETID_Common, 0x8502, PT_SYSTIME, &t->reminder_time }, { PSETID_Common, 0x8560, PT_SYSTIME, &t->reminder_signal_time },
 		{ PSETID_Common, 0x8516, PT_SYSTIME, &t->common_start }, { PSETID_Common, 0x8517, PT_SYSTIME, &t->common_end },
 		{ PSETID_Meeting, 0x0003, PT_BINARY, &t->global_object_id }, { PSETID_Meeting, 0x0023, PT_BINARY, &t->clean_global_object_id },
+		{ PSETID_Task, 0x8101, PT_LONG, &t->task_status }, { PSETID_Task, 0x8102, PT_DOUBLE, &t->percent_complete },
+		{ PSETID_Task, 0x8104, PT_SYSTIME, &t->task_start }, { PSETID_Task, 0x8105, PT_SYSTIME, &t->task_due },
+		{ PSETID_Task, 0x810F, PT_SYSTIME, &t->task_date_completed }, { PSETID_Task, 0x811C, PT_BOOLEAN, &t->task_complete },
+		{ PSETID_Task, 0x8126, PT_BOOLEAN, &t->task_recurring }, { PSETID_Task, 0x8129, PT_LONG, &t->task_ownership },
+		{ PSETID_Task, 0x8113, PT_LONG, &t->task_state }, { PSETID_Task, 0x812A, PT_LONG, &t->task_acceptance },
+		{ PSETID_Common, 0x8518, PT_LONG, &t->task_mode },
 	};
 	struct MAPINAMEID nameid;
 	enum mapistore_error ret;
@@ -438,6 +444,141 @@ _PUBLIC_ bool dav_cal_acknowledge(struct dav_ical *ic, time_t now)
 	return true;
 }
 
+/* ---- tasks (VTODO) ---- */
+
+static bool is_todo(const struct dav_icomp *m)
+{
+	return m && strcasecmp(m->name, "VTODO") == 0;
+}
+
+static bool has_param(const struct dav_line *l, const char *p)
+{
+	size_t k;
+
+	for (k = 0; l && k < l->nparams; k++)
+		if (strcasecmp(l->params[k], p) == 0) return true;
+	return false;
+}
+
+/* "YYYYMMDD" of a DTSTART/DUE/COMPLETED line: its own wall date */
+static char *line_date(TALLOC_CTX *mem, const struct dav_icomp *m, const char *name)
+{
+	struct dav_line *l = dav_icomp_find(m, name, 0);
+
+	return l && strlen(l->value) >= 8 && isdigit((unsigned char)l->value[0]) ? talloc_strndup(mem, l->value, 8) : NULL;
+}
+
+/* The task's display alarm and when it goes off (UTC FILETIME): an absolute trigger, or one relative to DTSTART
+   (RELATED=END: DUE; a task without DTSTART: DUE). */
+static struct dav_icomp *task_alarm(const struct dav_ical *ic, const struct dav_icomp *m, int64_t *at)
+{
+	struct dav_icomp *a;
+	unsigned i;
+
+	for (i = 0; (a = dav_ical_child(m, "VALARM", i)); i++) {
+		struct dav_line *act = dav_icomp_find(a, "ACTION", 0), *trg = dav_icomp_find(a, "TRIGGER", 0), *anchor;
+		struct icaldurationtype d;
+		int64_t t;
+
+		if (!act || strcasecmp(act->value, "DISPLAY") != 0 || !trg) continue;
+		if (has_param(trg, "VALUE=DATE-TIME")) {
+			t = str_ft(trg->value);
+		} else {
+			d = icaldurationtype_from_string(trg->value);
+			if (icaldurationtype_is_bad_duration(d)) continue;
+			anchor = has_param(trg, "RELATED=END") ? dav_icomp_find(m, "DUE", 0) : dav_icomp_find(m, "DTSTART", 0);
+			if (!anchor) anchor = dav_icomp_find(m, "DUE", 0);
+			t = anchor ? dav_tz_utc(ic, anchor) : 0;
+			if (t) t += (int64_t)icaldurationtype_as_int(d) * FT_SEC;
+		}
+		if (!t) continue;
+		if (at) *at = t;
+		return a;
+	}
+	return NULL;
+}
+
+static const char *const task_states[] = { "NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "CANCELLED" };
+
+/* DAV_C_STATUS, normalized: a known STATUS, a completed task at 100% */
+static char *task_status_get(TALLOC_CTX *mem, const struct dav_icomp *m)
+{
+	struct dav_line *l = dav_icomp_find(m, "STATUS", 0), *p = dav_icomp_find(m, "PERCENT-COMPLETE", 0);
+	const char *st = task_states[0];
+	char *done = line_date(mem, m, "COMPLETED");
+	int pct = p ? atoi(p->value) : 0;
+	size_t k;
+
+	for (k = 0; l && k < 4; k++)
+		if (strcasecmp(l->value, task_states[k]) == 0) st = task_states[k];
+	if (pct < 0) pct = 0;
+	if (pct > 100 || st == task_states[2]) pct = 100;
+	return talloc_asprintf(mem, "%s/%d/%s", st, pct, st == task_states[2] && done ? done : "");
+}
+
+static void task_status_set(struct dav_icomp *m, const char *value)
+{
+	TALLOC_CTX *tmp = talloc_new(NULL);
+	char *st = tmp ? talloc_strdup(tmp, value) : NULL, *pc = st ? strchr(st, '/') : NULL, *done = pc ? strchr(pc + 1, '/') : NULL;
+	char *cur;
+
+	if (!done) { talloc_free(tmp); return; }
+	*pc++ = '\0';
+	*done++ = '\0';
+	dav_icomp_set(m, "STATUS", 0, st, NULL);
+	if (atoi(pc) > 0) dav_icomp_set(m, "PERCENT-COMPLETE", 0, pc, NULL);
+	else dav_icomp_remove(m, "PERCENT-COMPLETE", 0);
+	cur = line_date(tmp, m, "COMPLETED");
+	if (!*done) dav_icomp_remove(m, "COMPLETED", 0);
+	else if (!cur || strcmp(cur, done) != 0) dav_icomp_set(m, "COMPLETED", 0, talloc_asprintf(tmp, "%sT000000Z", done), NULL);
+	talloc_free(tmp);
+}
+
+/* DTSTART or DUE as a date. RFC 5545 wants both of one type: the other one becomes its date too. */
+static void task_date_set(struct dav_icomp *m, const char *name, const char *value)
+{
+	static const char *const date_p[] = { "VALUE=DATE", NULL };
+	const char *other = strcmp(name, "DUE") == 0 ? "DTSTART" : "DUE";
+	struct dav_line *o;
+	char d[9];
+
+	if (!value) {
+		dav_icomp_remove(m, name, 0);
+		return;
+	}
+	dav_icomp_set(m, name, 0, value, date_p);
+	if ((o = dav_icomp_find(m, other, 0)) && strlen(o->value) > 8) {
+		snprintf(d, sizeof d, "%.8s", o->value);
+		dav_icomp_set(m, other, 0, d, date_p);
+	}
+}
+
+static void task_remind_set(const struct dav_ical *ic, struct dav_icomp *m, const char *value)
+{
+	static const char *const dt_p[] = { "VALUE=DATE-TIME", NULL };
+	struct dav_icomp *a = task_alarm(ic, m, NULL);
+
+	if (!value) {
+		if (a) dav_icomp_remove_child(m, a);
+		return;
+	}
+	if (!a && (a = dav_icomp_add_child(m, "VALARM"))) {
+		dav_icomp_set(a, "ACTION", 0, "DISPLAY", NULL);
+		dav_icomp_set(a, "DESCRIPTION", 0, "Reminder", NULL);
+	}
+	if (a) dav_icomp_set(a, "TRIGGER", 0, value, dt_p);
+}
+
+static char *ft_text(TALLOC_CTX *mem, int64_t ft, bool date)
+{
+	time_t t = (time_t)(ft / FT_SEC - FT_EPOCH);
+	struct tm tm;
+	char out[17];
+
+	if (!gmtime_r(&t, &tm) || !strftime(out, sizeof out, date ? "%Y%m%d" : "%Y%m%dT%H%M%SZ", &tm)) return NULL;
+	return talloc_strdup(mem, out);
+}
+
 /* ---- identity ---- */
 
 _PUBLIC_ bool dav_cal_organized_by_other(const struct dav_ical *ic, const char *const *user_addrs)
@@ -702,7 +843,19 @@ _PUBLIC_ char *dav_cfield_get(TALLOC_CTX *mem, const struct dav_ical *ic, const 
 	struct when w;
 	long min;
 
+	if (f >= DAV_C_DUE && !is_todo(m)) return NULL;
 	switch (f) {
+	case DAV_C_DUE: return line_date(mem, m, "DUE");
+	case DAV_C_START: return line_date(mem, m, "DTSTART");
+	case DAV_C_STATUS: return task_status_get(mem, m);
+	case DAV_C_PRIORITY:
+		l = dav_icomp_find(m, "PRIORITY", 0);
+		min = l ? atol(l->value) : 0;
+		return min >= 1 && min <= 4 ? talloc_strdup(mem, "high") : min >= 6 && min <= 9 ? talloc_strdup(mem, "low") : NULL;
+	case DAV_C_REMIND: {
+		int64_t at;
+		return task_alarm(ic, m, &at) ? ft_text(mem, at, false) : NULL;
+	}
 	case DAV_C_SUMMARY: return ltext(mem, m, "SUMMARY");
 	case DAV_C_LOCATION: return ltext(mem, m, "LOCATION");
 	case DAV_C_DESCRIPTION: return ltext(mem, m, "DESCRIPTION");
@@ -871,6 +1024,15 @@ _PUBLIC_ void dav_cfield_set(struct dav_ical *ic, struct dav_icomp *m, enum dav_
 		break;
 	case DAV_C_ALARM: set_alarm(m, value); break;
 	case DAV_C_RULE: set_rule(m, value); break;
+	case DAV_C_DUE: if (is_todo(m)) task_date_set(m, "DUE", value); break;
+	case DAV_C_START: if (is_todo(m)) task_date_set(m, "DTSTART", value); break;
+	case DAV_C_STATUS: if (is_todo(m) && value) task_status_set(m, value); break;
+	case DAV_C_PRIORITY:
+		if (!is_todo(m)) break;
+		if (value) dav_icomp_set(m, "PRIORITY", 0, strcmp(value, "high") == 0 ? "1" : "9", NULL);
+		else dav_icomp_remove(m, "PRIORITY", 0);
+		break;
+	case DAV_C_REMIND: if (is_todo(m)) task_remind_set(ic, m, value); break;
 	default: break;
 	}
 out:
@@ -1090,10 +1252,72 @@ done:
 	return MAPISTORE_SUCCESS;
 }
 
+static void *double_new(TALLOC_CTX *mem, double v)
+{
+	double *p = talloc(mem, double);
+
+	if (p) *p = v;
+	return p;
+}
+
+/* A task ([MS-OXOTASK]): not assigned, not recurring. Its dates are the days, at 00:00 UTC, as Outlook writes them. */
+static enum mapistore_error vtodo_prop(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_icomp *m,
+				       const struct dav_cal_tags *t, const char *const *user_addrs, enum MAPITAGS tag, void **value)
+{
+	uint32_t tg = tag;
+	TALLOC_CTX *tmp;
+	char *st, *d;
+	int64_t at;
+	void *v = NULL;
+
+	*value = NULL;
+	if (tag == PidTagSubject || tag == PidTagNormalizedSubject || tag == PidTagBody || tag == PidTagSensitivity ||
+	    tag == PidTagImportance || tag == PidTagMessageStatus || tg == t->keywords) {
+		return vevent_prop(mem, ic, m, t, user_addrs, tag, value);
+	}
+	if (!(tmp = talloc_new(mem))) return MAPISTORE_ERR_NO_MEMORY;
+	st = task_status_get(tmp, m);
+	if (tag == PidTagMessageClass) {
+		v = talloc_strdup(mem, "IPM.Task");
+	} else if (tag == PidTagIconIndex) {
+		v = ulong_new(mem, 0x500);
+	} else if (tg == t->task_status) {
+		/* 0 not started, 1 in progress, 2 complete, 4 deferred */
+		v = ulong_new(mem, !strncmp(st, "COMPLETED", 9) ? 2 : !strncmp(st, "CANCELLED", 9) ? 4
+			      : !strncmp(st, "IN-PROCESS", 10) || atoi(strchr(st, '/') + 1) > 0 ? 1 : 0);
+	} else if (tg == t->percent_complete) {
+		v = double_new(mem, atoi(strchr(st, '/') + 1) / 100.0);
+	} else if (tg == t->task_complete) {
+		v = bool_new(mem, !strncmp(st, "COMPLETED", 9));
+	} else if (tg == t->task_start || tg == t->common_start || tg == t->task_due || tg == t->common_end) {
+		d = line_date(tmp, m, tg == t->task_start || tg == t->common_start ? "DTSTART" : "DUE");
+		if (d && date_ft_utc(d)) v = ft_new(mem, date_ft_utc(d));
+	} else if (tg == t->task_date_completed) {
+		d = strrchr(st, '/') + 1;
+		if (*d && date_ft_utc(d)) v = ft_new(mem, date_ft_utc(d));
+	} else if (tg == t->task_recurring) {
+		v = bool_new(mem, false);
+	} else if (tg == t->task_ownership || tg == t->task_acceptance || tg == t->task_mode) {
+		v = ulong_new(mem, 0);
+	} else if (tg == t->task_state) {
+		v = ulong_new(mem, 1);	/* not assigned */
+	} else if (tg == t->reminder_set) {
+		v = bool_new(mem, task_alarm(ic, m, NULL) != NULL);
+	} else if (tg == t->reminder_time || tg == t->reminder_signal_time) {
+		if (task_alarm(ic, m, &at)) v = ft_new(mem, at);
+	}
+	talloc_free(tmp);
+	if (!v) return MAPISTORE_ERR_NOT_FOUND;
+	*value = v;
+	return MAPISTORE_SUCCESS;
+}
+
 _PUBLIC_ enum mapistore_error dav_cal_get_prop(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_cal_tags *t,
 					       const char *const *user_addrs, enum MAPITAGS tag, void **value)
 {
-	return vevent_prop(mem, ic, dav_ical_master(ic), t, user_addrs, tag, value);
+	const struct dav_icomp *m = dav_ical_master(ic);
+
+	return is_todo(m) ? vtodo_prop(mem, ic, m, t, user_addrs, tag, value) : vevent_prop(mem, ic, m, t, user_addrs, tag, value);
 }
 
 _PUBLIC_ enum mapistore_error dav_cal_get_exception_prop(TALLOC_CTX *mem, const struct dav_ical *ic, const struct dav_icomp *ovr,
@@ -1239,6 +1463,73 @@ _PUBLIC_ void dav_cal_props_to_fields(TALLOC_CTX *mem, struct SRow *props, const
 		} else if (!p || (p2 && !p2->value.b)) {
 			present[DAV_C_RULE] = true;
 		}
+	}
+}
+
+_PUBLIC_ void dav_task_props_to_fields(TALLOC_CTX *mem, struct SRow *props, const struct dav_cal_tags *t, const struct dav_ical *base,
+				       char *values[DAV_C_COUNT], bool present[DAV_C_COUNT])
+{
+	static const enum dav_cfield not_task[] = { DAV_C_LOCATION, DAV_C_WHEN, DAV_C_BUSY, DAV_C_ALARM, DAV_C_RULE };
+	static const char *const from_mapi[] = { "NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "NEEDS-ACTION", "CANCELLED" };
+	struct dav_icomp *bm = base ? dav_ical_master(base) : NULL;
+	const struct SPropValue *p, *ps, *pc, *pk, *pd;
+	size_t i;
+
+	dav_cal_props_to_fields(mem, props, t, base, values, present);
+	for (i = 0; i < sizeof not_task / sizeof not_task[0]; i++) {
+		present[not_task[i]] = false;
+		values[not_task[i]] = NULL;
+	}
+	if ((p = dav_prop_find(props, t->task_due))) {
+		values[DAV_C_DUE] = ft_text(mem, ft_of(&p->value.ft), true);
+		present[DAV_C_DUE] = true;
+	}
+	if ((p = dav_prop_find(props, t->task_start))) {
+		values[DAV_C_START] = ft_text(mem, ft_of(&p->value.ft), true);
+		present[DAV_C_START] = true;
+	}
+	ps = dav_prop_find(props, t->task_status);
+	pc = dav_prop_find(props, t->percent_complete);
+	pk = dav_prop_find(props, t->task_complete);
+	pd = dav_prop_find(props, t->task_date_completed);
+	if (ps || pc || pk || pd) {
+		char *cur = bm && is_todo(bm) ? task_status_get(mem, bm) : talloc_strdup(mem, "NEEDS-ACTION/0/");
+		char *slash = cur ? strchr(cur, '/') : NULL, *done = slash ? strrchr(cur, '/') + 1 : NULL;
+		const char *st;
+		int pct;
+
+		if (!done) return;
+		*slash = '\0';
+		st = cur;
+		pct = atoi(slash + 1);
+		if (pc) pct = (int)(pc->value.dbl * 100 + 0.5);
+		if (ps && ps->value.l <= 4) st = from_mapi[ps->value.l];
+		if (pk && pk->value.b) st = "COMPLETED";
+		else if (pk && !strcmp(st, "COMPLETED")) st = pct > 0 ? "IN-PROCESS" : "NEEDS-ACTION";
+		if (strcmp(st, "COMPLETED") == 0) {
+			pct = 100;
+			if (pd) done = ft_text(mem, ft_of(&pd->value.ft), true);
+			else if (!*done) done = ft_text(mem, ((int64_t)time(NULL) + FT_EPOCH) * FT_SEC, true);
+		} else {
+			done = talloc_strdup(mem, "");
+			if (pct >= 100) pct = 99;
+		}
+		if (pct < 0) pct = 0;
+		values[DAV_C_STATUS] = talloc_asprintf(mem, "%s/%d/%s", st, pct, done ? done : "");
+		present[DAV_C_STATUS] = true;
+	}
+	if ((p = dav_prop_find(props, PidTagImportance))) {
+		values[DAV_C_PRIORITY] = p->value.l == 2 ? talloc_strdup(mem, "high") : p->value.l == 0 ? talloc_strdup(mem, "low") : NULL;
+		present[DAV_C_PRIORITY] = true;
+	}
+	p = dav_prop_find(props, t->reminder_set);
+	ps = dav_prop_find(props, t->reminder_time);
+	if (p || ps) {
+		bool on = p ? p->value.b : bm && task_alarm(base, bm, NULL);
+
+		present[DAV_C_REMIND] = true;
+		if (on && ps) values[DAV_C_REMIND] = ft_text(mem, ft_of(&ps->value.ft), false);
+		else if (on && bm) values[DAV_C_REMIND] = dav_cfield_get(mem, base, bm, DAV_C_REMIND);
 	}
 }
 

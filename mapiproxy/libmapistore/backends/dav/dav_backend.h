@@ -24,11 +24,16 @@
 #define DAV_CONTACTS_URI DAV_NAMESPACE "contacts/"
 /* Calendar contexts: dav://calendar/ (CalDAV, dav_calendar_url). */
 #define DAV_CALENDAR_URI DAV_NAMESPACE "calendar/"
+/* Task contexts: dav://tasks/, the VTODOs of the same CalDAV calendars (SOGo keeps tasks in them). */
+#define DAV_TASKS_URI DAV_NAMESPACE "tasks/"
 
 struct dav_ical;
 struct dav_exc_write;
 
-enum dav_kind { DAV_KIND_CONTACTS, DAV_KIND_CALENDAR };
+enum dav_kind { DAV_KIND_CONTACTS, DAV_KIND_CALENDAR, DAV_KIND_TASKS };
+
+/* Calendar and tasks: iCalendar objects in CalDAV collections. */
+static inline bool dav_kind_ical(enum dav_kind kind) { return kind != DAV_KIND_CONTACTS; }
 
 /* Process-wide settings from the smb.conf section [mapistore]. */
 struct dav_settings {
@@ -69,6 +74,11 @@ struct dav_item {
 	bool		listed;		/* in the current full listing */
 };
 
+struct dav_other {
+	char		*norm, *etag;
+	bool		listed;
+};
+
 /* One address book of the session's user. Everything here lives in session memory only. */
 struct dav_context {
 	enum dav_kind		kind;		/* contacts: an address book; calendar: a calendar collection */
@@ -87,6 +97,9 @@ struct dav_context {
 	char			*token;		/* sync token; NULL: the next listing is a full one */
 	struct dav_item		*items;
 	size_t			nitems;
+	/* calendar and tasks share their collections: the objects of the other kind (no MID here), href and ETag */
+	struct dav_other	*others;
+	size_t			nothers;
 	uint64_t		*deleted;	/* MIDs of cards gone, for ICS (emsmdb keeps those Outlook holds) */
 	size_t			ndeleted;
 	unsigned		deletions;	/* ever added to deleted: the state of the deletions' change */

@@ -277,7 +277,7 @@ static enum mapistore_error open_message(void *folder, TALLOC_CTX *mem_ctx, uint
 		h = dav_context_http(ctx, ctx);
 		ret = h ? dav_get(h, ctx, it->href, &body, &etag) : MAPISTORE_ERR_CONN_REFUSED;
 		talloc_free(h);
-		if (ret == MAPISTORE_SUCCESS && !(ctx->kind == DAV_KIND_CALENDAR ? (void *) (it->ical = dav_ical_parse(ctx, body, strlen(body)))
+		if (ret == MAPISTORE_SUCCESS && !(dav_kind_ical(ctx->kind) ? (void *) (it->ical = dav_ical_parse(ctx, body, strlen(body)))
 										 : (void *) (it->card = dav_card_parse(ctx, body, strlen(body))))) {
 			ret = MAPISTORE_ERR_INVALID_DATA;
 		}
@@ -590,7 +590,7 @@ static enum mapistore_error get_message_data(void *object, TALLOC_CTX *mem_ctx, 
 					   PidTagNormalizedSubject, &name);
 	} else if (msg) {
 		name = dav_item_value(msg, m->folder, m->mid, m->href, m->etag, m->card, m->ical,
-				      m->folder->ctx->kind == DAV_KIND_CALENDAR ? PidTagNormalizedSubject : PidTagDisplayName);
+				      dav_kind_ical(m->folder->ctx->kind) ? PidTagNormalizedSubject : PidTagDisplayName);
 	}
 	if (!msg || !(msg->subject_prefix = talloc_strdup(msg, "")) ||
 	    !(msg->normalized_subject = name ? name : talloc_strdup(msg, "")) || !(msg->columns = talloc_zero(msg, struct SPropTagArray))) {
@@ -854,7 +854,7 @@ static enum mapistore_error create_attachment(void *object, TALLOC_CTX *mem_ctx,
 	a->type = DAV_OBJ_ATTACHMENT;
 	a->message = m;
 	/* an appointment's: a new exception, numbered after the ones the series has (it reports none of theirs) */
-	a->number = m->folder->ctx->kind == DAV_KIND_CALENDAR ? message_exceptions(m) + m->nnew_att++ : 0;
+	a->number = dav_kind_ical(m->folder->ctx->kind) ? message_exceptions(m) + m->nnew_att++ : 0;
 	*attachment = a;
 	*aid = a->number;
 	return MAPISTORE_SUCCESS;
@@ -888,7 +888,7 @@ static enum mapistore_error create_embedded_message(void *object, TALLOC_CTX *me
 	if (!a || a->type != DAV_OBJ_ATTACHMENT || !embedded || !msgp) {
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
-	if (a->message->folder->ctx->kind != DAV_KIND_CALENDAR) {
+	if (!dav_kind_ical(a->message->folder->ctx->kind)) {
 		return MAPISTORE_ERR_DENIED;
 	}
 	e = talloc_zero(mem_ctx, struct dav_message);
@@ -1536,10 +1536,12 @@ static enum mapistore_error event_create(struct dav_message *m, struct dav_http 
 	if (base) {
 		ic = ical_copy(mem_ctx, base);
 	} else {
+		const char *comp = ctx->kind == DAV_KIND_TASKS ? "VTODO" : "VEVENT";
+
 		if (w->p[DAV_C_WHEN] && w->v[DAV_C_WHEN] && !strstr(w->v[DAV_C_WHEN], "//")) vtz = dav_cal_vtimezone(mem_ctx, row, &ctx->cal_tags, &tzid);
 		body = talloc_asprintf(mem_ctx, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//openchange-next//dav//EN\r\n%s"
-				       "BEGIN:VEVENT\r\nUID:%s\r\nDTSTAMP:19700101T000000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-				       vtz ? vtz : "", uid && *uid ? uid : name);
+				       "BEGIN:%s\r\nUID:%s\r\nDTSTAMP:19700101T000000Z\r\nEND:%s\r\nEND:VCALENDAR\r\n",
+				       vtz ? vtz : "", comp, uid && *uid ? uid : name, comp);
 		ic = body ? dav_ical_parse(mem_ctx, body, strlen(body)) : NULL;
 		/* the time first: the pattern is read against it */
 		if (ic && w->p[DAV_C_WHEN]) dav_cfield_set(ic, dav_ical_master(ic), DAV_C_WHEN, w->v[DAV_C_WHEN]);
@@ -1660,7 +1662,8 @@ static enum mapistore_error event_save(struct dav_message *m)
 		talloc_free(tmp);
 		return row ? MAPISTORE_ERR_CONN_REFUSED : MAPISTORE_ERR_NO_MEMORY;
 	}
-	dav_cal_props_to_fields(tmp, row, t, m->ical, w.v, w.p);
+	if (ctx->kind == DAV_KIND_TASKS) dav_task_props_to_fields(tmp, row, t, m->ical, w.v, w.p);
+	else dav_cal_props_to_fields(tmp, row, t, m->ical, w.v, w.p);
 	/* a reminder switched off after it fired is Outlook's dismiss, not "no reminder": the alarm stays, ACKNOWLEDGED
 	   (or the reminder is back each time Outlook downloads the event again) */
 	w.ack = dismissed(row, NULL, t) || dismissed_stored(tmp, ctx, m, row);
@@ -1769,7 +1772,7 @@ static enum mapistore_error save(void *message, TALLOC_CTX *mem_ctx)
 	}
 	ctx = m->folder->ctx;
 	if (m->series) return exception_save(m);
-	if (ctx->kind == DAV_KIND_CALENDAR) return event_save(m);
+	if (dav_kind_ical(ctx->kind)) return event_save(m);
 	tmp = talloc_new(NULL);
 	row = tmp ? outlook_row(tmp, m) : NULL;
 	h = row ? dav_context_http(ctx, tmp) : NULL;

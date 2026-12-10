@@ -23,6 +23,12 @@ enum dav_cfield {
 	DAV_C_CATEGORIES, /* the (escaped) items, "," joined */
 	DAV_C_ALARM,	/* minutes before start of the first display alarm, or NULL */
 	DAV_C_RULE,	/* RRULE, EXDATE and RDATE lines, one "NAME[;params]:value" per line, "\n" joined */
+	/* a task's (VTODO) only; NULL on an event */
+	DAV_C_DUE,	/* "YYYYMMDD" of DUE */
+	DAV_C_START,	/* "YYYYMMDD" of DTSTART */
+	DAV_C_STATUS,	/* "<STATUS>/<percent>/<YYYYMMDD of COMPLETED, or empty>" */
+	DAV_C_PRIORITY,	/* "high" (PRIORITY 1-4), "low" (6-9), NULL: normal */
+	DAV_C_REMIND,	/* the display alarm's time, "YYYYMMDDTHHMMSSZ" */
 	DAV_C_COUNT
 };
 #define DAV_C_FP_ID(f) (0x100 + (unsigned)(f))
@@ -37,6 +43,9 @@ struct dav_cal_tags {
 	uint32_t	keywords, global_object_id, clean_global_object_id, sequence;
 	uint32_t	exception_replace_time, response_status;
 	uint32_t	f_invited, appointment_color, auxiliary_flags, not_allow_propose;
+	/* tasks ([MS-OXOTASK]) */
+	uint32_t	task_status, percent_complete, task_start, task_due, task_date_completed, task_complete;
+	uint32_t	task_recurring, task_ownership, task_state, task_acceptance, task_mode;
 };
 
 enum mapistore_error dav_cal_tags_resolve(struct namedprops_context *, struct dav_cal_tags *);
@@ -59,6 +68,10 @@ enum mapistore_error dav_cal_get_exception_prop(TALLOC_CTX *, const struct dav_i
 /* Outlook's properties as field values. base (may be NULL): the stored object, for what Outlook did not send. */
 void dav_cal_props_to_fields(TALLOC_CTX *, struct SRow *, const struct dav_cal_tags *, const struct dav_ical *base,
 			     char *values[DAV_C_COUNT], bool present[DAV_C_COUNT]);
+
+/* The same for a task (base: its stored VTODO, may be NULL). */
+void dav_task_props_to_fields(TALLOC_CTX *, struct SRow *, const struct dav_cal_tags *, const struct dav_ical *base,
+			      char *values[DAV_C_COUNT], bool present[DAV_C_COUNT]);
 
 /* "BEGIN:VTIMEZONE..END:VTIMEZONE\r\n" of the zone Outlook sent (*tzid its TZID); NULL when it sent none. */
 char *dav_cal_vtimezone(TALLOC_CTX *, struct SRow *, const struct dav_cal_tags *, const char **tzid);

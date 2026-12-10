@@ -152,9 +152,16 @@ struct dav_icomp *dav_ical_master(const struct dav_ical *ic)
 
 	for (i = 0; i < ic->root->nchildren; i++) {
 		struct dav_icomp *c = ic->root->children[i];
-		if (strcmp(c->name, "VEVENT") == 0 && !dav_icomp_find(c, "RECURRENCE-ID", 0)) return c;
+		if ((strcmp(c->name, "VEVENT") == 0 || strcmp(c->name, "VTODO") == 0) && !dav_icomp_find(c, "RECURRENCE-ID", 0)) return c;
 	}
 	return NULL;
+}
+
+bool dav_ical_is_task(const struct dav_ical *ic)
+{
+	const struct dav_icomp *m = ic ? dav_ical_master(ic) : NULL;
+
+	return m && strcmp(m->name, "VTODO") == 0;
 }
 
 struct dav_icomp **dav_ical_overrides(TALLOC_CTX *mem, const struct dav_ical *ic, size_t *n)

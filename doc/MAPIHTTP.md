@@ -48,6 +48,7 @@ fixture and the native library directories in `LD_LIBRARY_PATH` (see Makefile).
 | `--ou NAME` | `Exchange Administrative Group (FYDIBOHF23SPDLT)` |
 | `--session-idle-seconds SECONDS` | `1800`; positive idle timeout |
 | `--notification-wait-seconds SECONDS` | `300`; positive wait with EventPending 0 |
+| `--dav-poll-seconds SECONDS` | `10`; how often each session asks SOGo for CalDAV/CardDAV changes made elsewhere (SOGo cannot push) |
 | `--smb-conf PATH` | Required with `c-backend`; native provider configuration |
 | `--directory-snapshot PATH` | `/var/lib/openchange/directory.tsv`; GAL for `/mapi/nspi/` |
 
@@ -292,6 +293,17 @@ calendar an `IPF.Appointment` subfolder of it. It needs **libical**
 | Option | Default / purpose |
 | --- | --- |
 | `mapistore:dav_calendar_url` | The user's calendar home, `%u` is the MAPI user name, e.g. `https://mail.example.invalid/SOGo/dav/%u/Calendar/`. Unset: the calendar side is inert and Outlook's Calendar folder stays as it was, so contacts can be deployed without calendar |
+
+Tasks: the same option shows the VTODOs of those calendars (SOGo keeps tasks in
+them) as Outlook's Tasks folder, `personal` its default and every other calendar
+an `IPF.Task` subfolder. Subject, notes, start and due dates, status and
+percentage, priority, privacy, categories and the reminder go both ways; a
+task made in Outlook is a VTODO in `personal`. Not mapped: recurring tasks
+(shown as one task; the rule is kept), assigned tasks, Outlook's
+"Waiting on someone else" (stored as not started) and "Deferred" (stored as
+CANCELLED). A Tasks folder that was native before takes the calendar over with
+its folder ID; tasks kept in openchangedb are no longer shown (copy them to
+SOGo first).
 
 Rollback: unsetting `dav_calendar_url` after an Outlook profile already took
 over the Calendar folder makes that folder's context NOT_AVAILABLE. Expect

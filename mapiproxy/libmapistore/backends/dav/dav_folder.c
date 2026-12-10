@@ -121,20 +121,26 @@ static char *escape_segment(TALLOC_CTX *mem_ctx, const char *s, bool keep_pct)
 
 static const char *kind_uri(enum dav_kind kind)
 {
-	return kind == DAV_KIND_CALENDAR ? DAV_CALENDAR_URI : DAV_CONTACTS_URI;
+	return kind == DAV_KIND_CALENDAR ? DAV_CALENDAR_URI : kind == DAV_KIND_TASKS ? DAV_TASKS_URI : DAV_CONTACTS_URI;
 }
 
-/* The user's default book or calendar: Outlook's Contacts or Calendar folder. */
+static const char *kind_class(enum dav_kind kind)
+{
+	return kind == DAV_KIND_CALENDAR ? "IPF.Appointment" : kind == DAV_KIND_TASKS ? "IPF.Task" : "IPF.Contact";
+}
+
+/* The user's default book or calendar: Outlook's Contacts, Calendar or Tasks folder. */
 static const char *personal_uri(enum dav_kind kind)
 {
-	return kind == DAV_KIND_CALENDAR ? DAV_CALENDAR_URI "personal/" : DAV_CONTACTS_URI "personal/";
+	return kind == DAV_KIND_CALENDAR ? DAV_CALENDAR_URI "personal/" : kind == DAV_KIND_TASKS ? DAV_TASKS_URI "personal/"
+	       : DAV_CONTACTS_URI "personal/";
 }
 
 /* dav_url (dav_calendar_url for a calendar) with every %u replaced by the user's name; NULL when not set. */
 static char *home_url(TALLOC_CTX *mem_ctx, const char *username, enum dav_kind kind)
 {
 	const struct dav_settings	*settings = dav_backend_settings();
-	const char			*t = kind == DAV_KIND_CALENDAR ? settings->cal_template : settings->url_template, *u;
+	const char			*t = dav_kind_ical(kind) ? settings->cal_template : settings->url_template, *u;
 	char				*user, *o;
 
 	if (!t) return NULL;
@@ -160,12 +166,12 @@ struct dav_http *dav_context_http(struct dav_context *ctx, TALLOC_CTX *mem_ctx)
 	return user_http(mem_ctx, ctx->username, ctx->home);
 }
 
-/* The kinds this configuration offers (the calendar only with dav_calendar_url), in *n. */
+/* The kinds this configuration offers (calendar and tasks only with dav_calendar_url), in *n. */
 static const enum dav_kind *offered_kinds(size_t *n)
 {
-	static const enum dav_kind kinds[] = { DAV_KIND_CONTACTS, DAV_KIND_CALENDAR };
+	static const enum dav_kind kinds[] = { DAV_KIND_CONTACTS, DAV_KIND_CALENDAR, DAV_KIND_TASKS };
 
-	*n = dav_backend_settings()->cal_template ? 2 : 1;
+	*n = dav_backend_settings()->cal_template ? 3 : 1;
 	return kinds;
 }
 
@@ -226,7 +232,8 @@ static enum mapistore_error dav_list_contexts(const char *username, struct index
 			ret = MAPISTORE_ERR_NO_MEMORY;
 			break;
 		}
-		e->role = kinds[k] == DAV_KIND_CALENDAR ? MAPISTORE_CALENDAR_ROLE : MAPISTORE_CONTACTS_ROLE;
+		e->role = kinds[k] == DAV_KIND_CALENDAR ? MAPISTORE_CALENDAR_ROLE : kinds[k] == DAV_KIND_TASKS ? MAPISTORE_TASKS_ROLE
+			  : MAPISTORE_CONTACTS_ROLE;
 		e->main_folder = true;
 		DLIST_ADD_END(list, e, struct mapistore_contexts_list *);
 	}
@@ -377,8 +384,9 @@ static enum mapistore_error dav_create_context(TALLOC_CTX *mem_ctx, struct mapis
 	if (strncmp(uri, DAV_NAMESPACE, strlen(DAV_NAMESPACE)) != 0) {
 		uri = talloc_asprintf(ctx, DAV_NAMESPACE "%s", uri);
 	}
-	kind = uri && strncmp(uri, DAV_CALENDAR_URI, strlen(DAV_CALENDAR_URI)) == 0 ? DAV_KIND_CALENDAR : DAV_KIND_CONTACTS;
-	if (kind == DAV_KIND_CALENDAR && !dav_backend_settings()->cal_template) {
+	kind = !uri ? DAV_KIND_CONTACTS : strncmp(uri, DAV_CALENDAR_URI, strlen(DAV_CALENDAR_URI)) == 0 ? DAV_KIND_CALENDAR
+	       : strncmp(uri, DAV_TASKS_URI, strlen(DAV_TASKS_URI)) == 0 ? DAV_KIND_TASKS : DAV_KIND_CONTACTS;
+	if (dav_kind_ical(kind) && !dav_backend_settings()->cal_template) {
 		talloc_free(ctx);
 		return MAPISTORE_ERR_NOT_AVAILABLE;
 	}
@@ -405,7 +413,7 @@ static enum mapistore_error dav_create_context(TALLOC_CTX *mem_ctx, struct mapis
 		openchangedb_get_MailboxGuid(conn_info->oc_ctx, ctx->username, &ctx->mailbox_guid);
 	}
 	if (dav_named_tags_resolve(conn_info->mstore_ctx->nprops_ctx, &ctx->tags) != MAPISTORE_SUCCESS ||
-	    (kind == DAV_KIND_CALENDAR && dav_cal_tags_resolve(conn_info->mstore_ctx->nprops_ctx, &ctx->cal_tags) != MAPISTORE_SUCCESS)) {
+	    (dav_kind_ical(kind) && dav_cal_tags_resolve(conn_info->mstore_ctx->nprops_ctx, &ctx->cal_tags) != MAPISTORE_SUCCESS)) {
 		talloc_free(ctx);
 		return MAPISTORE_ERR_NOT_INITIALIZED;
 	}
@@ -680,7 +688,7 @@ static enum mapistore_error item_upsert(struct dav_context *ctx, const char *hre
 /* After a full listing: the cards Outlook was given (they have fingerprints) that are gone. */
 static enum mapistore_error prune_gone(struct dav_context *ctx, TALLOC_CTX *tmp)
 {
-	char			**live = talloc_array(tmp, char *, ctx->nitems + 1), **gone, *uri;
+	char			**live = talloc_array(tmp, char *, ctx->nitems + ctx->nothers + 1), **gone, *uri;
 	size_t			ngone, i;
 	uint64_t		mid;
 	bool			soft_deleted;
@@ -688,7 +696,9 @@ static enum mapistore_error prune_gone(struct dav_context *ctx, TALLOC_CTX *tmp)
 
 	if (!live) return MAPISTORE_ERR_NO_MEMORY;
 	for (i = 0; i < ctx->nitems; i++) live[i] = ctx->items[i].norm;
-	ret = dav_fp_prune(ctx->fp, ctx->username, ctx->book_norm, live, ctx->nitems, tmp, &gone, &ngone);
+	/* the other kind's objects live in the same collection: their fingerprints are not this context's to prune */
+	for (i = 0; i < ctx->nothers; i++) live[ctx->nitems + i] = ctx->others[i].norm;
+	ret = dav_fp_prune(ctx->fp, ctx->username, ctx->book_norm, live, ctx->nitems + ctx->nothers, tmp, &gone, &ngone);
 	if (ret != MAPISTORE_SUCCESS) {
 		OC_DEBUG(1, "DAV backend: fingerprint prune failed (%s)\n", mapistore_errstr(ret));
 		return MAPISTORE_SUCCESS;
@@ -704,44 +714,153 @@ static enum mapistore_error prune_gone(struct dav_context *ctx, TALLOC_CTX *tmp)
 	return MAPISTORE_SUCCESS;
 }
 
+static struct dav_other *other_find(struct dav_context *ctx, const char *norm, size_t *index)
+{
+	size_t i;
+
+	for (i = 0; i < ctx->nothers; i++) {
+		if (strcmp(ctx->others[i].norm, norm) == 0) {
+			if (index) *index = i;
+			return &ctx->others[i];
+		}
+	}
+	return NULL;
+}
+
+static void other_remove(struct dav_context *ctx, size_t i)
+{
+	talloc_free(ctx->others[i].norm);
+	talloc_free(ctx->others[i].etag);
+	memmove(&ctx->others[i], &ctx->others[i + 1], (ctx->nothers - i - 1) * sizeof *ctx->others);
+	ctx->nothers--;
+}
+
+static bool other_set(struct dav_context *ctx, const char *norm, const char *etag)
+{
+	struct dav_other *o = other_find(ctx, norm, NULL), *grown;
+
+	if (!o) {
+		if (!(grown = talloc_realloc(ctx, ctx->others, struct dav_other, ctx->nothers + 1))) return false;
+		ctx->others = grown;
+		o = &grown[ctx->nothers++];
+		memset(o, 0, sizeof *o);
+		if (!(o->norm = talloc_strdup(ctx, norm))) {
+			ctx->nothers--;
+			return false;
+		}
+	}
+	talloc_free(o->etag);
+	o->listed = true;
+	return (o->etag = talloc_strdup(ctx, etag)) != NULL;
+}
+
+/* A calendar's objects are events and tasks: bodies of what is new or changed, parsed (NULL: not read, or not iCalendar),
+   so each goes to its own kind before it gets a MID. */
+static enum mapistore_error ical_bodies(struct dav_context *ctx, struct dav_http *h, TALLOC_CTX *tmp,
+					const struct dav_change *ch, size_t n, struct dav_ical ***out)
+{
+	struct dav_item		*it;
+	struct dav_other	*o;
+	char			**hrefs, **bodies, **etags;
+	size_t			*idx, i, k, j;
+	enum mapistore_error	ret = MAPISTORE_SUCCESS;
+
+	*out = talloc_zero_array(tmp, struct dav_ical *, n ? n : 1);
+	hrefs = talloc_array(tmp, char *, DAV_MULTIGET_BATCH);
+	idx = talloc_array(tmp, size_t, DAV_MULTIGET_BATCH);
+	if (!*out || !hrefs || !idx) return MAPISTORE_ERR_NO_MEMORY;
+	for (i = 0; ret == MAPISTORE_SUCCESS && i < n;) {
+		for (k = 0; i < n && k < DAV_MULTIGET_BATCH; i++) {
+			char *norm = ch[i].etag ? dav_href_norm(tmp, ch[i].href) : NULL;
+
+			if (!norm) continue;
+			if ((it = item_find(ctx, norm, NULL)) && !strcmp(it->etag, ch[i].etag)) continue;
+			if ((o = other_find(ctx, norm, NULL)) && !strcmp(o->etag, ch[i].etag)) continue;
+			idx[k] = i;
+			hrefs[k++] = ch[i].href;
+		}
+		if (!k) break;
+		ret = dav_multiget(h, tmp, ctx->kind, ctx->book_href, hrefs, k, &bodies, &etags);
+		for (j = 0; ret == MAPISTORE_SUCCESS && j < k; j++) {
+			if (bodies[j] && (!etags[j] || !strcmp(etags[j], ch[idx[j]].etag))) {
+				(*out)[idx[j]] = dav_ical_parse(tmp, bodies[j], strlen(bodies[j]));
+			}
+		}
+	}
+	return ret;
+}
+
 /* Any result is an upsert by href (SOGo answers an unknown token with everything plus tombstones);
-   a full listing also removes what it does not list. */
+   a full listing also removes what it does not list. A calendar's object of the other kind (a task in the
+   calendar, an event among the tasks) is only remembered, so it is not read again until it changes. */
 enum mapistore_error dav_context_sync(struct dav_context *ctx)
 {
 	TALLOC_CTX		*tmp;
 	struct dav_http		*h;
 	struct dav_change	*ch;
+	struct dav_ical		**ic = NULL;
+	struct dav_item		*it;
 	size_t			n, i, k;
 	char			*token, *norm;
-	bool			full;
+	bool			full, mine, unread = false;
 	enum mapistore_error	ret;
 
 	if (fresh(ctx->synced_at, ctx->synced_gen)) return MAPISTORE_SUCCESS;
 	if (!(tmp = talloc_new(NULL))) return MAPISTORE_ERR_NO_MEMORY;
 	h = dav_context_http(ctx, tmp);
 	ret = h ? dav_sync(h, tmp, ctx->book_href, ctx->token, &ch, &n, &token, &full) : MAPISTORE_ERR_CONN_REFUSED;
+	if (ret == MAPISTORE_SUCCESS && dav_kind_ical(ctx->kind)) ret = ical_bodies(ctx, h, tmp, ch, n, &ic);
 	if (ret != MAPISTORE_SUCCESS) {
 		talloc_free(tmp);
 		return ret;
 	}
 	for (i = 0; full && i < ctx->nitems; i++) ctx->items[i].listed = false;
+	for (i = 0; full && i < ctx->nothers; i++) ctx->others[i].listed = false;
 	for (i = 0; ret == MAPISTORE_SUCCESS && i < n; i++) {
 		if (!(norm = dav_href_norm(tmp, ch[i].href))) continue;
-		if (ch[i].etag) {
-			ret = item_upsert(ctx, ch[i].href, norm, ch[i].etag);
-		} else if (item_find(ctx, norm, &k) && !item_remove(ctx, k)) {
-			ret = MAPISTORE_ERR_NO_MEMORY;
+		if (!ch[i].etag) {
+			if (item_find(ctx, norm, &k) && !item_remove(ctx, k)) ret = MAPISTORE_ERR_NO_MEMORY;
+			if (other_find(ctx, norm, &k)) other_remove(ctx, k);
+			continue;
+		}
+		if (ic && ic[i]) {
+			mine = dav_ical_is_task(ic[i]) == (ctx->kind == DAV_KIND_TASKS);
+			if (!mine) {
+				/* an event that became a task (or back) leaves this kind */
+				if (item_find(ctx, norm, &k) && !item_remove(ctx, k)) ret = MAPISTORE_ERR_NO_MEMORY;
+				else if (!other_set(ctx, norm, ch[i].etag)) ret = MAPISTORE_ERR_NO_MEMORY;
+				continue;
+			}
+			if (other_find(ctx, norm, &k)) other_remove(ctx, k);
+		} else if (ic && other_find(ctx, norm, &k)) {
+			/* unchanged, of the other kind */
+			ctx->others[k].listed = true;
+			continue;
+		} else if (ic && !item_find(ctx, norm, NULL)) {
+			/* new and not read (changed again meanwhile): not taken until its kind is known; the token stays */
+			unread = true;
+			continue;
+		}
+		ret = item_upsert(ctx, ch[i].href, norm, ch[i].etag);
+		/* the body just read is the version its ETag names */
+		if (ret == MAPISTORE_SUCCESS && ic && ic[i] && (it = item_find(ctx, norm, NULL)) && !it->ical) {
+			it->ical = talloc_steal(ctx, ic[i]);
 		}
 	}
 	for (i = ctx->nitems; full && ret == MAPISTORE_SUCCESS && i > 0; i--) {
 		if (!ctx->items[i - 1].listed && !item_remove(ctx, i - 1)) ret = MAPISTORE_ERR_NO_MEMORY;
 	}
+	for (i = ctx->nothers; full && i > 0; i--) {
+		if (!ctx->others[i - 1].listed) other_remove(ctx, i - 1);
+	}
 	if (full && ret == MAPISTORE_SUCCESS) {
 		ret = prune_gone(ctx, tmp);
 	}
 	if (ret == MAPISTORE_SUCCESS) {
-		talloc_free(ctx->token);
-		ctx->token = token ? talloc_strdup(ctx, token) : NULL;
+		if (!unread) {
+			talloc_free(ctx->token);
+			ctx->token = token ? talloc_strdup(ctx, token) : NULL;
+		}
 		ctx->synced_at = time(NULL);
 		ctx->synced_gen = generation;
 	}
@@ -806,7 +925,7 @@ enum mapistore_error dav_context_fetch(struct dav_context *ctx)
 			struct dav_item *it = &ctx->items[idx[k - 1]];
 			const char	*b = bodies[k - 1];
 
-			if (!b || !(ctx->kind == DAV_KIND_CALENDAR ? (void *) (it->ical = dav_ical_parse(ctx, b, strlen(b)))
+			if (!b || !(dav_kind_ical(ctx->kind) ? (void *) (it->ical = dav_ical_parse(ctx, b, strlen(b)))
 								   : (void *) (it->card = dav_card_parse(ctx, b, strlen(b))))) continue;
 			/* the body shown is the version its ETag names */
 			if (etags[k - 1] && strcmp(etags[k - 1], it->etag) != 0) {
@@ -1039,7 +1158,7 @@ static enum mapistore_error create_folder(void *parent, TALLOC_CTX *mem_ctx, uin
 	}
 	klass = row_string(row, PidTagContainerClass, PR_CONTAINER_CLASS);
 	if (!is_personal(p->ctx) ||
-	    (klass && strcmp(klass, p->ctx->kind == DAV_KIND_CALENDAR ? "IPF.Appointment" : "IPF.Contact") != 0)) {
+	    (klass && strcmp(klass, kind_class(p->ctx->kind)) != 0)) {
 		return MAPISTORE_ERR_DENIED;
 	}
 	name = row_string(row, PidTagDisplayName, PR_DISPLAY_NAME);
@@ -1605,7 +1724,7 @@ static enum mapistore_error folder_properties(struct dav_folder *f, TALLOC_CTX *
 			set(d, book_displayname(ctx) ? talloc_strdup(mem_ctx, ctx->displayname) : NULL);
 			break;
 		case PidTagContainerClass:
-			set(d, talloc_strdup(mem_ctx, ctx->kind == DAV_KIND_CALENDAR ? "IPF.Appointment" : "IPF.Contact"));
+			set(d, talloc_strdup(mem_ctx, kind_class(ctx->kind)));
 			break;
 		case PidTagFolderType:
 			set(d, dav_long(mem_ctx, 1)); /* FOLDER_GENERIC */
@@ -1675,7 +1794,7 @@ static const enum MAPITAGS attachment_candidates[] = {
 /* Candidates for an object type; messages add the contact's (appointment's) named properties of this store. */
 static struct SPropTagArray *candidates(TALLOC_CTX *mem_ctx, struct dav_context *ctx, uint32_t type)
 {
-	bool			cal = ctx->kind == DAV_KIND_CALENDAR;
+	bool			cal = dav_kind_ical(ctx->kind);
 	const enum MAPITAGS	*fixed = type == DAV_OBJ_FOLDER ? folder_candidates : type == DAV_OBJ_ATTACHMENT ? attachment_candidates
 				    : cal ? appointment_candidates : message_candidates;
 	size_t			n = type == DAV_OBJ_FOLDER ? N(folder_candidates) : type == DAV_OBJ_ATTACHMENT ? N(attachment_candidates)
