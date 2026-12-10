@@ -268,6 +268,7 @@ void *imap_change_value(TALLOC_CTX *mem_ctx, struct imap_context *ctx, uint64_t 
 /* imap_compose.c */
 /* RFC 5322 + MIME, 7-bit; Bcc in the headers only with_bcc (stored drafts). NULL when an address
    is not a plain addr-spec. */
+bool imap_valid_address(const char *);
 char *imap_compose(TALLOC_CTX *mem_ctx, const struct imap_draft *d, const char *from_address, const char *from_name,
 		   time_t now, bool with_bcc, size_t *len);
 /* The named properties a meeting response carries, as mapped in the mailbox (0: not mapped). */

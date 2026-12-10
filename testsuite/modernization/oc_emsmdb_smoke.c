@@ -2173,7 +2173,7 @@ static int test_ffi_freebusy(void)
 
 /* M6: a recurring appointment's exception is an embedded message in a hidden attachment (MS-OXOCAL 2.2.10.1);
    emsmdb's FastTransfer export writes it as NewAttach props StartEmbed props EndEmbed EndAttach. */
-static int exc_marker;
+static int exc_marker, exc_inner;
 static enum MAPITAGS exc_columns[32];
 static uint16_t exc_ncolumns;
 static enum mapistore_error exc_contexts(const char *user, struct indexing_context *ictx, TALLOC_CTX *mem,
@@ -2192,7 +2192,7 @@ static enum mapistore_error exc_contexts(const char *user, struct indexing_conte
 static enum mapistore_error exc_open_message(void *folder, TALLOC_CTX *mem, uint64_t mid, bool rw, void **msg)
 { *msg = &exc_marker; return MAPISTORE_SUCCESS; }
 static enum mapistore_error exc_attachment_table(void *msg, TALLOC_CTX *mem, void **table, uint32_t *count)
-{ *table = &exc_marker; *count = 1; return MAPISTORE_SUCCESS; }
+{ *table = &exc_marker; *count = msg == &exc_inner ? 0 : 1; return MAPISTORE_SUCCESS; }
 static enum mapistore_error exc_set_columns(void *table, uint16_t count, enum MAPITAGS *columns)
 {
     if (count > 32) return MAPISTORE_ERR_INVALID_PARAMETER;
@@ -2235,9 +2235,18 @@ static enum mapistore_error exc_open_embedded(void *att, TALLOC_CTX *mem, void *
                                               struct mapistore_message **msg)
 {
     exc_embedded_opens++;
-    *emb = &exc_marker; *mid = (0x1234ULL << 16) | 1;  /* never listed in the sync's ID set (checked below) */
+    static enum MAPITAGS rcols[] = { PidTagEmailAddress };
+    static struct SPropTagArray columns = { 1, rcols };
+    *emb = &exc_inner; *mid = (0x1234ULL << 16) | 1;  /* never listed in the sync's ID set (checked below) */
     *msg = talloc_zero(mem, struct mapistore_message);
-    return *msg ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
+    if (!*msg) return MAPISTORE_ERR_NO_MEMORY;
+    /* a forwarded mail's own recipient */
+    (*msg)->columns = &columns; (*msg)->recipients_count = 1;
+    (*msg)->recipients = talloc_zero(*msg, struct mapistore_message_recipient);
+    if (!(*msg)->recipients || !((*msg)->recipients->data = talloc_array(*msg, void *, 1))) return MAPISTORE_ERR_NO_MEMORY;
+    (*msg)->recipients->type = MAPI_TO;
+    (*msg)->recipients->data[0] = talloc_strdup(*msg, "y@example.invalid");
+    return MAPISTORE_SUCCESS;
 }
 static enum mapistore_error exc_props(void *obj, TALLOC_CTX *mem, uint16_t n, enum MAPITAGS *tags,
                                       struct mapistore_property_data *d)
@@ -2329,6 +2338,8 @@ static int test_fasttransfer_exception_attachment(void)
     CHECK(marker_at(&out, attach, PidTagExceptionReplaceTime) > attach && marker_at(&out, attach, PidTagExceptionReplaceTime) < embed);
     subject = marker_at(&out, embed, PidTagSubject);
     CHECK(subject > embed && subject < end_embed && memcmp(out.data + subject + 8, excecao, sizeof excecao) == 0); /* tag, byte count, UTF-16 */
+    /* its own recipients go along (a forwarded mail's To/Cc were dropped in cached mode, ultrareview) */
+    CHECK(marker_at(&out, embed, StartRecip) > subject && marker_at(&out, embed, StartRecip) < end_embed);
     /* Outlook drops the whole series when the embedded message carries ICS header props (lab 2026-11-24) */
     CHECK(marker_at(&out, embed, PidTagChangeNumber) < 0 || marker_at(&out, embed, PidTagChangeNumber) > end_embed);
     /* ...but its own PidTagMid, zero, opens it, as gromox sends it: without it Outlook failed every series with

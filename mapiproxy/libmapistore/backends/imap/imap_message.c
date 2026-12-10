@@ -326,6 +326,7 @@ static void read_fields(TALLOC_CTX *mem_ctx, struct imap_message_row *row, const
 	const struct mailimf_date_time	*dt;
 	const struct mailimf_mailbox_list *from;
 	clistiter			*it;
+	char				*v;
 
 	for (it = fields && fields->fld_list ? clist_begin(fields->fld_list) : NULL; it; it = clist_next(it)) {
 		const struct mailimf_field *f = clist_content(it);
@@ -340,7 +341,9 @@ static void read_fields(TALLOC_CTX *mem_ctx, struct imap_message_row *row, const
 								 dt->dt_sec, dt->dt_zone);
 			break;
 		case MAILIMF_FIELD_MESSAGE_ID:
-			row->message_id = talloc_asprintf(mem_ctx, "<%s>", f->fld_data.fld_message_id->mid_value);
+			v = f->fld_data.fld_message_id->mid_value;
+			v = v ? talloc_asprintf(mem_ctx, "<%s>", v) : NULL;
+			row->message_id = v ? imap_utf8_clean(mem_ctx, v, strlen(v) < MAX_HEADER_TEXT ? strlen(v) : MAX_HEADER_TEXT) : NULL;
 			break;
 		case MAILIMF_FIELD_FROM:
 			from = f->fld_data.fld_from->frm_mb_list;
@@ -1017,6 +1020,8 @@ static char *header_block(TALLOC_CTX *mem_ctx, const char *raw, size_t len)
 	for (i = 0; i + 3 < len && !end; i++) {
 		if (memcmp(raw + i, "\r\n\r\n", 4) == 0) {
 			end = raw + i + 2;
+		} else if (raw[i] == '\n' && raw[i + 1] == '\n') {
+			end = raw + i + 1;	/* an attached message's bytes can have bare LF */
 		}
 	}
 	return imap_utf8_clean(mem_ctx, raw, end ? (size_t) (end - raw) : len);
@@ -2061,7 +2066,7 @@ saved:
 static enum mapistore_error save_embedded(struct imap_message *m)
 {
 	struct imap_attachment	*a = imap_draft_attachment_get(m->embedded_in);
-	struct imap_draft	*d = m->draft, *pd = m->embedded_in->message->draft;
+	struct imap_draft	*d = m->draft, *pd = m->embedded_in->message->draft, copy;
 	const struct SPropValue	*when = NULL;
 	time_t			t = time(NULL);
 	uint32_t		i;
@@ -2080,11 +2085,23 @@ static enum mapistore_error save_embedded(struct imap_message *m)
 	if (when) {
 		t = nt_time_to_unix(((uint64_t) when->value.ft.dwHighDateTime << 32) | when->value.ft.dwLowDateTime);
 	}
-	/* its own sender; the user's when Outlook gave none as SMTP */
-	raw = imap_compose(pd, d, d->from_address, d->from_name, t, false, &len);
-	if (!raw) {
-		raw = imap_compose(pd, d, m->folder->ctx->username, d->from_name, t, false, &len);
+	/* its recipients are history, never delivered: one that is no SMTP address drops only itself */
+	copy = *d;
+	copy.recipients = talloc_array(m, struct imap_recipient, d->recipient_count ? d->recipient_count : 1);
+	if (!copy.recipients) {
+		return MAPISTORE_ERR_NO_MEMORY;
 	}
+	for (i = 0, copy.recipient_count = 0; i < d->recipient_count; i++) {
+		if (imap_valid_address(d->recipients[i].address)) {
+			copy.recipients[copy.recipient_count++] = d->recipients[i];
+		}
+	}
+	/* its own sender; the user's when Outlook gave none as SMTP */
+	raw = imap_compose(pd, &copy, d->from_address, d->from_name, t, false, &len);
+	if (!raw) {
+		raw = imap_compose(pd, &copy, m->folder->ctx->username, NULL, t, false, &len);
+	}
+	talloc_free(copy.recipients);
 	if (!raw) {
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
@@ -2112,6 +2129,9 @@ static enum mapistore_error save(void *message, TALLOC_CTX *mem_ctx)
 	if (m->draft) {
 		conn = imap_context_conn(m->folder->ctx);
 		return conn ? save_draft(m, conn) : MAPISTORE_ERR_CONN_REFUSED;
+	}
+	if (!m->row.uid) {
+		return MAPISTORE_SUCCESS;	/* an attached message: no IMAP flags to store */
 	}
 	if (!m->flags_add && !m->flags_remove) {
 		record_client_change(m);

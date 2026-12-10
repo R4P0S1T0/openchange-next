@@ -1215,7 +1215,49 @@ static inline int emsmdbp_copy_message_recipients_mapistore(struct emsmdbp_conte
 	return MAPI_E_SUCCESS;
 }
 
-static inline int emsmdbp_copy_message_attachments_mapistore(struct emsmdbp_context *emsmdbp_ctx, struct emsmdbp_object *source_object, struct emsmdbp_object *dest_object)
+static int emsmdbp_copy_message_attachments_mapistore(struct emsmdbp_context *, struct emsmdbp_object *, struct emsmdbp_object *);
+
+/* An attached message (afEmbeddedMessage, a forwarded mail) has its content in a message of its own, not in the
+   attachment's properties: copy it as a message. A backend that cannot create one keeps the old copy. */
+static int emsmdbp_copy_embedded_message(struct emsmdbp_context *emsmdbp_ctx, TALLOC_CTX *mem_ctx, uint32_t contextID,
+					 struct emsmdbp_object *source_attach, struct emsmdbp_object *dest_attach)
+{
+	enum MAPITAGS			tag = PidTagAttachMethod;
+	struct mapistore_property_data	method = { 0 };
+	struct mapistore_message	*msg;
+	struct emsmdbp_object		*source_msg, *dest_msg;
+	uint32_t			dest_context = emsmdbp_get_contextID(dest_attach);
+	uint64_t			mid;
+	int				ret;
+
+	if (mapistore_properties_get_properties(emsmdbp_ctx->mstore_ctx, contextID, source_attach->backend_object, mem_ctx,
+						1, &tag, &method) != MAPISTORE_SUCCESS ||
+	    method.error != MAPISTORE_SUCCESS || !method.data || *(uint32_t *) method.data != afEmbeddedMessage) {
+		return MAPI_E_SUCCESS;
+	}
+	source_msg = emsmdbp_object_message_init(mem_ctx, emsmdbp_ctx, 0, source_attach);
+	dest_msg = emsmdbp_object_message_init(mem_ctx, emsmdbp_ctx, 0, dest_attach);
+	if (!source_msg || !dest_msg) {
+		return MAPI_E_NOT_ENOUGH_MEMORY;
+	}
+	if (mapistore_message_attachment_open_embedded_message(emsmdbp_ctx->mstore_ctx, contextID, source_attach->backend_object,
+								 source_msg, &source_msg->backend_object, &mid, &msg) != MAPISTORE_SUCCESS ||
+	    mapistore_message_attachment_create_embedded_message(emsmdbp_ctx->mstore_ctx, dest_context, dest_attach->backend_object,
+								   dest_msg, &dest_msg->backend_object, &msg) != MAPISTORE_SUCCESS) {
+		return MAPI_E_SUCCESS;
+	}
+	source_msg->object.message->messageID = dest_msg->object.message->messageID = mid;
+	ret = emsmdbp_copy_properties(emsmdbp_ctx, source_msg, dest_msg, NULL);
+	if (ret == MAPI_E_SUCCESS) ret = emsmdbp_copy_message_recipients_mapistore(emsmdbp_ctx, source_msg, dest_msg);
+	if (ret == MAPI_E_SUCCESS) ret = emsmdbp_copy_message_attachments_mapistore(emsmdbp_ctx, source_msg, dest_msg);
+	if (ret == MAPI_E_SUCCESS &&
+	    mapistore_message_save(emsmdbp_ctx->mstore_ctx, dest_context, dest_msg->backend_object, mem_ctx) != MAPISTORE_SUCCESS) {
+		ret = MAPI_E_CALL_FAILED;
+	}
+	return ret;
+}
+
+static int emsmdbp_copy_message_attachments_mapistore(struct emsmdbp_context *emsmdbp_ctx, struct emsmdbp_object *source_object, struct emsmdbp_object *dest_object)
 {
 	TALLOC_CTX		*mem_ctx;
 	uint32_t		i, count, contextID, dest_num;
@@ -1281,6 +1323,11 @@ static inline int emsmdbp_copy_message_attachments_mapistore(struct emsmdbp_cont
 		}
 
 		ret = emsmdbp_copy_properties(emsmdbp_ctx, source_attach, dest_attach, NULL);
+		if (ret != MAPI_E_SUCCESS) {
+			talloc_free(mem_ctx);
+			return ret;
+		}
+		ret = emsmdbp_copy_embedded_message(emsmdbp_ctx, mem_ctx, contextID, source_attach, dest_attach);
 		if (ret != MAPI_E_SUCCESS) {
 			talloc_free(mem_ctx);
 			return ret;

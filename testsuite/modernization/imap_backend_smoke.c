@@ -2203,12 +2203,45 @@ static int test_forward_as_attachment(void)
     CHECK(ops()->message.create_attachment(msg, root, &att, &aid) == MAPISTORE_SUCCESS);
     CHECK(ops()->message.create_embedded_message(att, root, &inner, &im) == MAPISTORE_SUCCESS && inner && im);
     if (set_string(inner, PidTagSubject, "Inner2") || set_string(inner, PidTagBody, "Forwarded body")) return 1;
+    /* the forwarded mail's own recipients are history: an address that is no SMTP one drops only itself */
+    {
+        enum MAPITAGS tags[] = { PR_DISPLAY_NAME_UNICODE, PR_EMAIL_ADDRESS_UNICODE };
+        struct SPropTagArray columns = { .cValues = 2, .aulPropTag = tags };
+        struct mapistore_message_recipient r[2];
+        void *d0[2] = { "Zed", "z@example.invalid" };
+        void *d1[2] = { "Carlos", "/o=First Organization/ou=Exchange/cn=Recipients/cn=carlos" };
+        memset(r, 0, sizeof r);
+        r[0].type = MAPI_TO; r[0].data = d0;
+        r[1].type = MAPI_CC; r[1].data = d1;
+        CHECK(ops()->message.modify_recipients(inner, &columns, 2, r) == MAPISTORE_SUCCESS);
+    }
     CHECK(ops()->message.save(inner, root) == MAPISTORE_SUCCESS);
     raw = imap_compose(root, ((struct imap_message *) msg)->draft, "alice@example.invalid", NULL, 1793000000, false, &len);
     CHECK(raw && strstr(raw, "Content-Type: message/rfc822") && strstr(raw, "Subject: Inner2"));
+    CHECK(strstr(raw, "z@example.invalid") && !strstr(raw, "cn=carlos") && strstr(raw, "Content-Transfer-Encoding: 8bit"));
     CHECK(imap_message_open_embedded(att, root, &again, NULL, NULL) == MAPISTORE_SUCCESS);
     CHECK(imap_properties_get(again, root, 2, it, idd) == MAPISTORE_SUCCESS);
     CHECK(!idd[0].error && strcmp(idd[0].data, "Inner2") == 0 && !idd[1].error && strstr(idd[1].data, "Forwarded body"));
+    /* an attached message has no IMAP UID: a flag Outlook sets on it saves as a no-op */
+    if (set_long(again, PidTagFlagStatus, 2)) return 1;
+    CHECK(ops()->message.save(again, root) == MAPISTORE_SUCCESS);
+
+    /* bytes with bare LF and a Message-ID that is no UTF-8: headers end at the empty line, the ID is cleaned,
+       and the part goes base64, not 8bit */
+    {
+        static enum MAPITAGS ht[] = { PidTagTransportMessageHeaders, PidTagInternetMessageId };
+        static const char lf[] = "Message-ID: <\xff@example.invalid>\nSubject: LF\n\nbody line\n";
+        struct imap_attachment *a = imap_draft_attachment_get(att);
+        struct mapistore_property_data hd[2];
+        CHECK(a);
+        a->data = (uint8_t *) talloc_memdup(root, lf, sizeof lf - 1); a->size = sizeof lf - 1;
+        CHECK(imap_message_open_embedded(att, root, &again, NULL, NULL) == MAPISTORE_SUCCESS);
+        CHECK(imap_properties_get(again, root, 2, ht, hd) == MAPISTORE_SUCCESS);
+        CHECK(!hd[0].error && !strstr(hd[0].data, "body line"));
+        CHECK(!hd[1].error && !strchr(hd[1].data, '\xff'));
+        raw = imap_compose(root, ((struct imap_message *) msg)->draft, "alice@example.invalid", NULL, 1793000000, false, &len);
+        CHECK(raw && strstr(raw, "Content-Type: message/rfc822") && !strstr(raw, "Subject: LF"));
+    }
     return 0;
 }
 
