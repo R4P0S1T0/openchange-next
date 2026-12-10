@@ -283,7 +283,14 @@ static struct mailmime *attachment_part(TALLOC_CTX *mem_ctx, const struct imap_a
 		mailmime_content_free(content);
 		return NULL;
 	}
-	part = mailmime_new_empty(content, fields);
+	/* A forwarded message goes as it is (RFC 2046 5.2.1: no base64), and as a single part: libetpan
+	   writes a message part's parsed tree, which this one does not have. */
+	if (a->mime_type && strcasecmp(a->mime_type, "message/rfc822") == 0) {
+		mech->enc_type = MAILMIME_MECHANISM_8BIT;
+		part = mailmime_new(MAILMIME_SINGLE, NULL, 0, fields, content, NULL, NULL, NULL, NULL, NULL, NULL);
+	} else {
+		part = mailmime_new_empty(content, fields);
+	}
 	if (!part) {
 		mailmime_content_free(content);
 		mailmime_fields_free(fields);

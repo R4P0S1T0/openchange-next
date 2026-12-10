@@ -88,6 +88,7 @@ struct imap_attachment {
 	char		*content_id;
 	uint8_t		*data;
 	uint32_t	size;
+	struct imap_message	*message;	/* received mail: the message it belongs to */
 };
 
 struct imap_folder;
@@ -123,6 +124,7 @@ struct imap_message {
 	uint32_t		flags_add, flags_remove;	/* IMAP_FLAG_*, written by save */
 	struct imap_draft	*draft;		/* set once Outlook writes to an unsent message */
 	struct Binary_r		*client_ck, *client_pcl;	/* Outlook's change key/PCL of its upload */
+	struct imap_draft_attachment	*embedded_in;	/* a message Outlook writes into a draft's attachment */
 };
 
 /* An attachment of a draft by number: the draft's array moves as attachments are added. */
@@ -303,6 +305,8 @@ enum mapistore_error imap_message_get_attachment_table(void *message, TALLOC_CTX
 						       uint32_t *row_count);
 /* The attachment a draft attachment handle points at (NULL when gone). */
 struct imap_attachment *imap_draft_attachment_get(void *handle);
+enum mapistore_error imap_message_open_embedded(void *attachment, TALLOC_CTX *mem_ctx, void **message, uint64_t *mid,
+						struct mapistore_message **msg);
 enum mapistore_error imap_message_open_attachment(void *message, TALLOC_CTX *mem_ctx, uint32_t number,
 						  void **attachment);
 

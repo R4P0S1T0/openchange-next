@@ -256,6 +256,12 @@ reading in Outlook never marks a message read on the server (M4). If Dovecot
 cannot be reached, logon still succeeds with the folders already known. No
 subject, address, body or password is logged.
 
+Forwarded messages: a `message/rfc822` part shows as an attached message
+(afEmbeddedMessage) that opens as a message, also in cached mode. Forward as
+attachment writes the message into the draft's attachment; it is sent as
+`message/rfc822` as is (no base64, RFC 2046 5.2.1), with the forwarded
+message's own SMTP sender, or the user's when Outlook gives none.
+
 ## CardDAV contacts (M6 slice 1)
 
 `mapistore_dav.so` (`--enable-mapistore-dav`; needs `libcurl4-gnutls-dev`,
