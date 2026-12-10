@@ -481,7 +481,9 @@ reached the user's other PCs. Now:
 - Messages of openchangedb folders can be deleted (RopDeleteMessages and
   cached-mode deletes answered MAPI_E_NO_SUPPORT or MAPI_E_INVALID_OBJECT).
   Each deletion is recorded on the folder (property `0x7FF10102`, the last
-  512), so ICS tells the other clients.
+  512), so ICS tells the other clients. On MySQL that list needs
+  openchangedb migration 3 (`openchange_migrate`), which widens the folder
+  and mailbox property values.
 
 Left: FAI messages in IMAP subfolders are still refused; the properties
 RopSynchronizationConfigure excludes are not filtered out of an openchangedb
