@@ -1051,6 +1051,35 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
         CHECK(EcDoRpc_RopDeleteMessages(session, session->ctx, &req, &repl, h4, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
         gone = emsmdbp_native_messages_gone(session, session->ctx, ipm);
         CHECK(gone && gone->cValues == 1 && gone->lpui8[0] == nmid);
+        /* Deleting it in cached mode moves it to Deleted Items, another store: refused, Outlook copies it there
+           itself, and it leaves openchangedb (it stayed in Notes, lab 2026-12-10) */
+        {
+            struct emsmdbp_object *msync = emsmdbp_object_synccontext_init(ih, session->ctx, ipm_folder);
+            struct mapi_handles *msh;
+            struct Binary_r *fkey = NULL, *mkey = NULL, *dkey = NULL;
+            void *created = NULL, *v = NULL;
+            uint64_t mmid, dmid;
+            CHECK(msync && mapi_handles_add(session->ctx->handles_ctx, 0, &msh) == MAPI_E_SUCCESS);
+            CHECK(mapi_handles_set_private_data(msh, msync) == MAPI_E_SUCCESS);
+            CHECK(mapistore_indexing_get_new_folderID(session->ctx->mstore_ctx, &mmid) == MAPISTORE_SUCCESS);
+            CHECK(mapistore_indexing_get_new_folderID(session->ctx->mstore_ctx, &dmid) == MAPISTORE_SUCCESS);
+            CHECK(openchangedb_message_create(session, session->ctx->oc_ctx, "alice@example.invalid", mmid, ipm, false, &created) == MAPI_E_SUCCESS);
+            CHECK(openchangedb_message_save(session->ctx->oc_ctx, created, 0) == MAPI_E_SUCCESS);
+            CHECK(emsmdbp_source_key_from_fmid(session, session->ctx, "alice@example.invalid", ipm, &fkey) == MAPISTORE_SUCCESS);
+            CHECK(emsmdbp_source_key_from_fmid(session, session->ctx, "alice@example.invalid", mmid, &mkey) == MAPISTORE_SUCCESS);
+            CHECK(emsmdbp_source_key_from_fmid(session, session->ctx, "alice@example.invalid", dmid, &dkey) == MAPISTORE_SUCCESS);
+            memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+            h4[0] = msh->handle;
+            req.opnum = op_MAPI_SyncImportMessageMove; req.handle_idx = 0;
+            req.u.mapi_SyncImportMessageMove.SourceFolderIdSize = fkey->cb; req.u.mapi_SyncImportMessageMove.SourceFolderId = fkey->lpb;
+            req.u.mapi_SyncImportMessageMove.SourceMessageIdSize = mkey->cb; req.u.mapi_SyncImportMessageMove.SourceMessageId = mkey->lpb;
+            req.u.mapi_SyncImportMessageMove.DestinationMessageIdSize = dkey->cb; req.u.mapi_SyncImportMessageMove.DestinationMessageId = dkey->lpb;
+            CHECK(EcDoRpc_RopSyncImportMessageMove(session, session->ctx, &req, &repl, h4, &size) == MAPI_E_SUCCESS);
+            CHECK(repl.error_code == MAPI_E_NO_SUPPORT);
+            CHECK(openchangedb_message_open(session, session->ctx->oc_ctx, "alice@example.invalid", mmid, ipm, &v, NULL) != MAPI_E_SUCCESS);
+            gone = emsmdbp_native_messages_gone(session, session->ctx, ipm);
+            CHECK(gone && gone->cValues == 2 && gone->lpui8[1] == mmid);
+        }
     }
     /* SortTable on the native FAI table: openchangedb never applied it. Outlook walks its configuration messages
        in class order from FindRow(class > "IPM.Configuration.") and made a new one per start without (lab). */

@@ -3359,6 +3359,16 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSyncImportMessageMove(TALLOC_CTX *mem_ctx,
 			goto end;
 		}
 	}
+	else if (!emsmdbp_is_mapistore(source_folder_object)) {
+		/* An openchangedb message moving out (a Note deleted to Deleted Items): refused as above, Outlook copies
+		   it to the target itself, and it leaves openchangedb, recorded so the user's other clients drop it. */
+		enum mapistore_error left = emsmdbp_folder_delete_message(emsmdbp_ctx, source_folder_object, sourceMID, 0);
+
+		OC_DEBUG(3, "openchangedb mid 0x%"PRIx64" leaving its folder: %s\n", sourceMID, mapistore_errstr(left));
+		mapi_repl->error_code = MAPI_E_NO_SUPPORT;
+		talloc_free(source_folder_object);
+		goto end;
+	}
 	else {
 		OC_DEBUG(0, "mapistore support not implemented yet - shouldn't occur\n");
 		mapi_repl->error_code = MAPI_E_NO_SUPPORT;
