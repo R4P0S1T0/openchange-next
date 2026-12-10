@@ -586,6 +586,18 @@ static int test_map_list_members(void)
     out = dav_card_render(root, c);
     CHECK(strstr(out, "CARD;EMAIL=nova@exemplo.test;FN=Nova:\r\n") && !strstr(out, "-7-") && strstr(out, "-9-")
           && strstr(out, "-5-"));
+    {
+        /* Outlook names a contact member by its e-mail display name "Name (address)": the address goes */
+        struct Binary_r one[2] = { *dav_one_off(root, "Nome Sobrenome (NOME@exemplo.test)", "nome@exemplo.test"),
+                                   *dav_one_off(root, "Outro (x@y.test)", "outro@exemplo.test") };
+        struct SPropValue pv = { .ulPropTag = fake_tags.dl_one_off_members, .value.MVbin = { 2, one } };
+        struct SRow row = { .cValues = 1, .lpProps = &pv };
+        struct dav_member *nm;
+        size_t nn;
+
+        CHECK(dav_props_members(root, &row, &fake_tags, NULL, &nm, &nn) && nn == 2);
+        CHECK(!strcmp(nm[0].name, "Nome Sobrenome") && !strcmp(nm[1].name, "Outro (x@y.test)"));
+    }
     /* a member Outlook was never shown (no contact, no EMAIL) survives an Outlook write */
     in = talloc_asprintf(root, "BEGIN:VLIST\r\nCARD:unseen-uid.vcf\r\nCARD;EMAIL=a@b.test:gone.vcf\r\nFN:L\r\nEND:VLIST\r\n");
     c = dav_card_parse(root, in, strlen(in));
@@ -2525,6 +2537,26 @@ static int test_poll_reports_contents_and_books(void)
     /* a session's poll state goes with it */
     talloc_free(s1);
     talloc_free(s2);
+    backend_down();
+    return 0;
+}
+
+/* SOGo back after being down: its books are reported, so Outlook syncs them and uploads what it kept meanwhile. */
+static int test_poll_reports_server_back(void)
+{
+    struct mapistore_connection_info *s = talloc_zero(root, struct mapistore_connection_info);
+    struct mapistore_change *ch;
+    size_t n;
+
+    CHECK(!backend_up());
+    s->username = talloc_strdup(s, "u");
+    if (put("sb.vcf", VC("sb")) || poll_has(s, 0, NULL, 0)) return 1;
+    CHECK(!ctl("fail?code=503"));
+    CHECK(B.backend.poll_changes(s, root, &ch, &n) != MAPISTORE_SUCCESS);
+    CHECK(B.backend.poll_changes(s, root, &ch, &n) != MAPISTORE_SUCCESS);
+    CHECK(!ctl("fail?code=0"));
+    if (poll_has(s, 1, "dav://contacts/personal/", MAPISTORE_CHANGE_CONTENTS) || poll_has(s, 0, NULL, 0)) return 1;
+    talloc_free(s);
     backend_down();
     return 0;
 }
@@ -5872,7 +5904,7 @@ int main(int argc, char **argv)
         || test_cal_subject_from_normalized() || test_cal_props_unsupported_series() || test_cal_props_unexpandable_series() || test_cal_props_invite() || test_cal_response() || test_cal_set_attendees() || test_cal_goid_roundtrip() || test_cal_is_user()
         || test_cal_busy_table() || test_cal_alarm_only_display_mapped() || test_cal_fields_roundtrip()
         || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule() || test_cal_fix_round1() || test_cal_fix_round2()
-        || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()
+        || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll() || test_poll_reports_server_back()
         || test_cal_list_contexts() || test_cal_contents_rows() || test_cal_ics_incremental() || test_cal_poll_reports()
         || test_cal_fp_rows_written() || test_cal_sogo_down_keeps() || test_cal_bad_url_keeps_contacts()
         || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_http_date() || test_deletion_from_index() || test_cal_embedded_message_props()
