@@ -460,8 +460,8 @@ Known limits, for later milestones:
   slowest before the idle-connection fix or during a service restart.
 - Until 2026-12-10 (now supported, see MAPIHTTP.md), embedded-message attachments (forward as attachment,
   RopOpenEmbeddedMessage) are not supported by the IMAP backend.
-- FAI messages in IMAP subfolders are refused. ICS did not download the
-  FAI messages kept in openchangedb; since 2026-12-10 it does (below).
+- Until 2026-12-10, FAI messages in IMAP subfolders were refused and ICS did
+  not download the FAI messages kept in openchangedb (both done, below).
 - The libcheck openchangedb suites (LDB and MySQL) fail in their fixtures,
   so the MySQL-only fixes above were verified in the lab, not by a test.
 
@@ -485,9 +485,21 @@ reached the user's other PCs. Now:
   openchangedb migration 3 (`openchange_migrate`), which widens the folder
   and mailbox property values.
 
-Left: FAI messages in IMAP subfolders are still refused; the properties
-RopSynchronizationConfigure excludes are not filtered out of an openchangedb
-message's own.
+- FAI messages of a backend subfolder (views of an IMAP subfolder; IMAP and
+  DAV cannot store FAI messages) live in a hidden openchangedb folder of
+  their own, named after the subfolder's fid, under the hidden folder
+  `OpenChange FAI` of the mailbox root, created with the first one. The
+  subfolder's own fid never gets an openchangedb record, and webmail never
+  sees them. A deleted subfolder leaves its holder behind.
+- Moving an openchangedb message to another store in cached mode (deleting a
+  Note to Deleted Items) is refused as for a backend message: Outlook copies
+  it, and it leaves openchangedb, recorded for the other clients.
+- On MySQL, a message's PidTagSubject (never stored: Outlook saves the
+  prefix and the normalized subject) is their concatenation, so a Note
+  downloaded by another client keeps its title.
+
+Left: the properties RopSynchronizationConfigure excludes are not filtered
+out of an openchangedb message's own.
 
 ## Stage B: Outlook server rules as Sieve (2026-11-13)
 

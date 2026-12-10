@@ -1253,7 +1253,7 @@ static bool oxcfxics_push_messageChange(struct emsmdbp_context *emsmdbp_ctx, str
 		}
 		if (native) {
 			/* openchangedb messages deleted since (emsmdbp_native_messages_gone) that the client still has */
-			deleted_eids = emsmdbp_native_messages_gone(mem_ctx, emsmdbp_ctx, folder_object->object.folder->folderID);
+			deleted_eids = emsmdbp_native_messages_gone(mem_ctx, emsmdbp_ctx, emsmdbp_fai_folder_id(emsmdbp_ctx, folder_object, false));
 			for (i = 0; deleted_eids && i < deleted_eids->cValues; i++) {
 				if (IDSET_includes_guid_glob(synccontext->idset_given, &sync_data->replica_guid, (deleted_eids->lpui8[i] >> 16) & 0x0000ffffffffffff)) {
 					RAWIDSET_push_guid_glob(sync_data->deleted_eid_set, &sync_data->replica_guid, (deleted_eids->lpui8[i] >> 16) & 0x0000ffffffffffff);
@@ -2502,7 +2502,8 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSyncImportMessageChange(TALLOC_CTX *mem_ctx,
 		/* openchangedb folders (Sync Issues, Local Failures) take Outlook's sync logs as RopCreateMessage does:
 		   refused, each upload failure logs another message and the upload loop starves every download. */
 		int created = !emsmdbp_is_mapistore(message_object)
-		    ? (int) openchangedb_message_create(emsmdbp_ctx->mstore_ctx, emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, messageID, folderID,
+		    ? (int) openchangedb_message_create(emsmdbp_ctx->mstore_ctx, emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, messageID,
+						  message_object->object.message->native_fai ? emsmdbp_fai_folder_id(emsmdbp_ctx, synccontext_object->parent_object, true) : folderID,
 						  (request->ImportFlag & ImportFlag_Associated), &message_object->backend_object)
 		    : (int) mapistore_folder_create_message(emsmdbp_ctx->mstore_ctx, emsmdbp_get_contextID(synccontext_object->parent_object), synccontext_object->parent_object->backend_object, message_object, messageID, (request->ImportFlag & ImportFlag_Associated), &message_object->backend_object);
 		if (created != 0) {

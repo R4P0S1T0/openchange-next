@@ -112,12 +112,62 @@ bool emsmdbp_is_mapistore(struct emsmdbp_object *object)
 
 /**
    \details Whether the FAI messages (rules, views) of a folder live in openchangedb although the
-   folder is a backend's: the root folder of a mapistore context has an openchangedb record, and
-   backends such as IMAP cannot store FAI messages. Subfolders of a backend keep them in the backend.
+   folder is a backend's: backends (IMAP, DAV) cannot store FAI messages. See emsmdbp_fai_folder_id.
  */
 bool emsmdbp_fai_is_native(struct emsmdbp_object *folder)
 {
-	return folder && folder->type == EMSMDBP_OBJECT_FOLDER && folder->object.folder->mapistore_root;
+	return folder && folder->type == EMSMDBP_OBJECT_FOLDER &&
+		(folder->object.folder->mapistore_root || emsmdbp_is_mapistore(folder));
+}
+
+/* The openchangedb folder named name under parent, created hidden when asked; 0 when none. */
+static uint64_t emsmdbp_hidden_folder(struct emsmdbp_context *emsmdbp_ctx, uint64_t parent, const char *name, bool create)
+{
+	struct SPropValue	p[2];
+	struct SRow		row = { .cValues = 2, .lpProps = p };
+	uint64_t		fid = 0, cn;
+
+	if (openchangedb_get_fid_by_name(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, parent, name, &fid) == MAPI_E_SUCCESS) {
+		return fid;
+	}
+	if (!create ||
+	    mapistore_indexing_get_new_folderID_as_user(emsmdbp_ctx->mstore_ctx, emsmdbp_ctx->username, &fid) != MAPISTORE_SUCCESS ||
+	    openchangedb_get_new_changeNumber(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, &cn) != MAPI_E_SUCCESS ||
+	    openchangedb_create_folder(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, parent, fid, cn, NULL, -1) != MAPI_E_SUCCESS) {
+		return 0;
+	}
+	p[0].ulPropTag = PR_DISPLAY_NAME_UNICODE;
+	p[0].value.lpszW = name;
+	p[1].ulPropTag = PR_ATTR_HIDDEN;
+	p[1].value.b = true;
+	openchangedb_set_folder_properties(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, fid, &row);
+	return fid;
+}
+
+/**
+   \details The openchangedb folder that holds the FAI messages of a folder: its own record (an
+   openchangedb folder, or the root folder of a mapistore context), else, for a backend subfolder, a
+   hidden folder of its own under EMSMDBP_FAI_FOLDERS in the mailbox root, never the backend folder's
+   fid (that would make it an openchangedb folder) nor an IMAP mailbox (webmail would show it).
+   Created when create is set; 0 when there is none.
+ */
+uint64_t emsmdbp_fai_folder_id(struct emsmdbp_context *emsmdbp_ctx, struct emsmdbp_object *folder, bool create)
+{
+	uint64_t	root, holder;
+	char		name[17];
+
+	if (!folder || folder->type != EMSMDBP_OBJECT_FOLDER) {
+		return 0;
+	}
+	if (folder->object.folder->mapistore_root || !emsmdbp_is_mapistore(folder)) {
+		return folder->object.folder->folderID;
+	}
+	if (openchangedb_get_SystemFolderID(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, EMSMDBP_MAILBOX_ROOT, &root) != MAPI_E_SUCCESS ||
+	    !(holder = emsmdbp_hidden_folder(emsmdbp_ctx, root, EMSMDBP_FAI_FOLDERS, create))) {
+		return 0;
+	}
+	snprintf(name, sizeof name, "%.16"PRIx64, folder->object.folder->folderID);
+	return emsmdbp_hidden_folder(emsmdbp_ctx, holder, name, create);
 }
 
 /**
@@ -234,6 +284,7 @@ enum mapistore_error emsmdbp_folder_delete_message(struct emsmdbp_context *emsmd
 						   uint64_t mid, uint8_t flags)
 {
 	enum mapistore_error ret;
+	uint64_t fid;
 
 	if (emsmdbp_is_mapistore(folder)) {
 		ret = mapistore_folder_delete_message(emsmdbp_ctx->mstore_ctx, emsmdbp_get_contextID(folder), folder->backend_object, mid, flags);
@@ -241,10 +292,13 @@ enum mapistore_error emsmdbp_folder_delete_message(struct emsmdbp_context *emsmd
 			return ret;
 		}
 	}
-	ret = mapi_error_to_mapistore(openchangedb_message_delete(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username,
-								  folder->object.folder->folderID, mid));
+	fid = emsmdbp_fai_folder_id(emsmdbp_ctx, folder, false);
+	if (!fid) {
+		return MAPISTORE_ERR_NOT_FOUND;
+	}
+	ret = mapi_error_to_mapistore(openchangedb_message_delete(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, fid, mid));
 	if (ret == MAPISTORE_SUCCESS) {
-		emsmdbp_native_message_gone(emsmdbp_ctx, folder->object.folder->folderID, mid);
+		emsmdbp_native_message_gone(emsmdbp_ctx, fid, mid);
 	}
 	return ret;
 }
@@ -2133,7 +2187,7 @@ _PUBLIC_ struct emsmdbp_object *emsmdbp_folder_open_table(TALLOC_CTX *mem_ctx,
 				/* Retrieve folder ID */
 				switch (parent_object->type) {
 				case EMSMDBP_OBJECT_FOLDER:
-					folderID = parent_object->object.folder->folderID;
+					folderID = emsmdbp_fai_folder_id(parent_object->emsmdbp_ctx, parent_object, false);
 					break;
 				case EMSMDBP_OBJECT_MAILBOX:
 					folderID = parent_object->object.mailbox->folderID;
@@ -2170,7 +2224,7 @@ _PUBLIC_ struct emsmdbp_object *emsmdbp_folder_open_table(TALLOC_CTX *mem_ctx,
 				/* Retrieve folder ID */
 				switch (parent_object->type) {
 				case EMSMDBP_OBJECT_FOLDER:
-					folderID = parent_object->object.folder->folderID;
+					folderID = emsmdbp_fai_folder_id(parent_object->emsmdbp_ctx, parent_object, false);
 					break;
 				case EMSMDBP_OBJECT_MAILBOX:
 					folderID = parent_object->object.mailbox->folderID;
@@ -2996,7 +3050,10 @@ _PUBLIC_ enum mapistore_error emsmdbp_object_message_open(TALLOC_CTX *mem_ctx, s
 		if (ret != MAPISTORE_ERR_NOT_FOUND || !emsmdbp_fai_is_native(folder_object)) {
 			break;
 		}
-		/* Unknown to the backend: maybe a FAI message of its root folder, kept in openchangedb. */
+		/* Unknown to the backend: maybe one of its FAI messages, kept in openchangedb. */
+		if (!(folderID = emsmdbp_fai_folder_id(emsmdbp_ctx, folder_object, false))) {
+			break;
+		}
 		message_object = emsmdbp_object_message_init(mem_ctx, emsmdbp_ctx, messageID, folder_object);
 		ret = mapi_error_to_mapistore(openchangedb_message_open(mem_ctx, emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, messageID, folderID, &message_object->backend_object, (void **)msgp));
 		if (ret != MAPISTORE_SUCCESS) {

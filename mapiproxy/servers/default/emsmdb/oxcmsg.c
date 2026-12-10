@@ -423,7 +423,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopCreateMessage(TALLOC_CTX *mem_ctx,
 		retval = openchangedb_message_create(emsmdbp_ctx->mstore_ctx, 
 						     emsmdbp_ctx->oc_ctx,
 						     emsmdbp_ctx->username,
-						     messageID, folderID,
+						     messageID,
+						     message_object->object.message->native_fai
+						     ? emsmdbp_fai_folder_id(emsmdbp_ctx, folder_object, true) : folderID,
 						     mapi_req->u.mapi_CreateMessage.AssociatedFlag,
 						     &message_object->backend_object);
 		OC_DEBUG(5, "openchangedb_create_message returned 0x%.8x\n", retval);
