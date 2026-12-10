@@ -40,7 +40,7 @@ char *dav_href_norm(TALLOC_CTX *, const char *href);
 struct dav_http *dav_http_new(TALLOC_CTX *, const char *base_url, const char *user, const char *password);
 
 /* PROPFIND base_url, Depth 1: the address books (read-only directories are left out), or for DAV_KIND_CALENDAR the
- * calendar collections that take VEVENT. */
+ * calendar collections that take VEVENT (DAV_KIND_TASKS: VTODO). */
 enum mapistore_error dav_list_books(struct dav_http *, TALLOC_CTX *, enum dav_kind, struct dav_book **books, size_t *n);
 
 /* token NULL = everything. An unusable token is retried as a full sync. *was_full is true

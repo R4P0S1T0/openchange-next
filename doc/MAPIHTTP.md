@@ -293,6 +293,17 @@ calendar an `IPF.Appointment` subfolder of it. It needs **libical**
 | --- | --- |
 | `mapistore:dav_calendar_url` | The user's calendar home, `%u` is the MAPI user name, e.g. `https://mail.example.invalid/SOGo/dav/%u/Calendar/`. Unset: the calendar side is inert and Outlook's Calendar folder stays as it was, so contacts can be deployed without calendar |
 
+Tasks: the same option shows the VTODOs of those calendars (SOGo keeps tasks in
+them) as Outlook's Tasks folder, `personal` its default and every other calendar
+an `IPF.Task` subfolder. Subject, notes, start and due dates, status and
+percentage, priority, privacy, categories and the reminder go both ways; a
+task made in Outlook is a VTODO in `personal`. Not mapped: recurring tasks
+(shown as one task; the rule is kept), assigned tasks, Outlook's
+"Waiting on someone else" (stored as not started) and "Deferred" (stored as
+CANCELLED). A Tasks folder that was native before takes the calendar over with
+its folder ID; tasks kept in openchangedb are no longer shown (copy them to
+SOGo first).
+
 Rollback: unsetting `dav_calendar_url` after an Outlook profile already took
 over the Calendar folder makes that folder's context NOT_AVAILABLE. Expect
 Outlook's Calendar to error (sync issues) until the option is set again; the

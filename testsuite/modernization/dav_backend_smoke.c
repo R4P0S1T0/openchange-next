@@ -1238,7 +1238,7 @@ static struct dav_folder *book(const char *segment)
 /* MID and change number of the row named name (0 when absent); the row count in *count. */
 static int row_of(struct dav_folder *f, const char *name, uint64_t *mid, uint64_t *cn, uint32_t *count)
 {
-    enum MAPITAGS cols[] = { f->ctx->kind == DAV_KIND_CALENDAR ? PidTagSubject : PidTagDisplayName, PidTagMid, PidTagChangeNumber,
+    enum MAPITAGS cols[] = { dav_kind_ical(f->ctx->kind) ? PidTagSubject : PidTagDisplayName, PidTagMid, PidTagChangeNumber,
                              PidTagMessageClass };
     struct mapistore_property_data *d;
     void *t;
@@ -3961,10 +3961,12 @@ static int test_cal_list_contexts(void)
     CHECK(!cal_up());
     h = client("p");
     CHECK(dav_mkcol_book(h, DAV_KIND_CALENDAR, CALS "work/", "Trabalho") == MAPISTORE_SUCCESS);
-    /* personal is Outlook's Calendar; the VTODO-only calendar and the other calendars are not entries */
+    /* personal is Outlook's Calendar and, for its VTODOs, its Tasks; the other calendars are not entries */
     CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_SUCCESS);
-    CHECK(l && !l->next && !strcmp(l->url, "dav://calendar/personal/") && l->role == MAPISTORE_CALENDAR_ROLE
+    CHECK(l && !strcmp(l->url, "dav://calendar/personal/") && l->role == MAPISTORE_CALENDAR_ROLE
           && l->main_folder && !strcmp(l->name, "Personal"));
+    CHECK(l->next && !l->next->next && !strcmp(l->next->url, "dav://tasks/personal/") && l->next->role == MAPISTORE_TASKS_ROLE
+          && l->next->main_folder && !strcmp(l->next->name, "Personal"));
     /* the other calendar: a subfolder of personal */
     CHECK((f = calendar("personal")) != NULL);
     CHECK(B.folder.open_table(f, root, MAPISTORE_FOLDER_TABLE, 1, &t, &n) == MAPISTORE_SUCCESS && n == 1);
@@ -4085,16 +4087,17 @@ static int test_cal_poll_reports(void)
     CHECK(!ctl("edit?path=" CALS "personal/pa.ics"));
     h = client("p");
     CHECK(dav_mkcol_book(h, DAV_KIND_CALENDAR, CALS "work/", "Trabalho") == MAPISTORE_SUCCESS);
-    if (poll_has(s1, 2, "dav://calendar/personal/", MAPISTORE_CHANGE_CONTENTS) ||
-        poll_has(s2, 2, "dav://calendar/personal/", MAPISTORE_CHANGE_FOLDER_ADDED) || poll_has(s1, 0, NULL, 0)) return 1;
+    /* calendar and tasks read the same collections (SOGo keeps both in a calendar): each change is the two kinds' */
+    if (poll_has(s1, 4, "dav://calendar/personal/", MAPISTORE_CHANGE_CONTENTS) ||
+        poll_has(s2, 4, "dav://tasks/personal/", MAPISTORE_CHANGE_FOLDER_ADDED) || poll_has(s1, 0, NULL, 0)) return 1;
     CHECK(dav_put(h, root, CALS "work/w.ics", CE("w"), "text/calendar", NULL, false, NULL) == MAPISTORE_SUCCESS);
-    if (poll_has(s1, 1, "dav://calendar/work/", MAPISTORE_CHANGE_CONTENTS)) return 1;
+    if (poll_has(s1, 2, "dav://calendar/work/", MAPISTORE_CHANGE_CONTENTS)) return 1;
     CHECK(dav_delete_book(h, CALS "work/") == MAPISTORE_SUCCESS);
-    if (poll_has(s1, 1, "dav://calendar/personal/", MAPISTORE_CHANGE_FOLDER_DELETED)) return 1;
+    if (poll_has(s1, 2, "dav://calendar/personal/", MAPISTORE_CHANGE_FOLDER_DELETED)) return 1;
     /* the address books cannot be listed (dav_url names no home): the calendars are still polled */
     test_settings.url_template = talloc_asprintf(root, "%.*s/dav/%%u/Nothing/", (int)(strstr(fake_base, "/dav/") - fake_base), fake_base);
     CHECK(!ctl("edit?path=" CALS "personal/pa.ics"));
-    if (poll_has(s1, 1, "dav://calendar/personal/", MAPISTORE_CHANGE_CONTENTS)) return 1;
+    if (poll_has(s1, 2, "dav://calendar/personal/", MAPISTORE_CHANGE_CONTENTS)) return 1;
     talloc_free(h);
     talloc_free(s1);
     talloc_free(s2);
@@ -4180,6 +4183,7 @@ static int test_cal_bad_url_keeps_contacts(void)
     CHECK(!backend_up());
     test_settings.cal_template = talloc_asprintf(root, "%.*s/dav/%%u/Nope/", (int)(strstr(fake_base, "/dav/") - fake_base), fake_base);
     if (fi_get_fmid(&ictx, "u", "dav://calendar/personal/", false, &fid, &soft) == MAPISTORE_SUCCESS) fi_del_fmid(&ictx, "u", fid, 0);
+    if (fi_get_fmid(&ictx, "u", "dav://tasks/personal/", false, &fid, &soft) == MAPISTORE_SUCCESS) fi_del_fmid(&ictx, "u", fid, 0);
     CHECK(B.backend.list_contexts("u", &ictx, root, &l) == MAPISTORE_SUCCESS);
     CHECK(l && !l->next && !strcmp(l->url, "dav://contacts/personal/") && l->role == MAPISTORE_CONTACTS_ROLE);
     /* once the Calendar folder is bound to the personal calendar, it stays an entry */
@@ -4583,6 +4587,98 @@ static int test_cal_save_new_put(void)
     CHECK(strstr(body, talloc_asprintf(root, "UID:%.36s\r\n", name)) && !strstr(body, "X-EVIL") && !strstr(body, "evil"));
     CHECK((goid = dav_cal_goid(root, "tab\there")) && dav_cal_uid(root, goid) == NULL);
     CHECK((goid = dav_cal_goid(root, "del\x7f")) && dav_cal_uid(root, goid) == NULL);
+    backend_down();
+    return 0;
+}
+
+/* ---- tasks: the VTODOs of the same calendars ---- */
+
+#define TD(n, extra) "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:" n "\r\nSUMMARY:" n "\r\n" extra \
+                     "END:VTODO\r\nEND:VCALENDAR\r\n"
+
+static struct dav_folder *tasks(const char *segment)
+{
+    void *folder = NULL;
+    char *uri = talloc_asprintf(root, "dav://tasks/%s/", segment);
+    return B.backend.create_context(root, &dav_conn, &ictx, uri, &folder) == MAPISTORE_SUCCESS ? folder : NULL;
+}
+
+static int test_tasks_split_and_props(void)
+{
+    struct dav_folder *cal, *tk;
+    const struct dav_cal_tags *t;
+    struct mapistore_property_data d[11], fd[1];
+    enum MAPITAGS tags[11], ftags[] = { PidTagContainerClass };
+    uint64_t mid, cn;
+    uint32_t n;
+    void *msg;
+
+    CHECK(!cal_up());
+    if (cal_put(CALS "personal/ev.ics", CE("ev")) ||
+        cal_put(CALS "personal/td.ics", TD("td", "DTSTART;VALUE=DATE:20261210\r\nDUE;VALUE=DATE:20261212\r\nSTATUS:IN-PROCESS\r\n"
+                                       "PERCENT-COMPLETE:40\r\nPRIORITY:1\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\n"
+                                       "TRIGGER;VALUE=DATE-TIME:20261212T110000Z\r\nEND:VALARM\r\n"))) return 1;
+    CHECK((cal = calendar("personal")) != NULL && (tk = tasks("personal")) != NULL);
+    /* the event only in the calendar, the task only among the tasks */
+    if (row_of(cal, "ev", &mid, &cn, &n)) return 1;
+    CHECK(mid && n == 1);
+    if (row_of(tk, "td", &mid, &cn, &n)) return 1;
+    CHECK(mid && n == 1);
+    CHECK(B.properties.get_properties(tk, root, 1, ftags, fd) == MAPISTORE_SUCCESS && !fd[0].error && !strcmp(fd[0].data, "IPF.Task"));
+    t = &tk->ctx->cal_tags;
+    tags[0] = PidTagMessageClass; tags[1] = t->task_status; tags[2] = t->percent_complete; tags[3] = t->task_due;
+    tags[4] = t->task_start; tags[5] = t->task_complete; tags[6] = PidTagImportance; tags[7] = t->reminder_set;
+    tags[8] = t->reminder_time; tags[9] = t->start_whole; tags[10] = PidTagIconIndex;
+    CHECK(B.folder.open_message(tk, root, mid, false, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.get_properties(msg, root, 11, tags, d) == MAPISTORE_SUCCESS);
+    CHECK(!d[0].error && !strcmp(d[0].data, "IPM.Task"));
+    CHECK(!d[1].error && *(uint32_t *)d[1].data == 1 && !d[2].error && *(double *)d[2].data > 0.39 && *(double *)d[2].data < 0.41);
+    CHECK(!d[3].error && ftv(d[3].data) == ft_utc(2026, 12, 12, 0, 0) && !d[4].error && ftv(d[4].data) == ft_utc(2026, 12, 10, 0, 0));
+    CHECK(!d[5].error && !*(uint8_t *)d[5].data && !d[6].error && *(uint32_t *)d[6].data == 2);
+    CHECK(!d[7].error && *(uint8_t *)d[7].data && !d[8].error && ftv(d[8].data) == ft_utc(2026, 12, 12, 11, 0));
+    CHECK(d[9].error && !d[10].error && *(uint32_t *)d[10].data == 0x500);	/* no appointment time on a task */
+    backend_down();
+    return 0;
+}
+
+static int test_tasks_save(void)
+{
+    struct dav_folder *tk, *cal;
+    const struct dav_cal_tags *t;
+    double half = 0.5, all = 1.0;
+    uint32_t inprog = 1, high = 2, complete = 2, n;
+    uint8_t yes = 1;
+    uint64_t mid, cn;
+    char *name, *body;
+    void *msg;
+
+    CHECK(!cal_up());
+    CHECK((tk = tasks("personal")) != NULL);
+    t = &tk->ctx->cal_tags;
+    CHECK(B.folder.create_message(tk, root, 0x9a9a0001, 0, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, props(8, PidTagMessageClass, "IPM.Task", PidTagSubject, "Tarefa do Outlook",
+                                                 t->task_due, ft_at(ft_utc(2026, 12, 15, 0, 0)), t->task_status, &inprog,
+                                                 t->percent_complete, &half, PidTagImportance, &high, t->reminder_set, &yes,
+                                                 t->reminder_time, ft_at(ft_utc(2026, 12, 15, 12, 0)))) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    CHECK((name = cal_stored_with("SUMMARY:Tarefa do Outlook\r\n", NULL)) != NULL && (body = cal_stored(name)) != NULL);
+    CHECK(strstr(body, "BEGIN:VTODO\r\n") && !strstr(body, "VEVENT") && strstr(body, "DUE;VALUE=DATE:20261215\r\n"));
+    CHECK(strstr(body, "STATUS:IN-PROCESS\r\n") && strstr(body, "PERCENT-COMPLETE:50\r\n") && strstr(body, "PRIORITY:1\r\n"));
+    CHECK(strstr(body, "TRIGGER;VALUE=DATE-TIME:20261215T120000Z\r\n") && !strstr(body, "DTEND") && !strstr(body, "TRANSP"));
+    if (row_of(tk, "Tarefa do Outlook", &mid, &cn, &n)) return 1;
+    CHECK(mid == 0x9a9a0001 && n == 1);
+    /* not an appointment */
+    CHECK((cal = calendar("personal")) != NULL);
+    if (row_of(cal, "Tarefa do Outlook", &mid, &cn, &n)) return 1;
+    CHECK(!mid && n == 0);
+    /* Outlook marks it complete: the due date and the rest stay */
+    CHECK(B.folder.open_message(tk, root, 0x9a9a0001, true, &msg) == MAPISTORE_SUCCESS);
+    CHECK(B.properties.set_properties(msg, props(4, t->task_complete, &yes, t->task_status, &complete, t->percent_complete, &all,
+                                                 t->task_date_completed, ft_at(ft_utc(2026, 12, 16, 0, 0)))) == MAPISTORE_SUCCESS);
+    CHECK(B.message.save(msg, root) == MAPISTORE_SUCCESS);
+    CHECK((body = cal_stored(name)) != NULL);
+    CHECK(strstr(body, "STATUS:COMPLETED\r\n") && strstr(body, "PERCENT-COMPLETE:100\r\n") && strstr(body, "COMPLETED:20261216T000000Z\r\n"));
+    CHECK(strstr(body, "DUE;VALUE=DATE:20261215\r\n") && strstr(body, "SUMMARY:Tarefa do Outlook\r\n"));
     backend_down();
     return 0;
 }
@@ -5905,7 +6001,7 @@ int main(int argc, char **argv)
         || test_cal_busy_table() || test_cal_alarm_only_display_mapped() || test_cal_fields_roundtrip()
         || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule() || test_cal_fix_round1() || test_cal_fix_round2()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll() || test_poll_reports_server_back()
-        || test_cal_list_contexts() || test_cal_contents_rows() || test_cal_ics_incremental() || test_cal_poll_reports()
+        || test_cal_list_contexts() || test_cal_contents_rows() || test_cal_ics_incremental() || test_cal_poll_reports() || test_tasks_split_and_props() || test_tasks_save()
         || test_cal_fp_rows_written() || test_cal_sogo_down_keeps() || test_cal_bad_url_keeps_contacts()
         || test_cal_attendees_recipients() || test_cal_exception_attachments() || test_http_date() || test_deletion_from_index() || test_cal_embedded_message_props()
         || test_cal_save_new_put() || test_cal_save_patch_only_touched() || test_cal_merge_move_vs_rename()

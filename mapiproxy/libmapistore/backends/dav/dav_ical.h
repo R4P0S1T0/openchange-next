@@ -33,8 +33,10 @@ struct dav_ical {
 struct dav_ical *dav_ical_parse(TALLOC_CTX *, const char *text, size_t len);
 char *dav_ical_render(TALLOC_CTX *, const struct dav_ical *);
 
-/* the VEVENT without RECURRENCE-ID, or NULL */
+/* the VEVENT (or VTODO) without RECURRENCE-ID, or NULL */
 struct dav_icomp *dav_ical_master(const struct dav_ical *);
+/* the master is a VTODO: a task (dav://tasks/), not an event */
+bool dav_ical_is_task(const struct dav_ical *);
 /* VEVENTs with RECURRENCE-ID, in file order; *n may be 0 (then NULL) */
 struct dav_icomp **dav_ical_overrides(TALLOC_CTX *, const struct dav_ical *, size_t *n);
 struct dav_icomp *dav_ical_child(const struct dav_icomp *, const char *name, unsigned index);
