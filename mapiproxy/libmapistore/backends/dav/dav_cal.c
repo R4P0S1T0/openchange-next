@@ -530,12 +530,14 @@ _PUBLIC_ struct dav_cal_attendee *dav_cal_attendees(TALLOC_CTX *mem, const struc
 
 	*n = 0;
 	for (i = 0; m && (l = dav_icomp_find(m, "ATTENDEE", i)); i++) {
-		char *role = dav_line_param(mem, l, "ROLE"), *cn = dav_line_param(mem, l, "CN");
+		char *role = dav_line_param(mem, l, "ROLE"), *cn = dav_line_param(mem, l, "CN"), *ps;
 		a = talloc_realloc(mem, a, struct dav_cal_attendee, i + 1);
 		if (!a) { *n = 0; return NULL; }
 		a[i].email = talloc_strdup(a, strip_mailto(l->value));
 		a[i].name = cn ? talloc_strdup(a, cn) : a[i].email;
 		a[i].type = role && strcasecmp(role, "OPT-PARTICIPANT") == 0 ? MAPI_CC : MAPI_TO;
+		ps = dav_line_param(mem, l, "PARTSTAT");
+		a[i].track = !ps ? 0 : !strcasecmp(ps, "ACCEPTED") ? 3 : !strcasecmp(ps, "TENTATIVE") ? 2 : !strcasecmp(ps, "DECLINED") ? 4 : 0;
 		*n = i + 1;
 	}
 	return a;
@@ -587,6 +589,71 @@ _PUBLIC_ bool dav_cal_set_response(TALLOC_CTX *mem, struct dav_ical *ic, const c
 		changed = true;
 	}
 	return changed;
+}
+
+/* CN=name, quoted when it holds ':', ';' or ',' (RFC 5545 3.2; a '"' cannot be quoted and goes) */
+static const char *cn_param(TALLOC_CTX *mem, const char *name)
+{
+	char *v = talloc_strdup(mem, name), *s, *d;
+
+	if (!v) return NULL;
+	for (s = d = v; *s; s++) if (*s != '"') *d++ = *s;
+	*d = '\0';
+	return talloc_asprintf(mem, strpbrk(v, ":;,") ? "CN=\"%s\"" : "CN=%s", v);
+}
+
+_PUBLIC_ bool dav_cal_set_attendees(TALLOC_CTX *mem, struct dav_ical *ic, const struct dav_cal_attendee *a, size_t n,
+				    const char *user, const char *user_name, const char *const *user_addrs)
+{
+	struct dav_icomp	*m = dav_ical_master(ic);
+	struct dav_line		*l;
+	struct old_attendee { char *value; const char **params; } *old;
+	size_t			nold, i, j, k, w;
+	char			*org;
+
+	if (!m || !user || !*user || dav_cal_organized_by_other(ic, user_addrs)) return false;
+	/* copied: the lines move as they change */
+	for (nold = 0; dav_icomp_find(m, "ATTENDEE", nold); nold++);
+	if (!(old = talloc_zero_array(mem, struct old_attendee, nold + 1))) return false;
+	for (i = 0; i < nold; i++) {
+		l = dav_icomp_find(m, "ATTENDEE", i);
+		old[i].value = talloc_strdup(old, l->value);
+		if (!old[i].value || !(old[i].params = talloc_zero_array(old, const char *, l->nparams + 1))) return false;
+		for (j = 0; j < l->nparams; j++) old[i].params[j] = talloc_strdup(old, l->params[j]);
+	}
+	while (dav_icomp_find(m, "ATTENDEE", 0)) dav_icomp_remove(m, "ATTENDEE", 0);
+	for (i = w = 0; i < n; i++) {
+		const char **p;
+
+		if (!a[i].email || !*a[i].email || dav_cal_is_user(a[i].email, user, user_addrs)) continue;	/* Outlook lists the organizer too */
+		for (k = 0; k < nold && strcasecmp(strip_mailto(old[k].value), a[i].email); k++);
+		p = talloc_zero_array(mem, const char *, (k < nold ? talloc_array_length(old[k].params) : 0) + 5);	/* CN ROLE PARTSTAT RSVP NULL */
+		if (!p) return false;
+		j = 0;
+		if (a[i].name && *a[i].name && strcasecmp(a[i].name, a[i].email)) p[j++] = cn_param(p, a[i].name);
+		p[j++] = a[i].type == MAPI_CC ? "ROLE=OPT-PARTICIPANT" : "ROLE=REQ-PARTICIPANT";
+		if (k < nold) {	/* SOGo's line keeps its answer; name and role are Outlook's now */
+			size_t q;
+
+			for (q = 0; old[k].params[q]; q++)
+				if (strncasecmp(old[k].params[q], "ROLE=", 5) && strncasecmp(old[k].params[q], "CN=", 3)) p[j++] = old[k].params[q];
+		} else {
+			p[j++] = "PARTSTAT=NEEDS-ACTION";
+			p[j++] = "RSVP=TRUE";
+		}
+		dav_icomp_set(m, "ATTENDEE", w++, talloc_asprintf(mem, "mailto:%s", a[i].email), p);
+	}
+	if (!w) {	/* no one invited: an appointment again */
+		while (dav_icomp_find(m, "ORGANIZER", 0)) dav_icomp_remove(m, "ORGANIZER", 0);
+		return nold > 0;
+	}
+	if (!dav_icomp_find(m, "ORGANIZER", 0)) {
+		const char *p[] = { user_name && *user_name ? cn_param(mem, user_name) : NULL, NULL };
+
+		if (!(org = talloc_asprintf(mem, "mailto:%s", user))) return false;
+		dav_icomp_set(m, "ORGANIZER", 0, org, p[0] ? p : NULL);
+	}
+	return true;
 }
 
 /* ---- fields ---- */

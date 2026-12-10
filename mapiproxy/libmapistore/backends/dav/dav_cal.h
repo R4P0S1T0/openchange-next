@@ -68,6 +68,7 @@ bool dav_cal_unsupported(const struct dav_ical *);
 struct dav_cal_attendee {
 	char		*name, *email;
 	uint32_t	type;	/* MAPI_TO (required), MAPI_CC (optional) */
+	uint32_t	track;	/* PidTagRecipientTrackStatus from PARTSTAT: 0 none, 2 tentative, 3 accepted, 4 declined */
 };
 /* The ATTENDEE lines of the master, in order. */
 struct dav_cal_attendee *dav_cal_attendees(TALLOC_CTX *, const struct dav_ical *, size_t *n);
@@ -91,6 +92,13 @@ bool dav_cal_set_response(TALLOC_CTX *, struct dav_ical *, const char *const *us
 /* Outlook's dismiss of the series' (or event's) reminder: ACKNOWLEDGED (RFC 9074) on its display alarm, so the
    reminder is not shown again; a series' next one comes after it. false: no reminder. */
 bool dav_cal_acknowledge(struct dav_ical *, time_t now);
+
+/* Outlook's attendee list of the user's own meeting (no ORGANIZER, or the user) as the master's ATTENDEE lines, the
+   user its ORGANIZER; SOGo then invites them and records their answers. An attendee already there keeps its PARTSTAT,
+   a new one needs action; an empty list makes it an appointment again. false: someone else's meeting, or nothing
+   changed. shortcut: overrides keep their own attendees; upgrade when Outlook sends an update of one occurrence. */
+bool dav_cal_set_attendees(TALLOC_CTX *, struct dav_ical *, const struct dav_cal_attendee *, size_t n,
+			   const char *user, const char *user_name, const char *const *user_addrs);
 
 /* The master has an ORGANIZER that is not the user. */
 bool dav_cal_organized_by_other(const struct dav_ical *, const char *const *user_addrs);

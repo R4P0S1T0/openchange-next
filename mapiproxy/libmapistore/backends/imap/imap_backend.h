@@ -274,6 +274,10 @@ enum { IMAP_MT_GOID, IMAP_MT_START, IMAP_MT_END, IMAP_MT_SEQUENCE, IMAP_MT_REPLA
    to its first To recipient (the organizer); NULL for any other draft or without the meeting's UID. */
 char *imap_meeting_reply(TALLOC_CTX *mem_ctx, const struct imap_draft *d, const uint32_t tags[IMAP_MT_COUNT],
 			 const char *attendee, time_t now);
+/* The organizer's own request or cancellation (class IPM.Schedule.Meeting.Request without a subject prefix, or
+   .Canceled): with the calendar on SOGo, SOGo mails it when the event is saved. A forward ("FW: ") is mailed.
+   Outlook marks its own request asfReceived as well (lab), so the appointment state cannot tell a forward. */
+bool imap_meeting_by_calendar(const struct imap_draft *d);
 /* To, Cc and Bcc addresses, without case-insensitive duplicates. */
 uint32_t imap_draft_envelope(const struct imap_draft *d, TALLOC_CTX *mem_ctx, const char ***rcpts);
 
