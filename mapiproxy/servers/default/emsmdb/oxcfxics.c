@@ -633,7 +633,9 @@ static void oxcfxics_push_messageChange_recipients(struct emsmdbp_context *emsmd
 }
 
 /* FIXME: attachment_object should be an emsmdbp_object but we lack time to create the struct */
-static void oxcfxics_push_messageChange_attachment_embedded_message(struct emsmdbp_context *emsmdbp_ctx, uint32_t contextID, struct emsmdbp_object_synccontext *synccontext, struct oxcfxics_sync_data *sync_data, void *attachment)
+static void oxcfxics_push_messageChange_attachments(struct emsmdbp_context *, struct emsmdbp_object_synccontext *, struct oxcfxics_sync_data *, struct emsmdbp_object *);
+
+static void oxcfxics_push_messageChange_attachment_embedded_message(struct emsmdbp_context *emsmdbp_ctx, uint32_t contextID, struct emsmdbp_object_synccontext *synccontext, struct oxcfxics_sync_data *sync_data, struct emsmdbp_object *message_object, void *attachment)
 {
 	TALLOC_CTX			*mem_ctx;
 	enum mapistore_error		ret;
@@ -700,12 +702,25 @@ static void oxcfxics_push_messageChange_attachment_embedded_message(struct emsmd
 		}
 		oxcfxics_ndr_push_properties(sync_data->ndr, sync_data->cutmarks_ndr, emsmdbp_ctx->mstore_ctx->nprops_ctx, properties, data_pointers, retvals);
 	end_embed:
-		ndr_push_uint32(sync_data->ndr, NDR_SCALARS, MetaTagFXDelProp);
-		ndr_push_uint32(sync_data->ndr, NDR_SCALARS, PidTagMessageRecipients);
-		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, 0);
-		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, sync_data->ndr->offset);
-		ndr_push_uint32(sync_data->ndr, NDR_SCALARS, MetaTagFXDelProp);
-		ndr_push_uint32(sync_data->ndr, NDR_SCALARS, PidTagMessageAttachments);
+		/* the embedded message's own recipients and attachments (a forwarded mail's To/Cc and files) */
+		oxcfxics_push_messageChange_recipients(emsmdbp_ctx, sync_data, NULL, msg);
+		{
+			struct emsmdbp_object *att_object, *embedded_object = NULL;
+
+			att_object = emsmdbp_object_attachment_init(mem_ctx, emsmdbp_ctx, message_object->object.message->messageID, message_object);
+			if (att_object) {
+				att_object->backend_object = attachment;
+				embedded_object = emsmdbp_object_message_init(mem_ctx, emsmdbp_ctx, messageID, att_object);
+			}
+			if (embedded_object) {
+				embedded_object->backend_object = embedded_message;
+				oxcfxics_push_messageChange_attachments(emsmdbp_ctx, synccontext, sync_data, embedded_object);
+			}
+			else {
+				ndr_push_uint32(sync_data->ndr, NDR_SCALARS, MetaTagFXDelProp);
+				ndr_push_uint32(sync_data->ndr, NDR_SCALARS, PidTagMessageAttachments);
+			}
+		}
 		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, 0);
 		ndr_push_uint32(sync_data->cutmarks_ndr, NDR_SCALARS, sync_data->ndr->offset);
 		ndr_push_uint32(sync_data->ndr, NDR_SCALARS, EndEmbed);
@@ -766,7 +781,7 @@ static void oxcfxics_push_messageChange_attachments(struct emsmdbp_context *emsm
 					method = *((uint32_t *) data_pointers[0]);
 					if (method == afEmbeddedMessage) {
 						mapistore_message_open_attachment(emsmdbp_ctx->mstore_ctx, contextID, message_object->backend_object, mem_ctx, i, &attachment_object);
-						oxcfxics_push_messageChange_attachment_embedded_message(emsmdbp_ctx, contextID, synccontext, sync_data, attachment_object);
+						oxcfxics_push_messageChange_attachment_embedded_message(emsmdbp_ctx, contextID, synccontext, sync_data, message_object, attachment_object);
 					}
 				}
 

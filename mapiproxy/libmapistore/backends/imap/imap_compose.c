@@ -93,7 +93,7 @@ static char *header_text(TALLOC_CTX *mem_ctx, const char *s)
 }
 
 /* An addr-spec Outlook gave us: one token, no header syntax inside. */
-static bool valid_address(const char *a)
+_PUBLIC_ bool imap_valid_address(const char *a)
 {
 	const unsigned char *p;
 
@@ -160,7 +160,7 @@ static char *address_header(TALLOC_CTX *mem_ctx, const struct imap_draft *d, enu
 		if (r->type != type) {
 			continue;
 		}
-		if (!valid_address(r->address)) {
+		if (!imap_valid_address(r->address)) {
 			*bad = true;
 			return NULL;
 		}
@@ -240,6 +240,24 @@ static struct mailmime *text_part(const char *type, const char *charset, const c
 	return part;
 }
 
+/* CRLF lines of at most 998 octets and no NUL (RFC 5322 2.1.1, RFC 2045 2.8): sendable as 8bit. */
+static bool eightbit_safe(const uint8_t *p, uint32_t n)
+{
+	uint32_t i, col = 0;
+
+	for (i = 0; i < n; i++) {
+		if (p[i] == 0 || (p[i] == '\r' && (i + 1 == n || p[i + 1] != '\n')) ||
+		    (p[i] == '\n' && (i == 0 || p[i - 1] != '\r'))) {
+			return false;
+		}
+		col = p[i] == '\n' ? 0 : col + 1;
+		if (col > 999) {	/* 998 plus the CR */
+			return false;
+		}
+	}
+	return true;
+}
+
 static struct mailmime *attachment_part(TALLOC_CTX *mem_ctx, const struct imap_attachment *a)
 {
 	struct mailmime_content		*content;
@@ -283,7 +301,15 @@ static struct mailmime *attachment_part(TALLOC_CTX *mem_ctx, const struct imap_a
 		mailmime_content_free(content);
 		return NULL;
 	}
-	part = mailmime_new_empty(content, fields);
+	/* A forwarded message goes as it is (RFC 2046 5.2.1: no base64), and as a single part: libetpan
+	   writes a message part's parsed tree, which this one does not have. */
+	if (a->mime_type && strcasecmp(a->mime_type, "message/rfc822") == 0) {
+		/* bytes that are no valid message text (bare LF, NUL, long lines) stay base64 */
+		if (eightbit_safe(a->data, a->size)) mech->enc_type = MAILMIME_MECHANISM_8BIT;
+		part = mailmime_new(MAILMIME_SINGLE, NULL, 0, fields, content, NULL, NULL, NULL, NULL, NULL, NULL);
+	} else {
+		part = mailmime_new_empty(content, fields);
+	}
 	if (!part) {
 		mailmime_content_free(content);
 		mailmime_fields_free(fields);
@@ -501,13 +527,13 @@ _PUBLIC_ char *imap_meeting_reply(TALLOC_CTX *mem_ctx, const struct imap_draft *
 
 	if (!cls && d) cls = draft_prop(d, (PidTagMessageClass & 0xFFFF0000) | PT_STRING8);
 	if (cls) klass = (cls->ulPropTag & 0xFFFF) == PT_UNICODE ? cls->value.lpszW : cls->value.lpszA;
-	if (!klass || !valid_address(attendee)) return NULL;
+	if (!klass || !imap_valid_address(attendee)) return NULL;
 	if (!strcasecmp(klass, "IPM.Schedule.Meeting.Resp.Pos")) partstat = "ACCEPTED";
 	else if (!strcasecmp(klass, "IPM.Schedule.Meeting.Resp.Tent")) partstat = "TENTATIVE";
 	else if (!strcasecmp(klass, "IPM.Schedule.Meeting.Resp.Neg")) partstat = "DECLINED";
 	else return NULL;
 	for (i = 0; !organizer && i < d->recipient_count; i++) {
-		if (d->recipients[i].type == MAPI_TO && valid_address(d->recipients[i].address)) organizer = d->recipients[i].address;
+		if (d->recipients[i].type == MAPI_TO && imap_valid_address(d->recipients[i].address)) organizer = d->recipients[i].address;
 	}
 	tmp = talloc_new(NULL);
 	uid = tmp ? goid_uid(tmp, draft_prop(d, tags[IMAP_MT_GOID]), &instance) : NULL;
@@ -547,7 +573,7 @@ _PUBLIC_ char *imap_compose(TALLOC_CTX *mem_ctx, const struct imap_draft *d, con
 	bool		bad = false;
 	int		col = 0, r;
 
-	if (!d || !valid_address(from_address) || !len) {
+	if (!d || !imap_valid_address(from_address) || !len) {
 		return NULL;
 	}
 	tmp = talloc_new(NULL);

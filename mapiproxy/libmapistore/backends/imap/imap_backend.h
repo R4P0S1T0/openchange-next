@@ -88,6 +88,7 @@ struct imap_attachment {
 	char		*content_id;
 	uint8_t		*data;
 	uint32_t	size;
+	struct imap_message	*message;	/* received mail: the message it belongs to */
 };
 
 struct imap_folder;
@@ -123,6 +124,7 @@ struct imap_message {
 	uint32_t		flags_add, flags_remove;	/* IMAP_FLAG_*, written by save */
 	struct imap_draft	*draft;		/* set once Outlook writes to an unsent message */
 	struct Binary_r		*client_ck, *client_pcl;	/* Outlook's change key/PCL of its upload */
+	struct imap_draft_attachment	*embedded_in;	/* a message Outlook writes into a draft's attachment */
 };
 
 /* An attachment of a draft by number: the draft's array moves as attachments are added. */
@@ -266,6 +268,7 @@ void *imap_change_value(TALLOC_CTX *mem_ctx, struct imap_context *ctx, uint64_t 
 /* imap_compose.c */
 /* RFC 5322 + MIME, 7-bit; Bcc in the headers only with_bcc (stored drafts). NULL when an address
    is not a plain addr-spec. */
+bool imap_valid_address(const char *);
 char *imap_compose(TALLOC_CTX *mem_ctx, const struct imap_draft *d, const char *from_address, const char *from_name,
 		   time_t now, bool with_bcc, size_t *len);
 /* The named properties a meeting response carries, as mapped in the mailbox (0: not mapped). */
@@ -303,6 +306,8 @@ enum mapistore_error imap_message_get_attachment_table(void *message, TALLOC_CTX
 						       uint32_t *row_count);
 /* The attachment a draft attachment handle points at (NULL when gone). */
 struct imap_attachment *imap_draft_attachment_get(void *handle);
+enum mapistore_error imap_message_open_embedded(void *attachment, TALLOC_CTX *mem_ctx, void **message, uint64_t *mid,
+						struct mapistore_message **msg);
 enum mapistore_error imap_message_open_attachment(void *message, TALLOC_CTX *mem_ctx, uint32_t number,
 						  void **attachment);
 

@@ -272,6 +272,100 @@ static void read_envelope(TALLOC_CTX *mem_ctx, struct imap_message_row *row, con
 	}
 }
 
+/* A forwarded message's header fields: a stored message's come from ENVELOPE instead. */
+static char *mailbox_text(TALLOC_CTX *mem_ctx, const struct mailimf_mailbox *mb, bool want_name)
+{
+	char *name;
+
+	if (!mb || !mb->mb_addr_spec) {
+		return NULL;
+	}
+	if (want_name && mb->mb_display_name && (name = imap_decode_header(mem_ctx, mb->mb_display_name)) && name[0]) {
+		return name;
+	}
+	return imap_utf8_clean(mem_ctx, mb->mb_addr_spec, MIN(strlen(mb->mb_addr_spec), MAX_HEADER_TEXT));
+}
+
+static void add_mailbox(TALLOC_CTX *mem_ctx, struct imap_message_row *row, const struct mailimf_mailbox *mb,
+			enum ulRecipClass type, char **display)
+{
+	struct imap_recipient	*r;
+	char			*address = mailbox_text(mem_ctx, mb, false), *name = mailbox_text(mem_ctx, mb, true);
+
+	if (!address || !name || !(r = talloc_realloc(mem_ctx, row->recipients, struct imap_recipient, row->recipient_count + 1))) {
+		return;
+	}
+	row->recipients = r;
+	r[row->recipient_count].type = type;
+	r[row->recipient_count].address = address;
+	r[row->recipient_count].name = name;
+	row->recipient_count++;
+	*display = *display ? talloc_asprintf_append_buffer(*display, "; %s", name) : talloc_strdup(mem_ctx, name);
+}
+
+static void add_address_list(TALLOC_CTX *mem_ctx, struct imap_message_row *row, const struct mailimf_address_list *list,
+			     enum ulRecipClass type, char **display)
+{
+	clistiter *it, *g;
+
+	for (it = list && list->ad_list ? clist_begin(list->ad_list) : NULL; it; it = clist_next(it)) {
+		const struct mailimf_address *a = clist_content(it);
+
+		if (a->ad_type == MAILIMF_ADDRESS_MAILBOX) {
+			add_mailbox(mem_ctx, row, a->ad_data.ad_mailbox, type, display);
+		} else if (a->ad_type == MAILIMF_ADDRESS_GROUP && a->ad_data.ad_group->grp_mb_list) {
+			for (g = clist_begin(a->ad_data.ad_group->grp_mb_list->mb_list); g; g = clist_next(g)) {
+				add_mailbox(mem_ctx, row, clist_content(g), type, display);
+			}
+		}
+	}
+}
+
+static void read_fields(TALLOC_CTX *mem_ctx, struct imap_message_row *row, const struct mailimf_fields *fields)
+{
+	const struct mailimf_date_time	*dt;
+	const struct mailimf_mailbox_list *from;
+	clistiter			*it;
+	char				*v;
+
+	for (it = fields && fields->fld_list ? clist_begin(fields->fld_list) : NULL; it; it = clist_next(it)) {
+		const struct mailimf_field *f = clist_content(it);
+
+		switch (f->fld_type) {
+		case MAILIMF_FIELD_SUBJECT:
+			row->subject = imap_decode_header(mem_ctx, f->fld_data.fld_subject->sbj_value);
+			break;
+		case MAILIMF_FIELD_ORIG_DATE:
+			dt = f->fld_data.fld_orig_date->dt_date_time;
+			row->date = row->internal = date_to_time(dt->dt_year, dt->dt_month, dt->dt_day, dt->dt_hour, dt->dt_min,
+								 dt->dt_sec, dt->dt_zone);
+			break;
+		case MAILIMF_FIELD_MESSAGE_ID:
+			v = f->fld_data.fld_message_id->mid_value;
+			v = v ? talloc_asprintf(mem_ctx, "<%s>", v) : NULL;
+			row->message_id = v ? imap_utf8_clean(mem_ctx, v, strlen(v) < MAX_HEADER_TEXT ? strlen(v) : MAX_HEADER_TEXT) : NULL;
+			break;
+		case MAILIMF_FIELD_FROM:
+			from = f->fld_data.fld_from->frm_mb_list;
+			if (from && from->mb_list && clist_begin(from->mb_list)) {
+				row->from_name = mailbox_text(mem_ctx, clist_content(clist_begin(from->mb_list)), true);
+				row->from_address = mailbox_text(mem_ctx, clist_content(clist_begin(from->mb_list)), false);
+			}
+			break;
+		case MAILIMF_FIELD_TO:
+			add_address_list(mem_ctx, row, f->fld_data.fld_to->to_addr_list, MAPI_TO, &row->display_to);
+			break;
+		case MAILIMF_FIELD_CC:
+			add_address_list(mem_ctx, row, f->fld_data.fld_cc->cc_addr_list, MAPI_CC, &row->display_cc);
+			break;
+		default:
+			break;
+		}
+	}
+	if (!row->display_to) row->display_to = talloc_strdup(mem_ctx, "");
+	if (!row->display_cc) row->display_cc = talloc_strdup(mem_ctx, "");
+}
+
 static void read_static(TALLOC_CTX *mem_ctx, struct imap_message_row *row, const struct mailimap_msg_att_static *st,
 			bool want_recipients)
 {
@@ -765,6 +859,7 @@ static void add_attachment(struct imap_message *m, struct mailmime *mime, const 
 	memset(a, 0, sizeof *a);
 	a->type = IMAP_OBJ_ATTACHMENT;
 	a->number = m->attachment_count;
+	a->message = m;
 	a->data = data;
 	a->size = len;
 	a->filename = name ? imap_decode_header(m, name)
@@ -925,6 +1020,8 @@ static char *header_block(TALLOC_CTX *mem_ctx, const char *raw, size_t len)
 	for (i = 0; i + 3 < len && !end; i++) {
 		if (memcmp(raw + i, "\r\n\r\n", 4) == 0) {
 			end = raw + i + 2;
+		} else if (raw[i] == '\n' && raw[i + 1] == '\n') {
+			end = raw + i + 1;	/* an attached message's bytes can have bare LF */
 		}
 	}
 	return imap_utf8_clean(mem_ctx, raw, end ? (size_t) (end - raw) : len);
@@ -1184,6 +1281,93 @@ _PUBLIC_ enum mapistore_error imap_message_get_data(void *object, TALLOC_CTX *me
 	return MAPISTORE_SUCCESS;
 }
 
+/* A forwarded message: Outlook opens it as a message of its own (RopOpenEmbeddedMessage) */
+static bool is_rfc822(const struct imap_attachment *a)
+{
+	return a->data && a->size && a->mime_type && strcasecmp(a->mime_type, "message/rfc822") == 0;
+}
+
+/* Outlook forwarding as attachment: a new message in a draft's attachment (save_embedded renders it). */
+static enum mapistore_error create_embedded_message(void *attachment, TALLOC_CTX *mem_ctx, void **embedded,
+						    struct mapistore_message **msgp)
+{
+	struct imap_draft_attachment	*h = attachment;
+	struct imap_message		*m;
+
+	if (!h || h->type != IMAP_OBJ_DRAFT_ATTACHMENT || !embedded) {
+		return MAPISTORE_ERR_INVALID_PARAMETER;
+	}
+	m = talloc_zero(mem_ctx, struct imap_message);
+	if (!m || !(m->draft = talloc_zero(m, struct imap_draft)) || !(m->body = talloc_strdup(m, ""))) {
+		talloc_free(m);
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	m->type = IMAP_OBJ_MESSAGE;
+	m->folder = h->message->folder;
+	m->embedded_in = h;
+	m->row.draft = true;
+	m->row.seen = true;
+	if (msgp && imap_message_get_data(m, mem_ctx, msgp) != MAPISTORE_SUCCESS) {
+		talloc_free(m);
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	*embedded = m;
+	return MAPISTORE_SUCCESS;
+}
+
+/* A forwarded message (a message/rfc822 attachment) as a message, read-only like received mail. */
+_PUBLIC_ enum mapistore_error imap_message_open_embedded(void *attachment, TALLOC_CTX *mem_ctx, void **embedded, uint64_t *mid,
+							 struct mapistore_message **msgp)
+{
+	struct imap_attachment	*a = attachment;
+	struct imap_message	*parent, *m;
+	struct mailmime		*mime = NULL;
+	size_t			idx = 0;
+
+	if (a && a->type == IMAP_OBJ_DRAFT_ATTACHMENT) {
+		parent = ((struct imap_draft_attachment *) attachment)->message;
+		a = imap_draft_attachment_get(attachment);
+	} else {
+		parent = a && a->type == IMAP_OBJ_ATTACHMENT ? a->message : NULL;
+	}
+	if (!a || !parent || !embedded) {
+		return MAPISTORE_ERR_INVALID_PARAMETER;
+	}
+	if (!is_rfc822(a)) {
+		return MAPISTORE_ERR_NOT_FOUND;
+	}
+	m = talloc_zero(mem_ctx, struct imap_message);
+	if (!m) {
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	m->type = IMAP_OBJ_MESSAGE;
+	m->folder = parent->folder;
+	m->row.size = a->size;
+	m->row.seen = true;
+	m->headers = header_block(m, (const char *) a->data, a->size);
+	if (mailmime_parse((const char *) a->data, a->size, &idx, &mime) == MAILIMF_NO_ERROR && mime) {
+		if (mime->mm_type == MAILMIME_MESSAGE) {
+			read_fields(m, &m->row, mime->mm_data.mm_message.mm_fields);
+		}
+		walk_mime(m, mime, 0);
+		mailmime_free(mime);
+	}
+	m->row.has_attachments = m->attachment_count > 0;
+	if (!m->body && m->html) {
+		m->body = html_to_text(m, m->html);
+	}
+	if (!m->body) {
+		m->body = talloc_strdup(m, "");
+	}
+	if (msgp && imap_message_get_data(m, mem_ctx, msgp) != MAPISTORE_SUCCESS) {
+		talloc_free(m);
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	if (mid) *mid = 0;
+	*embedded = m;
+	return MAPISTORE_SUCCESS;
+}
+
 _PUBLIC_ enum mapistore_error imap_attachment_properties(struct imap_attachment *a, TALLOC_CTX *mem_ctx, uint16_t count,
 							 enum MAPITAGS *tags, struct mapistore_property_data *data)
 {
@@ -1195,7 +1379,7 @@ _PUBLIC_ enum mapistore_error imap_attachment_properties(struct imap_attachment 
 
 		switch (tags[i]) {
 		case PidTagAttachNumber:	v = imap_long(mem_ctx, a->number); break;
-		case PidTagAttachMethod:	v = imap_long(mem_ctx, 1); break; /* afByValue */
+		case PidTagAttachMethod:	v = imap_long(mem_ctx, is_rfc822(a) ? 5 : 1); break; /* afEmbeddedMessage, afByValue */
 		case PidTagAttachSize:		v = imap_long(mem_ctx, a->size); break;
 		case PidTagRenderingPosition:	v = imap_long(mem_ctx, 0xFFFFFFFF); break;
 		case PidTagAttachFlags:		v = imap_long(mem_ctx, 0); break;
@@ -1206,7 +1390,8 @@ _PUBLIC_ enum mapistore_error imap_attachment_properties(struct imap_attachment 
 		case PidTagAttachExtension:	v = dot ? talloc_strdup(mem_ctx, dot) : NULL; break;
 		case PidTagAttachMimeTag:	v = talloc_strdup(mem_ctx, a->mime_type); break;
 		case PidTagAttachContentId:	v = a->content_id ? talloc_strdup(mem_ctx, a->content_id) : NULL; break;
-		case PidTagAttachDataBinary:	v = binary(mem_ctx, a->data, a->size); break;
+		/* a forwarded message is read with RopOpenEmbeddedMessage (PidTagAttachDataObject) */
+		case PidTagAttachDataBinary:	v = is_rfc822(a) ? NULL : binary(mem_ctx, a->data, a->size); break;
 		default:			v = NULL; break;
 		}
 		data[i].data = v;
@@ -1876,6 +2061,60 @@ saved:
 	return MAPISTORE_SUCCESS;
 }
 
+/* A forwarded message Outlook wrote into a draft's attachment: the attachment becomes that message, as
+   message/rfc822. Into received mail (a full upload of it) it is dropped, like the attachment. */
+static enum mapistore_error save_embedded(struct imap_message *m)
+{
+	struct imap_attachment	*a = imap_draft_attachment_get(m->embedded_in);
+	struct imap_draft	*d = m->draft, *pd = m->embedded_in->message->draft, copy;
+	const struct SPropValue	*when = NULL;
+	time_t			t = time(NULL);
+	uint32_t		i;
+	size_t			len = 0;
+	char			*raw;
+
+	if (!a || !pd) {
+		return MAPISTORE_SUCCESS;
+	}
+	for (i = 0; d->props && i < d->props->cValues; i++) {
+		if (d->props->lpProps[i].ulPropTag == PidTagClientSubmitTime ||
+		    (!when && d->props->lpProps[i].ulPropTag == PidTagMessageDeliveryTime)) {
+			when = &d->props->lpProps[i];
+		}
+	}
+	if (when) {
+		t = nt_time_to_unix(((uint64_t) when->value.ft.dwHighDateTime << 32) | when->value.ft.dwLowDateTime);
+	}
+	/* its recipients are history, never delivered: one that is no SMTP address drops only itself */
+	copy = *d;
+	copy.recipients = talloc_array(m, struct imap_recipient, d->recipient_count ? d->recipient_count : 1);
+	if (!copy.recipients) {
+		return MAPISTORE_ERR_NO_MEMORY;
+	}
+	for (i = 0, copy.recipient_count = 0; i < d->recipient_count; i++) {
+		if (imap_valid_address(d->recipients[i].address)) {
+			copy.recipients[copy.recipient_count++] = d->recipients[i];
+		}
+	}
+	/* its own sender; the user's when Outlook gave none as SMTP */
+	raw = imap_compose(pd, &copy, d->from_address, d->from_name, t, false, &len);
+	if (!raw) {
+		raw = imap_compose(pd, &copy, m->folder->ctx->username, NULL, t, false, &len);
+	}
+	talloc_free(copy.recipients);
+	if (!raw) {
+		return MAPISTORE_ERR_INVALID_PARAMETER;
+	}
+	a->data = (uint8_t *) raw;
+	a->size = len;
+	a->mime_type = talloc_strdup(pd, "message/rfc822");
+	if (!a->filename) {
+		a->filename = talloc_asprintf(pd, "%s.eml", d->subject && d->subject[0] ? d->subject : "message");
+	}
+	pd->dirty = true;
+	return MAPISTORE_SUCCESS;
+}
+
 static enum mapistore_error save(void *message, TALLOC_CTX *mem_ctx)
 {
 	struct imap_message	*m = message;
@@ -1884,9 +2123,15 @@ static enum mapistore_error save(void *message, TALLOC_CTX *mem_ctx)
 	if (!m || m->type != IMAP_OBJ_MESSAGE) {
 		return MAPISTORE_ERR_INVALID_PARAMETER;
 	}
+	if (m->embedded_in) {
+		return save_embedded(m);
+	}
 	if (m->draft) {
 		conn = imap_context_conn(m->folder->ctx);
 		return conn ? save_draft(m, conn) : MAPISTORE_ERR_CONN_REFUSED;
+	}
+	if (!m->row.uid) {
+		return MAPISTORE_SUCCESS;	/* an attached message: no IMAP flags to store */
 	}
 	if (!m->flags_add && !m->flags_remove) {
 		record_client_change(m);
@@ -2110,5 +2355,7 @@ _PUBLIC_ void imap_message_fill(struct mapistore_backend *backend)
 	backend->folder.create_message = create_message;
 	backend->properties.set_properties = set_properties;
 	backend->message.open_attachment = open_attachment;
+	backend->message.open_embedded_message = imap_message_open_embedded;
+	backend->message.create_embedded_message = create_embedded_message;
 	backend->message.get_attachment_table = get_attachment_table;
 }

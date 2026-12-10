@@ -104,7 +104,8 @@ static const char odd_messages[][600] = {
     "Content-Type: text/plain; charset=x-no-such-charset\r\n\r\nCaf\xe9 bytes\r\n",
     "From: x@example.invalid\r\nSubject: Forward\r\nMIME-Version: 1.0\r\n"
     "Content-Type: multipart/mixed; boundary=\"f\"\r\n\r\n--f\r\nContent-Type: text/plain\r\n\r\nSee below\r\n"
-    "--f\r\nContent-Type: message/rfc822\r\n\r\nFrom: y@example.invalid\r\nSubject: Inner\r\n\r\nInner body\r\n--f--\r\n",
+    "--f\r\nContent-Type: message/rfc822\r\n\r\nFrom: Why <y@example.invalid>\r\nTo: Zed <z@example.invalid>\r\n"
+    "Subject: Inner\r\n\r\nInner body\r\n--f--\r\n",
     "From: x@example.invalid\r\nSubject: Raw \xff\xfe bytes\r\n\r\nBody\r\n",
 };
 
@@ -762,6 +763,30 @@ static int test_malformed_mime_opens(void)
         if (i == 2) CHECK(count == 1); /* the forwarded message */
     }
     CHECK(open_message("Odd", 3, &msg, d) == 0 && strcmp(d[3].data, "Raw \xef\xbf\xbd\xef\xbf\xbd bytes") == 0);
+    /* the forwarded message opens as a message of its own (afEmbeddedMessage, RopOpenEmbeddedMessage) */
+    {
+        static enum MAPITAGS at[] = { PidTagAttachMethod };
+        static enum MAPITAGS it[] = { PidTagSubject, PidTagBody, PidTagDisplayTo, PidTagSenderName };
+        struct mapistore_property_data ad[1], idd[4];
+        struct mapistore_message *im = NULL;
+        const char *addr = NULL;
+        void *att, *inner = NULL;
+        uint64_t imid = 1;
+        CHECK(open_message("Odd", 2, &msg, d) == 0);
+        CHECK(imap_message_open_attachment(msg, root, 0, &att) == MAPISTORE_SUCCESS);
+        CHECK(imap_properties_get(att, root, 1, at, ad) == MAPISTORE_SUCCESS && ad[0].error == 0 && *(uint32_t *) ad[0].data == 5);
+        CHECK(imap_message_open_embedded(att, root, &inner, &imid, &im) == MAPISTORE_SUCCESS && inner && imid == 0);
+        CHECK(imap_properties_get(inner, root, 4, it, idd) == MAPISTORE_SUCCESS);
+        CHECK(idd[0].error == 0 && strcmp(idd[0].data, "Inner") == 0);
+        CHECK(idd[1].error == 0 && strstr(idd[1].data, "Inner body"));
+        CHECK(idd[2].error == 0 && strcmp(idd[2].data, "Zed") == 0);
+        CHECK(idd[3].error == 0 && strcmp(idd[3].data, "Why") == 0);
+        CHECK(im && im->recipients_count == 1 && recipient(im, 0, "smtp", PidTagSmtpAddress, &addr) == 0 &&
+              addr && strcmp(addr, "z@example.invalid") == 0);
+        /* a plain attachment is not a message */
+        CHECK(open_message("Projects", 1, &msg, d) == 0 && imap_message_open_attachment(msg, root, 0, &att) == MAPISTORE_SUCCESS);
+        CHECK(imap_message_open_embedded(att, root, &inner, &imid, NULL) == MAPISTORE_ERR_NOT_FOUND);
+    }
     return 0;
 }
 
@@ -2160,6 +2185,66 @@ static int test_reopened_draft_attachments(void)
     return 0;
 }
 
+/* Forward as attachment: Outlook writes the message into a new attachment of a draft; it goes as
+   message/rfc822 and reads back as a message. */
+static int test_forward_as_attachment(void)
+{
+    static enum MAPITAGS it[] = { PidTagSubject, PidTagBody };
+    struct mapistore_property_data idd[2];
+    struct mapistore_message *im = NULL;
+    void *drafts, *msg, *att, *inner, *again;
+    uint32_t aid = 0;
+    size_t len = 0;
+    char *raw;
+    CHECK(ops());
+    drafts = context_for("Drafts");
+    CHECK(drafts && ops()->folder.create_message(drafts, root, 0x9a01, 0, &msg) == MAPISTORE_SUCCESS && msg);
+    if (set_string(msg, PidTagSubject, "Fw: Inner2")) return 1;
+    CHECK(ops()->message.create_attachment(msg, root, &att, &aid) == MAPISTORE_SUCCESS);
+    CHECK(ops()->message.create_embedded_message(att, root, &inner, &im) == MAPISTORE_SUCCESS && inner && im);
+    if (set_string(inner, PidTagSubject, "Inner2") || set_string(inner, PidTagBody, "Forwarded body")) return 1;
+    /* the forwarded mail's own recipients are history: an address that is no SMTP one drops only itself */
+    {
+        enum MAPITAGS tags[] = { PR_DISPLAY_NAME_UNICODE, PR_EMAIL_ADDRESS_UNICODE };
+        struct SPropTagArray columns = { .cValues = 2, .aulPropTag = tags };
+        struct mapistore_message_recipient r[2];
+        void *d0[2] = { "Zed", "z@example.invalid" };
+        void *d1[2] = { "Carlos", "/o=First Organization/ou=Exchange/cn=Recipients/cn=carlos" };
+        memset(r, 0, sizeof r);
+        r[0].type = MAPI_TO; r[0].data = d0;
+        r[1].type = MAPI_CC; r[1].data = d1;
+        CHECK(ops()->message.modify_recipients(inner, &columns, 2, r) == MAPISTORE_SUCCESS);
+    }
+    CHECK(ops()->message.save(inner, root) == MAPISTORE_SUCCESS);
+    raw = imap_compose(root, ((struct imap_message *) msg)->draft, "alice@example.invalid", NULL, 1793000000, false, &len);
+    CHECK(raw && strstr(raw, "Content-Type: message/rfc822") && strstr(raw, "Subject: Inner2"));
+    CHECK(strstr(raw, "z@example.invalid") && !strstr(raw, "cn=carlos") && strstr(raw, "Content-Transfer-Encoding: 8bit"));
+    CHECK(imap_message_open_embedded(att, root, &again, NULL, NULL) == MAPISTORE_SUCCESS);
+    CHECK(imap_properties_get(again, root, 2, it, idd) == MAPISTORE_SUCCESS);
+    CHECK(!idd[0].error && strcmp(idd[0].data, "Inner2") == 0 && !idd[1].error && strstr(idd[1].data, "Forwarded body"));
+    /* an attached message has no IMAP UID: a flag Outlook sets on it saves as a no-op */
+    if (set_long(again, PidTagFlagStatus, 2)) return 1;
+    CHECK(ops()->message.save(again, root) == MAPISTORE_SUCCESS);
+
+    /* bytes with bare LF and a Message-ID that is no UTF-8: headers end at the empty line, the ID is cleaned,
+       and the part goes base64, not 8bit */
+    {
+        static enum MAPITAGS ht[] = { PidTagTransportMessageHeaders, PidTagInternetMessageId };
+        static const char lf[] = "Message-ID: <\xff@example.invalid>\nSubject: LF\n\nbody line\n";
+        struct imap_attachment *a = imap_draft_attachment_get(att);
+        struct mapistore_property_data hd[2];
+        CHECK(a);
+        a->data = (uint8_t *) talloc_memdup(root, lf, sizeof lf - 1); a->size = sizeof lf - 1;
+        CHECK(imap_message_open_embedded(att, root, &again, NULL, NULL) == MAPISTORE_SUCCESS);
+        CHECK(imap_properties_get(again, root, 2, ht, hd) == MAPISTORE_SUCCESS);
+        CHECK(!hd[0].error && !strstr(hd[0].data, "body line"));
+        CHECK(!hd[1].error && !strchr(hd[1].data, '\xff'));
+        raw = imap_compose(root, ((struct imap_message *) msg)->draft, "alice@example.invalid", NULL, 1793000000, false, &len);
+        CHECK(raw && strstr(raw, "Content-Type: message/rfc822") && !strstr(raw, "Subject: LF"));
+    }
+    return 0;
+}
+
 /* A long non-ASCII filename survives (#5). */
 static int test_long_attachment_name(void)
 {
@@ -3095,7 +3180,7 @@ int main(int argc, char **argv)
         test_delete_folder_rules() || test_compose_round_trip() || test_meeting_reply() || test_meeting_by_calendar() || test_draft_save_and_edit() ||
         test_fai_create_denied() || test_outbox_provisioned() || test_submit_sends_and_files() ||
         test_submit_refusal_keeps_outbox() || test_submit_delete_after() || test_submit_size_refused() ||
-        test_reopened_draft_attachments() || test_long_attachment_name() || test_submit_unresolved_recipient() ||
+        test_reopened_draft_attachments() || test_forward_as_attachment() || test_long_attachment_name() || test_submit_unresolved_recipient() ||
         test_change_numbers_from_id_counter() || test_one_off_entry_ids() ||
         test_reply_subject_prefix() || test_move_already_filed() || test_created_sent_item_not_draft() ||
         test_client_change_key_kept() || test_uploaded_received_message_copies_original() ||

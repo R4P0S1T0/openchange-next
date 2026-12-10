@@ -458,7 +458,7 @@ Known limits, for later milestones:
   The compose stalls reported in acceptance did not come from the server:
   of 8,667 requests on 2026-11-05/06, 19 took more than a second, the
   slowest before the idle-connection fix or during a service restart.
-- Embedded-message attachments (forward as attachment,
+- Until 2026-12-10 (now supported, see MAPIHTTP.md), embedded-message attachments (forward as attachment,
   RopOpenEmbeddedMessage) are not supported by the IMAP backend.
 - FAI messages in IMAP subfolders are refused. ICS did not download the
   FAI messages kept in openchangedb; since 2026-12-10 it does (below).
