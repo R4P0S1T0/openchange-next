@@ -253,3 +253,19 @@ class MessagePropertyValuesMigration(Migration):
     @classmethod
     def unapply(cls, cur):
         cur.execute("ALTER TABLE `messages_properties` MODIFY `value` VARCHAR(512) NOT NULL")
+
+
+@migration('openchangedb', 3)
+class FolderPropertyValuesMigration(Migration):
+
+    description = 'folder property values hold the deleted-message list (up to 4 KiB, base64)'
+
+    @classmethod
+    def apply(cls, cur, **kwargs):
+        cur.execute("ALTER TABLE `folders_properties` MODIFY `value` MEDIUMTEXT NULL")
+        cur.execute("ALTER TABLE `mailboxes_properties` MODIFY `value` MEDIUMTEXT NULL")
+
+    @classmethod
+    def unapply(cls, cur):
+        cur.execute("ALTER TABLE `folders_properties` MODIFY `value` VARCHAR(512) NULL")
+        cur.execute("ALTER TABLE `mailboxes_properties` MODIFY `value` VARCHAR(512) NULL")

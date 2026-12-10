@@ -74,6 +74,8 @@ struct openchangedb_context {
 	enum MAPISTATUS (*message_delete)(struct openchangedb_context *, const char *, uint64_t, uint64_t);
 	enum MAPISTATUS (*message_get_property)(TALLOC_CTX *, struct openchangedb_context *, void *, uint32_t, void **);
 	enum MAPISTATUS (*message_set_properties)(TALLOC_CTX *, struct openchangedb_context *, void *, struct SRow *);
+	/* the tags a message holds; NULL: the backend cannot tell (MAPI_E_NO_SUPPORT) */
+	enum MAPISTATUS (*message_get_proptags)(TALLOC_CTX *, struct openchangedb_context *, void *, struct SPropTagArray **);
 
 	enum MAPISTATUS (*transaction_start)(struct openchangedb_context *);
 	enum MAPISTATUS (*transaction_commit)(struct openchangedb_context *);

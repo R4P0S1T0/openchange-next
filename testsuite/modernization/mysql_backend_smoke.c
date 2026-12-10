@@ -34,6 +34,9 @@ void mapistore_set_errno(int status) { }
 const char *openchangedb_property_get_attribute(uint32_t tag)
 { assert(tag == PR_DISPLAY_NAME_UNICODE); return "PidTagDisplayName"; }
 
+uint32_t openchangedb_property_get_tag(const char *attr)
+{ return !strcmp(attr, "PidTagChangeNumber") ? PidTagChangeNumber : !strcmp(attr, "Unknown7ff10102") ? 0x7FF10102 : 0; }
+
 #define CHECK(c) do { if (!(c)) { \
     fprintf(stderr, "SQL backend check failed at %d: %s\n", __LINE__, #c); return 1; \
 } } while (0)
@@ -72,6 +75,17 @@ int main(void)
         CHECK(message_save(&backend, &message, 0) == MAPI_E_NOT_ENOUGH_MEMORY);
         CHECK(queries == 4 && !strcmp(last_query, "ROLLBACK"));
         allow_queries = false; queries = 0;
+    }
+    {
+        /* the tags ICS sends of an openchangedb message: known names, Unknown%.8x, the subject column */
+        const char *names[] = {"PidTagChangeNumber", "Unknown7ff10102", "name"}, *values[] = {"1", "AA==", "x"};
+        struct SPropTagArray *tags = NULL;
+        message.properties.names = names; message.properties.values = values; message.properties.size = 3;
+        message.normalized_subject = "s";
+        CHECK(message_get_proptags(ctx, &backend, &message, &tags) == MAPI_E_SUCCESS && tags->cValues == 3);
+        CHECK(tags->aulPropTag[0] == PidTagChangeNumber && tags->aulPropTag[1] == 0x7FF10102 &&
+              tags->aulPropTag[2] == PidTagNormalizedSubject);
+        message.normalized_subject = NULL;
     }
     fail_escape = false;
     CHECK(set_mapistoreURI(&backend, "user'", 1, "uri\\'") == MAPI_E_CALL_FAILED);

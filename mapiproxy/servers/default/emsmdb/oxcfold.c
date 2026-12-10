@@ -670,12 +670,6 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopDeleteMessages(TALLOC_CTX *mem_ctx,
 		goto delete_message_response;
 	}
 
-	if (!emsmdbp_is_mapistore(parent_object) ) {
-		OC_DEBUG(0, "Got parent folder not in mapistore\n");
-		mapi_repl->error_code = MAPI_E_NO_SUPPORT;
-		goto delete_message_response;
-	}
-
 	contextID = emsmdbp_get_contextID(parent_object);
 	owner = emsmdbp_get_owner(parent_object);
 	for (i = 0; i < count; ++i) {
@@ -694,6 +688,7 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopDeleteMessages(TALLOC_CTX *mem_ctx,
 		}
 
 		/* soft in the indexing either way: ICS still reports the deletion to the user's other clients */
+		if (!emsmdbp_is_mapistore(parent_object)) continue;	/* openchangedb: recorded by the delete */
 		ret = mapistore_indexing_record_del_mid(emsmdbp_ctx->mstore_ctx, contextID, owner, mid, MAPISTORE_SOFT_DELETE);
 		if (ret != MAPISTORE_SUCCESS) {
 			mapi_repl->error_code = MAPI_E_CALL_FAILED;

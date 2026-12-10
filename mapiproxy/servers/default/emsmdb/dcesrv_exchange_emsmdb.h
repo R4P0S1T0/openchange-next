@@ -378,6 +378,11 @@ bool emsmdbp_fai_is_native(struct emsmdbp_object *);
 uint32_t emsmdbp_table_row_position(struct emsmdbp_object_table *, uint32_t);
 void emsmdbp_message_commit_streams(struct emsmdbp_context *, uint32_t);
 enum mapistore_error emsmdbp_folder_delete_message(struct emsmdbp_context *, struct emsmdbp_object *, uint64_t, uint8_t);
+/* a folder's binary property: its deleted openchangedb messages (emsmdbp_native_messages_gone) */
+#define EMSMDBP_NATIVE_GONE	0x7FF10102
+#define EMSMDBP_NATIVE_GONE_MAX	512
+enum MAPISTATUS emsmdbp_native_message_stamp(struct emsmdbp_context *, void *);
+struct UI8Array_r *emsmdbp_native_messages_gone(TALLOC_CTX *, struct emsmdbp_context *, uint64_t);
 struct emsmdbp_object *emsmdbp_object_mailbox_init(TALLOC_CTX *, struct emsmdbp_context *, const char *, bool);
 struct emsmdbp_object *emsmdbp_object_folder_init(TALLOC_CTX *, struct emsmdbp_context *, uint64_t, struct emsmdbp_object *);
 enum MAPISTATUS      emsmdbp_folder_get_folder_count(struct emsmdbp_context *, struct emsmdbp_object *, uint32_t *);

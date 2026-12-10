@@ -602,6 +602,11 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSaveChangesMessage(TALLOC_CTX *mem_ctx,
 	case false:
 		/* Outlook releases the stream it wrote (its rules blob) after this save: commit it first. */
 		emsmdbp_message_commit_streams(emsmdbp_ctx, rec->handle);
+		retval = emsmdbp_native_message_stamp(emsmdbp_ctx, object->backend_object);
+		if (retval != MAPI_E_SUCCESS) {
+			mapi_repl->error_code = retval;
+			goto end;
+		}
 		retval = openchangedb_message_save(emsmdbp_ctx->oc_ctx, object->backend_object, flags);
 		OC_DEBUG(0, "openchangedb_save_message: retval = 0x%x\n", retval);
 		if (retval != MAPI_E_SUCCESS) {

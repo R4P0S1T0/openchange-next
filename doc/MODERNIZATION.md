@@ -460,10 +460,34 @@ Known limits, for later milestones:
   slowest before the idle-connection fix or during a service restart.
 - Embedded-message attachments (forward as attachment,
   RopOpenEmbeddedMessage) are not supported by the IMAP backend.
-- FAI messages in IMAP subfolders are refused; ICS does not download the
-  FAI messages kept in openchangedb.
+- FAI messages in IMAP subfolders are refused. ICS did not download the
+  FAI messages kept in openchangedb; since 2026-12-10 it does (below).
 - The libcheck openchangedb suites (LDB and MySQL) fail in their fixtures,
   so the MySQL-only fixes above were verified in the lab, not by a test.
+
+### openchangedb messages in cached mode (2026-12-10)
+
+ICS sent nothing of an openchangedb table, so in cached mode the rules,
+views and Quick Steps kept in openchangedb (the FAI messages of a backend
+root folder), and the items of openchangedb folders such as Notes, never
+reached the user's other PCs. Now:
+
+- Each save of an openchangedb message gives it a change number, as folders
+  get one. A message saved before this gets one when ICS first reads it.
+- ICS lists the rows of openchangedb tables and sends each message with its
+  own properties (`openchangedb_message_get_proptags`): its table only lists
+  a folder's. The change key is the server's XID of the change. The
+  predecessor change list is the one Outlook uploaded, plus that XID.
+- Messages of openchangedb folders can be deleted (RopDeleteMessages and
+  cached-mode deletes answered MAPI_E_NO_SUPPORT or MAPI_E_INVALID_OBJECT).
+  Each deletion is recorded on the folder (property `0x7FF10102`, the last
+  512), so ICS tells the other clients. On MySQL that list needs
+  openchangedb migration 3 (`openchange_migrate`), which widens the folder
+  and mailbox property values.
+
+Left: FAI messages in IMAP subfolders are still refused; the properties
+RopSynchronizationConfigure excludes are not filtered out of an openchangedb
+message's own.
 
 ## Stage B: Outlook server rules as Sieve (2026-11-13)
 
