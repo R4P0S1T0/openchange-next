@@ -142,6 +142,20 @@ class MigrationDBTests(unittest.TestCase):
         self.assertEqual(cur.fetchone()[0], 70000)
         cur.close()
 
+    def test_folder_property_values_hold_deleted_message_list(self):
+        # emsmdb keeps up to 512 deleted message IDs (4 KiB, base64) on a folder or mailbox root.
+        MigrationManager.migrations = self.builtin_migrations
+        manager = MigrationManager(self.db, self.db_name, 'test_migrations')
+        manager.migrate('openchangedb')
+        cur = self.db.cursor()
+        cur.execute('USE `{}`'.format(self.db_name))
+        for table in ('folders_properties', 'mailboxes_properties'):
+            cur.execute('SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS '
+                        'WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND COLUMN_NAME = %s',
+                        (self.db_name, table, 'value'))
+            self.assertGreaterEqual(cur.fetchone()[0], 4096 * 4 // 3 + 4)
+        cur.close()
+
     def named_properties_manager(self, version):
         MigrationManager.migrations = self.builtin_migrations
         manager = MigrationManager(self.db, self.db_name, 'test_migrations')

@@ -1007,6 +1007,42 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
         req.u.mapi_SaveChangesMessage.SaveFlags = KeepOpenReadWrite;
         h4[0] = h4[1];
         CHECK(EcDoRpc_RopSaveChangesMessage(session, session->ctx, &req, &repl, h4, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        /* ICS sends it: openchangedb gives no recipient columns (crashed the server, ultrareview) */
+        {
+            struct emsmdbp_object *nm = NULL;
+            struct mapistore_message *mm = NULL;
+            struct emsmdbp_object_synccontext *nsc = talloc_zero(session, struct emsmdbp_object_synccontext);
+            struct oxcfxics_sync_data *nsd = talloc_zero(session, struct oxcfxics_sync_data);
+            CHECK(nsc && nsd && (nsd->ndr = ndr_push_init_ctx(nsd)) && (nsd->cutmarks_ndr = ndr_push_init_ctx(nsd)));
+            CHECK(emsmdbp_object_message_open(session, session->ctx, ipm_folder, ipm, nmid, false, &nm, &mm) == MAPISTORE_SUCCESS);
+            oxcfxics_push_messageChange_recipients(session->ctx, nsd, nm, mm);
+            oxcfxics_push_messageChange_attachments(session->ctx, nsc, nsd, nm);
+            CHECK(nsd->ndr->offset > 0);
+            /* a message saved before change numbers (none yet): saves on one handle (KeepOpenReadWrite)
+               each store a newer one */
+            {
+                uint64_t cn[2], omid;
+                void *old = NULL;
+                struct emsmdbp_object *om = NULL;
+                int k;
+                CHECK(mapistore_indexing_get_new_folderID(session->ctx->mstore_ctx, &omid) == MAPISTORE_SUCCESS);
+                CHECK(openchangedb_message_create(session, session->ctx->oc_ctx, "alice@example.invalid", omid, ipm, false, &old) == MAPI_E_SUCCESS);
+                CHECK(openchangedb_message_save(session->ctx->oc_ctx, old, 0) == MAPI_E_SUCCESS);
+                CHECK(emsmdbp_object_message_open(session, session->ctx, ipm_folder, ipm, omid, true, &om, NULL) == MAPISTORE_SUCCESS);
+                for (k = 0; k < 2; k++) {
+                    struct emsmdbp_object *re = NULL;
+                    void *v = NULL;
+                    CHECK(emsmdbp_native_message_stamp(session->ctx, om->backend_object) == MAPI_E_SUCCESS);
+                    CHECK(openchangedb_message_save(session->ctx->oc_ctx, om->backend_object, 0) == MAPI_E_SUCCESS);
+                    CHECK(emsmdbp_object_message_open(session, session->ctx, ipm_folder, ipm, omid, false, &re, NULL) == MAPISTORE_SUCCESS);
+                    CHECK(openchangedb_message_get_property(re, session->ctx->oc_ctx, re->backend_object, PidTagChangeNumber, &v) == MAPI_E_SUCCESS && v);
+                    cn[k] = *(uint64_t *) v;
+                    talloc_free(re);
+                }
+                CHECK(cn[1] > cn[0]);
+            }
+            talloc_free(nm);
+        }
         memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
         h4[0] = ih->handle;
         req.opnum = op_MAPI_DeleteMessages;

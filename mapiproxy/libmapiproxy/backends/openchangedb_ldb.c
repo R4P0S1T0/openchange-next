@@ -2176,6 +2176,10 @@ static enum MAPISTATUS message_save(struct openchangedb_context *self,
 			talloc_free(mem_ctx);
 			return MAPI_E_CALL_FAILED;
 		}
+		/* saved: a later save on this handle replaces, never re-adds */
+		for (i = 0; i < msg->res->msgs[0]->num_elements; i++) {
+			el[i].flags = 0;
+		}
 		talloc_free(mem_ctx);
 		break;
 	}

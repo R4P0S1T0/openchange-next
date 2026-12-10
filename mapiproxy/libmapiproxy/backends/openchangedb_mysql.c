@@ -3610,6 +3610,26 @@ static enum MAPISTATUS message_delete(struct openchangedb_context *self, const c
 	OPENCHANGE_RETVAL_IF(!mem_ctx, MAPI_E_NOT_ENOUGH_MEMORY, NULL);
 	escaped_username = _sql(mem_ctx, username);
 	OPENCHANGE_RETVAL_IF(!escaped_username, MAPI_E_NOT_ENOUGH_MEMORY, mem_ctx);
+	if (!public) {
+		uint64_t mailbox_id, mailbox_folder_id;
+
+		retval = get_mailbox_ids_by_name(conn, username, &mailbox_id, &mailbox_folder_id, NULL);
+		OPENCHANGE_RETVAL_IF(retval != MAPI_E_SUCCESS, retval, mem_ctx);
+		/* messages of the mailbox root have no folder row (message_create) */
+		if (folder_id == mailbox_folder_id) {
+			sql = talloc_asprintf(mem_ctx,
+				"DELETE FROM messages WHERE message_id = %"PRIu64
+				"  AND mailbox_id = %"PRIu64" AND folder_id IS NULL",
+				message_id, mailbox_id);
+			OPENCHANGE_RETVAL_IF(!sql, MAPI_E_NOT_ENOUGH_MEMORY, mem_ctx);
+			retval = status(execute_query(conn, sql));
+			if (retval == MAPI_E_SUCCESS && mysql_affected_rows(conn) == 0) {
+				retval = MAPI_E_NOT_FOUND;
+			}
+			talloc_free(mem_ctx);
+			return retval;
+		}
+	}
 	sql = talloc_asprintf(mem_ctx,
 		"DELETE msg FROM messages msg "
 		"JOIN folders f ON f.id = msg.folder_id"

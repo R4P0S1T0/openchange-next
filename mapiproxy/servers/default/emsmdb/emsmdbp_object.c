@@ -172,7 +172,9 @@ enum MAPISTATUS emsmdbp_native_message_stamp(struct emsmdbp_context *emsmdbp_ctx
 
 /* The IDs of a folder's deleted openchangedb messages (8 bytes each, little-endian, newest last), so ICS
    reports the deletion to the other clients; openchangedb keeps no other trace of them.
-   shortcut: the last EMSMDBP_NATIVE_GONE_MAX only; a client offline for longer keeps older ones. */
+   shortcut: the last EMSMDBP_NATIVE_GONE_MAX only; a client offline for longer keeps older ones.
+   shortcut: unlocked read-modify-write, two sessions deleting in one folder at once can lose one
+   record; append under a backend lock if that shows up. */
 static void emsmdbp_native_message_gone(struct emsmdbp_context *emsmdbp_ctx, uint64_t fid, uint64_t mid)
 {
 	TALLOC_CTX		*mem_ctx = talloc_new(NULL);
@@ -194,7 +196,10 @@ static void emsmdbp_native_message_gone(struct emsmdbp_context *emsmdbp_ctx, uin
 	if (p.value.bin.lpb) {
 		if (keep) memcpy(p.value.bin.lpb, old->lpb + (old->cb / 8 - keep) * 8, keep * 8);
 		for (i = 0; i < 8; i++) p.value.bin.lpb[keep * 8 + i] = (mid >> (8 * i)) & 0xff;
-		openchangedb_set_folder_properties(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, fid, &row);
+		if (openchangedb_set_folder_properties(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, fid, &row)
+		    != MAPI_E_SUCCESS) {
+			OC_DEBUG(0, "deletion of 0x%.16"PRIx64" not recorded on folder 0x%.16"PRIx64"\n", mid, fid);
+		}
 	}
 	talloc_free(mem_ctx);
 }

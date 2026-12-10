@@ -559,7 +559,8 @@ static void oxcfxics_push_messageChange_recipients(struct emsmdbp_context *emsmd
 
 	min_string_value_buffer = oxcfxics_compute_cutmark_min_value_buffer(PT_UNICODE);
 
-	if (msg) {
+	/* openchangedb messages come without recipient columns */
+	if (msg && msg->columns) {
 		local_mem_ctx = talloc_new(NULL);
 
 		if (SPropTagArray_find(*msg->columns, PidTagDisplayName, &cn_idx) == MAPI_E_NOT_FOUND
