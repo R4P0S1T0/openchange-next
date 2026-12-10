@@ -21,6 +21,18 @@
      <ExternalUrl>https://mail.example.invalid/mapi/nspi/?MailboxId=78d66dbf-bec6-8c3f-b4aa-150451ce5c0c@mail.example.invalid</ExternalUrl>
     </AddressBook>
    </Protocol>
+   <Protocol>
+    <OOFUrl>https://mail.example.invalid/EWS/Exchange.asmx</OOFUrl>
+    <Type>EXHTTP</Type>
+    <Server>mail.example.invalid</Server>
+    <SSL>On</SSL>
+    <CertPrincipalName>None</CertPrincipalName>
+    <AuthPackage>basic</AuthPackage>
+    <ServerExclusiveConnect>on</ServerExclusiveConnect>
+    <ASUrl>https://mail.example.invalid/EWS/Exchange.asmx</ASUrl>
+    <EwsUrl>https://mail.example.invalid/EWS/Exchange.asmx</EwsUrl>
+    <EmwsUrl>https://mail.example.invalid/EWS/Exchange.asmx</EmwsUrl>
+   </Protocol>
   </Account>
  </Response>
 </Autodiscover>

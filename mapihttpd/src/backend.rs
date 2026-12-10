@@ -88,6 +88,14 @@ pub trait Backend: Send + Sync {
     /// Asks the mapistore backends what other clients changed since the session's last poll; true when
     /// the session now has notifications queued for its next Execute.
     fn poll_changes(&self, id: SessionId) -> impl Future<Output = bool> + Send;
+    /// Sends a VFREEBUSY request (RFC 6638) to the calendar server as `user`; the schedule-response body,
+    /// None when no backend answers.
+    fn freebusy(
+        &self,
+        user: String,
+        password: Password,
+        request: String,
+    ) -> impl Future<Output = Option<String>> + Send;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +115,10 @@ pub enum Call {
         kind: FolderChange,
     },
     PollChanges(SessionId),
+    FreeBusy {
+        user: String,
+        request: String,
+    },
 }
 
 /// Records every call; answers from the scripted queues, failing once they are empty.
@@ -119,6 +131,8 @@ pub struct FakeBackend {
     pub watch: Mutex<Option<WatchParams>>,
     /// What poll_changes answers, in order; false once empty.
     pub polls: Mutex<VecDeque<bool>>,
+    /// What freebusy answers, in order; None once empty.
+    pub freebusy: Mutex<VecDeque<Option<String>>>,
 }
 
 impl FakeBackend {
@@ -181,6 +195,11 @@ impl Backend for FakeBackend {
         let next = self.polls.lock().unwrap().pop_front();
         next.unwrap_or(false)
     }
+
+    async fn freebusy(&self, user: String, _password: Password, request: String) -> Option<String> {
+        self.record(Call::FreeBusy { user, request });
+        self.freebusy.lock().unwrap().pop_front().flatten()
+    }
 }
 
 /// Stands in for EMSMDB in builds without the C library: every Connect fails closed.
@@ -210,11 +229,16 @@ impl Backend for NoBackend {
     async fn poll_changes(&self, _: SessionId) -> bool {
         false
     }
+
+    async fn freebusy(&self, _: String, _: Password, _: String) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(feature = "c-backend")]
 pub mod c {
     use super::{Backend, ConnectParams, Connected, FolderChange, WatchParams, EC_RPC_FAILED};
+    use crate::auth::Password;
     use crate::ffi;
     use crate::session::SessionId;
     use std::collections::HashMap;
@@ -245,6 +269,7 @@ pub mod c {
         },
         WatchParams(oneshot::Sender<Option<WatchParams>>),
         PollChanges(SessionId, oneshot::Sender<bool>),
+        FreeBusy(String, Password, String, oneshot::Sender<Option<String>>),
     }
 
     /// One OS thread makes every C call and owns every C session handle.
@@ -349,6 +374,9 @@ pub mod c {
                     let pending = sessions.get_mut(&id).is_some_and(|s| s.poll_changes());
                     let _ = reply.send(pending);
                 }
+                Job::FreeBusy(user, password, request, reply) => {
+                    let _ = reply.send(ffi::freebusy(&user, &password, &request));
+                }
             }
         }
     }
@@ -408,6 +436,17 @@ pub mod c {
             self.ask(|reply| Job::PollChanges(id, reply))
                 .await
                 .unwrap_or(false)
+        }
+
+        async fn freebusy(
+            &self,
+            user: String,
+            password: Password,
+            request: String,
+        ) -> Option<String> {
+            self.ask(|reply| Job::FreeBusy(user, password, request, reply))
+                .await
+                .flatten()
         }
     }
 

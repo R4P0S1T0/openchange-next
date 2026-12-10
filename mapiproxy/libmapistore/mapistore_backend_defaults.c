@@ -54,6 +54,12 @@ static enum mapistore_error mapistore_op_defaults_forget_credentials(const char 
 	return MAPISTORE_SUCCESS;
 }
 
+static enum mapistore_error mapistore_op_defaults_freebusy(TALLOC_CTX *mem_ctx, const char *username, const char *password,
+							   const char *request, char **reply)
+{
+	return MAPISTORE_ERR_NOT_IMPLEMENTED;
+}
+
 static enum mapistore_error mapistore_op_defaults_poll_changes(struct mapistore_connection_info *conn_info, TALLOC_CTX *mem_ctx,
 							       struct mapistore_change **list, size_t *n)
 {
@@ -430,6 +436,7 @@ extern enum mapistore_error mapistore_backend_init_defaults(struct mapistore_bac
 	backend->backend.set_credentials = mapistore_op_defaults_set_credentials;
 	backend->backend.forget_credentials = mapistore_op_defaults_forget_credentials;
 	backend->backend.poll_changes = mapistore_op_defaults_poll_changes;
+	backend->backend.freebusy = mapistore_op_defaults_freebusy;
 
 	/* context operations */
 	backend->context.get_path = mapistore_op_defaults_get_path;

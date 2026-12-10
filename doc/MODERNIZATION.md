@@ -776,6 +776,33 @@ for DAV:getlastmodified (SOGo writes a numeric UTC offset there) before falling 
 Lab deployment note: `make install` does not install `liboc_emsmdb.so`; copy it from
 `mapiproxy/servers/` to the library directory and restart the daemon.
 
+
+## M6 free/busy: colleagues' availability when scheduling (2026-12-09)
+
+Branch `m6-freebusy`. Outlook asks for free/busy over EWS, not MAPI: `POST /EWS/Exchange.asmx`
+`GetUserAvailability` is now served by mapihttpd (`ews.rs`, same Basic login as `/mapi/`). Each
+mailbox's busy times come from the CalDAV free/busy of SOGo (a VFREEBUSY request on the
+organizer's schedule outbox) through a new mapistore `freebusy` operation; `Detailed` and
+`MergedOnly` views, working hours, and suggestions (one result per day) are answered.
+
+What Outlook needs, found in the lab with M365 Outlook 16.0.19127:
+
+- Autodiscover must announce EWS in an EXHTTP protocol block (`<Type>` as an element, a `<Server>`,
+  `ASUrl`/`EwsUrl`/`OOFUrl`), as Exchange 2019 answers MAPI/HTTP clients. With EXCH/EXPR blocks only
+  the Room Finder asks; the Scheduling Assistant grid shows "No information" without any request;
+- the response must use the Exchange namespaces as Exchange writes them (types unprefixed, with
+  their own `xmlns`): with a `t:` prefix the Room Finder drops the answer;
+- NSPI gives users PidTagAddressBookHomeMessageDatabase and PidTagAddressBookObjectGuid.
+
+Acceptance (lab, Outlook cached mode): a new meeting with a second lab user shows that user busy in
+the grid at the time of an event created for them in SOGo webmail. The other calls Outlook makes
+around it get fixed answers: no room lists, mail tips off (GetServiceConfiguration) and none per
+recipient (GetMailTips), out of office off (GetUserOofSettings; this server keeps no OOF state).
+Any other EWS request is a 400, logged with its operation name.
+
+After a daemon restart Outlook needs no restart: the request in flight gets "context not found" (10)
+and Outlook binds again (NSPI) or connects again (EMSMDB) by itself. A dialog open at that moment,
+such as the address book, can show "The connection to Microsoft Exchange is unavailable" once.
 ## Status on 2026-10-28
 
 The complete default native build and selected Python components now build/run with modern

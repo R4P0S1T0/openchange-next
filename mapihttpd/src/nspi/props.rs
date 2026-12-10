@@ -42,6 +42,8 @@ pub const USER_TAGS: &[u32] = &[
     0x0FF8_0102, // PidTagMappingSignature
     0x3902_0102, // PidTagTemplateid
     0x800F_101F, // PidTagAddressBookProxyAddresses
+    0x8006_001F, // PidTagAddressBookHomeMessageDatabase
+    0x8C6D_0102, // PidTagAddressBookObjectGuid
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +105,23 @@ pub fn user_value(e: &Entry, id: u16, ctx: &Ctx<'_>) -> Option<Value> {
         }
         0x0FF8 => Some(Value::Bin(GUID_NSPI.to_vec())),
         0x800F => Some(Value::MvStr(vec![format!("SMTP:{}", e.address)])),
+        // Outlook looks up a recipient's free/busy (availability service) only for a mailbox user,
+        // which it tells from a home mailbox database: without one the scheduling grid stays blank.
+        0x8006 => e.legacy_dn.find("/cn=Recipients/").map(|end| {
+            Value::Str(Some(format!(
+                "{}/cn=Configuration/cn=Servers/cn=OPENCHANGE/cn=Microsoft Private MDB",
+                &e.legacy_dn[..end]
+            )))
+        }),
+        // Outlook reads it before it asks the availability service for the recipient's free/busy.
+        // The mailbox GUID Autodiscover announces, in the binary GUID layout (first three fields LE).
+        0x8C6D => {
+            let mut g = crate::autodiscover::mailbox_guid_bytes(&e.address);
+            g[..4].reverse();
+            g[4..6].reverse();
+            g[6..8].reverse();
+            Some(Value::Bin(g.to_vec()))
+        }
         _ => None,
     }
 }
@@ -287,6 +306,40 @@ mod tests {
         assert_eq!(
             (id[0], &id[4..20], &id[28..]),
             (0x87, &[7u8; 16][..], &e.mid.to_le_bytes()[..])
+        );
+    }
+
+    #[test]
+    fn test_home_mdb_follows_legacy_dn() {
+        let e = teste();
+        let ctx = Ctx {
+            flags: 0,
+            server_guid: &[7; 16],
+        };
+        let org = &e.legacy_dn[..e.legacy_dn.find("/cn=Recipients/").unwrap()];
+        assert_eq!(
+            user_value(&e, 0x8006, &ctx),
+            Some(Value::Str(Some(format!(
+                "{org}/cn=Configuration/cn=Servers/cn=OPENCHANGE/cn=Microsoft Private MDB"
+            ))))
+        );
+    }
+
+    #[test]
+    fn test_object_guid_is_the_mailbox_guid() {
+        let e = teste();
+        let ctx = Ctx {
+            flags: 0,
+            server_guid: &[7; 16],
+        };
+        let Some(Value::Bin(g)) = user_value(&e, 0x8C6D, &ctx) else {
+            panic!()
+        };
+        let text = crate::autodiscover::mailbox_guid_bytes(&e.address);
+        assert_eq!(g.len(), 16);
+        assert_eq!(
+            (&g[..4], &g[8..]),
+            (&[text[3], text[2], text[1], text[0]][..], &text[8..])
         );
     }
 

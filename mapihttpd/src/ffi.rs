@@ -12,7 +12,7 @@ pub struct OcEmsmdbSession {
 }
 
 #[cfg(feature = "c-backend")]
-pub use linked::{connect, init, watch_params};
+pub use linked::{connect, freebusy, init, watch_params};
 
 #[cfg(feature = "c-backend")]
 mod linked {
@@ -64,6 +64,12 @@ mod linked {
             port: *mut u16,
             master_user: *mut *mut c_char,
             master_password: *mut *mut c_char,
+        ) -> u32;
+        pub(super) fn oc_emsmdb_freebusy(
+            username: *const c_char,
+            password: *const c_char,
+            request: *const c_char,
+            reply: *mut *mut c_char,
         ) -> u32;
         pub(super) fn oc_emsmdb_free(p: *mut std::ffi::c_void);
         #[allow(dead_code)] // the session table keeps the Connect user instead
@@ -121,6 +127,28 @@ mod linked {
             }),
             _ => None,
         }
+    }
+
+    /// The calendar server's schedule-response to a VFREEBUSY request; None on any failure.
+    pub fn freebusy(user: &str, password: &Password, request: &str) -> Option<String> {
+        let (user, password, request) = (
+            CString::new(user).ok()?,
+            CString::new(password.expose()).ok()?,
+            CString::new(request).ok()?,
+        );
+        let mut reply = ptr::null_mut();
+        // SAFETY: the three strings are NUL-terminated and outlive the call; reply points at a live local.
+        let status = unsafe {
+            oc_emsmdb_freebusy(
+                user.as_ptr(),
+                password.as_ptr(),
+                request.as_ptr(),
+                &mut reply,
+            )
+        };
+        // SAFETY: C set reply to NULL or a string it malloc()ed for us; it is taken once.
+        let reply = unsafe { take(reply) };
+        (status == 0).then_some(reply).flatten()
     }
 
     /// Returns the session with its display name and DN prefix.

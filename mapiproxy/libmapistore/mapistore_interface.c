@@ -494,6 +494,13 @@ _PUBLIC_ enum mapistore_error mapistore_forget_credentials(struct mapistore_cont
 	return mapistore_backend_forget_credentials(username);
 }
 
+/* Free/busy of other users (see backend.freebusy); needs no session, only the user's verified password. */
+_PUBLIC_ enum mapistore_error mapistore_freebusy(TALLOC_CTX *mem_ctx, const char *username, const char *password,
+						 const char *request, char **reply)
+{
+	return mapistore_backend_freebusy(mem_ctx, username, password, request, reply);
+}
+
 /* The session's changes from other clients (see backend.poll_changes); username must be the session's. */
 _PUBLIC_ enum mapistore_error mapistore_poll_changes(struct mapistore_context *mstore_ctx, const char *username, TALLOC_CTX *mem_ctx,
 						     struct mapistore_change **listp, size_t *np)

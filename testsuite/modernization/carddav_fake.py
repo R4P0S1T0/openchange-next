@@ -5,7 +5,8 @@ Usage: carddav_fake.py [--caldav] <port-file> <state-dir>
 Serves http://127.0.0.1:<port>/dav/u/Contacts/ with Basic auth u/p, one book "personal".
 With --caldav it serves /dav/u/Calendar/ instead: calendars "personal" (VEVENT+VTODO) and "tarefas" (VTODO only),
 *.ics items, calendar-multiget, MKCALENDAR (a new calendar has no component set), and the principal /dav/u/ with
-calendar-user-address-set (two mailto: addresses; /_ctl/noprincipal makes the principal answer 404).
+calendar-user-address-set (two mailto: addresses; /_ctl/noprincipal makes the principal answer 404) and
+schedule-outbox-URL, whose POST answers every ATTENDEE of a VFREEBUSY request with one busy hour.
 The port goes to <port-file> once listening; <state-dir>/requests.log gets "METHOD path status".
 Test controls (no auth): POST /_ctl/edit?path=P[&set=LINE], /_ctl/delete?path=P (act as another client;
 set replaces the lines with LINE's name and parameters, or adds LINE),
@@ -31,6 +32,7 @@ AUTH = "Basic dTpw"  # u:p
 lock = threading.Lock()
 CAL = False
 PRINCIPAL = "/dav/u/"
+OUTBOX = "/dav/u/Calendar/outbox/"
 S = {"noprincipal": False, "fail": 0, "slow": 0.0, "invalidate": False, "serve": "", "version": 0, "conflict": 0}
 books = {"personal": {"name": "Personal", "items": {}, "counter": 1794920000, "changes": []}}
 
@@ -167,6 +169,8 @@ class H(BaseHTTPRequestHandler):
                 return self.xml(207, f.read())
         if m == "REPORT" and b"sync-collection" in data and self.headers.get("Depth") != "0":
             return self.send(400)  # RFC 6578: sync-collection is Depth 0
+        if CAL and m == "POST" and path == OUTBOX:
+            return self.outbox(data)
         key, name = split(path)
         book = books.get(key) if key else None
         if CAL and m == "PROPFIND" and path == PRINCIPAL:
@@ -219,8 +223,22 @@ class H(BaseHTTPRequestHandler):
             return self.send(404)
         self.xml(207, ms("<D:response><D:href>%s</D:href><D:propstat><D:prop><C:calendar-user-address-set>"
                          "<D:href>mailto:u@example.com</D:href><D:href>mailto:u.alias@example.com</D:href>"
-                         "</C:calendar-user-address-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
-                         "</D:response>" % PRINCIPAL, ' xmlns:C="urn:ietf:params:xml:ns:caldav"'))
+                         "</C:calendar-user-address-set><C:schedule-outbox-URL><D:href>%s</D:href>"
+                         "</C:schedule-outbox-URL></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
+                         "</D:response>" % (PRINCIPAL, OUTBOX), ' xmlns:C="urn:ietf:params:xml:ns:caldav"'))
+
+    def outbox(self, data):
+        if self.headers.get("Content-Type", "").split(";")[0] != "text/calendar" or b"BEGIN:VFREEBUSY" not in data:
+            return self.send(400)
+        out = ""
+        for who in re.findall(rb"^ATTENDEE:(\S+)\r$", data, re.M):
+            out += ("<C:response><C:recipient>%s</C:recipient><C:request-status>2.0;Success</C:request-status>"
+                    "<C:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VFREEBUSY\r\n"
+                    "FREEBUSY:20261209T120000Z/20261209T130000Z\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+                    "</C:calendar-data></C:response>" % who.decode())
+        self.send(200, ('<?xml version="1.0" encoding="utf-8"?><C:schedule-response '
+                        'xmlns:C="urn:ietf:params:xml:ns:caldav">%s</C:schedule-response>' % out).encode(),
+                  "text/xml; charset=utf-8")
 
     def propfind(self, data=b""):
         if CAL and b"current-user-principal" in data:

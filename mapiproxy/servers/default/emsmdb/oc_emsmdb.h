@@ -52,6 +52,10 @@ uint32_t oc_emsmdb_poll_changes(oc_emsmdb_session *session, uint32_t *pending);
 /* Where the IMAP backend reaches Dovecot (smb.conf mapistore:imap_*), for a watcher of the same mailboxes.
    Strings are malloc()ed, freed with oc_emsmdb_free; MAPI_E_NOT_FOUND when not configured. */
 uint32_t oc_emsmdb_imap_watch_params(char **host, uint16_t *port, char **master_user, char **master_password);
+/* M6: free/busy of other users. request is a VFREEBUSY iCalendar request (RFC 6638), sent to the calendar server
+   as username with the password the transport verified; *reply (malloc()ed, freed with oc_emsmdb_free) is the
+   server's schedule-response. MAPI_E_NO_SUPPORT when no backend offers free/busy. */
+uint32_t oc_emsmdb_freebusy(const char *username, const char *password, const char *request, char **reply);
 void	 oc_emsmdb_free(void *p);
 /* The session's mailbox owner; NULL for no session. */
 const char *oc_emsmdb_username(oc_emsmdb_session *session);

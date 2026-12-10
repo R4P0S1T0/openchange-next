@@ -2149,8 +2149,27 @@ const char *const *dav_context_user_addrs(struct dav_context *ctx)
 	return (const char *const *) ctx->user_addrs;
 }
 
+/* Free/busy goes through the calendar server only: without dav_calendar_url another backend may answer. */
+static enum mapistore_error dav_freebusy_op(TALLOC_CTX *mem_ctx, const char *username, const char *password,
+					    const char *request, char **reply)
+{
+	TALLOC_CTX		*tmp;
+	struct dav_http		*h;
+	char			*home;
+	enum mapistore_error	ret;
+
+	if (!dav_backend_settings() || !dav_backend_settings()->cal_template) return MAPISTORE_ERR_NOT_IMPLEMENTED;
+	if (!(tmp = talloc_new(NULL))) return MAPISTORE_ERR_NO_MEMORY;
+	home = home_url(tmp, username, DAV_KIND_CALENDAR);
+	h = home ? dav_http_new(tmp, home, username, password) : NULL;
+	ret = h ? dav_freebusy(h, mem_ctx, request, reply) : MAPISTORE_ERR_NO_MEMORY;
+	talloc_free(tmp);
+	return ret;
+}
+
 void dav_folder_fill(struct mapistore_backend *backend)
 {
+	backend->backend.freebusy = dav_freebusy_op;
 	backend->backend.poll_changes = dav_poll_changes;
 	backend->backend.list_contexts = dav_list_contexts;
 	backend->backend.create_context = dav_create_context;

@@ -251,6 +251,7 @@ static enum mapistore_error dav_do(struct dav_http *h, const char *method, const
 struct resp {
 	char	*href, *etag, *displayname, *token, *data, *lastmod;
 	char	*princ, **addrs;	/* current-user-principal href; calendar-user-address-set hrefs */
+	char	*outbox;		/* schedule-outbox-URL href */
 	size_t	naddr;
 	bool	book, dir, cal, has_set, vevent;
 	int	status;
@@ -264,7 +265,7 @@ struct pst {
 	char		*token;		/* of the multistatus itself */
 	struct resp	cur, ps;
 	int		ps_status, bad;
-	bool		in_resp, in_ps, in_rt, in_cup, in_cuas, in_set, err;
+	bool		in_resp, in_ps, in_rt, in_cup, in_cuas, in_obx, in_set, err;
 	const char	*collect;	/* element whose text is gathered */
 	char		*text;
 	size_t		tlen;
@@ -306,6 +307,8 @@ static void XMLCALL on_start(void *ud, const XML_Char *name, const XML_Char **at
 		s->in_cup = true;
 	} else if (!strcmp(name, NS_CAL "calendar-user-address-set")) {
 		s->in_cuas = true;
+	} else if (!strcmp(name, NS_CAL "schedule-outbox-URL")) {
+		s->in_obx = true;
 	} else if (!strcmp(name, NS_CAL "supported-calendar-component-set")) {
 		s->in_set = true;
 		s->ps.has_set = true;
@@ -352,6 +355,8 @@ static void leaf_done(struct pst *s, const char *name)
 	if (!v) { s->err = true; return; }
 	if (name == leaves[0] && s->in_cup) {
 		s->ps.princ = v;
+	} else if (name == leaves[0] && s->in_obx) {
+		s->ps.outbox = v;
 	} else if (name == leaves[0] && s->in_cuas) {
 		s->ps.addrs = talloc_realloc(s->mem, s->ps.addrs, char *, s->ps.naddr + 1);
 		if (!s->ps.addrs) { s->err = true; return; }
@@ -389,6 +394,8 @@ static void XMLCALL on_end(void *ud, const XML_Char *name)
 		s->in_cup = false;
 	} else if (!strcmp(name, NS_CAL "calendar-user-address-set")) {
 		s->in_cuas = false;
+	} else if (!strcmp(name, NS_CAL "schedule-outbox-URL")) {
+		s->in_obx = false;
 	} else if (!strcmp(name, NS_CAL "supported-calendar-component-set")) {
 		s->in_set = false;
 	} else if (!strcmp(name, NS_DAV "propstat")) {
@@ -405,6 +412,7 @@ static void XMLCALL on_end(void *ud, const XML_Char *name)
 			s->cur.has_set |= s->ps.has_set;
 			s->cur.vevent |= s->ps.vevent;
 			if (s->ps.princ) s->cur.princ = s->ps.princ;
+			if (s->ps.outbox) s->cur.outbox = s->ps.outbox;
 			if (s->ps.addrs) { s->cur.addrs = s->ps.addrs; s->cur.naddr = s->ps.naddr; }
 		} else if (!s->bad) {
 			s->bad = s->ps_status;
@@ -811,4 +819,34 @@ enum mapistore_error dav_user_addresses(struct dav_http *h, TALLOC_CTX *mem_ctx,
 done:
 	talloc_free(tmp);
 	return MAPISTORE_SUCCESS;
+}
+
+/* RFC 6638 3.2: the principal's schedule-outbox-URL, then a POST of the VFREEBUSY request to it. */
+enum mapistore_error dav_freebusy(struct dav_http *h, TALLOC_CTX *mem_ctx, const char *request, char **reply)
+{
+	static const char *const hdrs[] = { "Content-Type: text/calendar; charset=utf-8", NULL };
+	TALLOC_CTX *tmp = talloc_new(NULL);
+	struct pst s;
+	struct buf b;
+	char *princ = NULL, *outbox = NULL;
+	enum mapistore_error err;
+	long st;
+	size_t i;
+
+	*reply = NULL;
+	if (!tmp) return MAPISTORE_ERR_NO_MEMORY;
+	err = prop0(h, tmp, h->base_path, "<current-user-principal/>", &s);
+	for (i = 0; !err && i < s.n && !princ; i++) princ = s.r[i].princ;
+	if (!err && !princ) err = MAPISTORE_ERR_NOT_FOUND;
+	if (!err) err = prop0(h, tmp, href_path(princ), "<C:schedule-outbox-URL/>", &s);
+	for (i = 0; !err && i < s.n && !outbox; i++) outbox = s.r[i].outbox;
+	if (!err && !outbox) err = MAPISTORE_ERR_NOT_FOUND;
+	if (!err) err = dav_do(h, "POST", href_path(outbox), hdrs, request, &st, &b);
+	if (!err) {
+		err = status_err(st);
+		if (!err && !(*reply = talloc_strndup(mem_ctx, b.p ? b.p : "", b.len))) err = MAPISTORE_ERR_NO_MEMORY;
+		free(b.p);
+	}
+	talloc_free(tmp);
+	return err;
 }
