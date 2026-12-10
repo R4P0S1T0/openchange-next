@@ -48,6 +48,7 @@ fixture and the native library directories in `LD_LIBRARY_PATH` (see Makefile).
 | `--ou NAME` | `Exchange Administrative Group (FYDIBOHF23SPDLT)` |
 | `--session-idle-seconds SECONDS` | `1800`; positive idle timeout |
 | `--notification-wait-seconds SECONDS` | `300`; positive wait with EventPending 0 |
+| `--dav-poll-seconds SECONDS` | `10`; how often each session asks SOGo for CalDAV/CardDAV changes made elsewhere (SOGo cannot push) |
 | `--smb-conf PATH` | Required with `c-backend`; native provider configuration |
 | `--directory-snapshot PATH` | `/var/lib/openchange/directory.tsv`; GAL for `/mapi/nspi/` |
 

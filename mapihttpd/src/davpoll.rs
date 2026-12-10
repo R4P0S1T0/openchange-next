@@ -1,4 +1,4 @@
-//! M6: every 60 s each EMSMDB session asks the backend what other clients changed (CardDAV address
+//! M6: every 10 s (--dav-poll-seconds) each EMSMDB session asks the backend what other clients changed (CardDAV address
 //! books edited in webmail or on a phone); when that queued notifications, its NotificationWait returns.
 
 use crate::auth::Authenticator;
@@ -11,7 +11,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
-pub const POLL_EVERY: Duration = Duration::from_secs(60);
+/// SOGo cannot push; one poll is a PROPFIND per kind (about 15 ms each on the lab), so 10 s costs little.
+pub const POLL_EVERY: Duration = Duration::from_secs(10);
 
 enum Msg {
     Start(SessionId, Arc<SessionSignal>),
