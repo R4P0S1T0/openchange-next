@@ -3803,13 +3803,16 @@ static enum MAPISTATUS message_get_proptags(TALLOC_CTX *mem_ctx, struct openchan
 
 	tags = talloc_zero(mem_ctx, struct SPropTagArray);
 	OPENCHANGE_RETVAL_IF(!tags, MAPI_E_NOT_ENOUGH_MEMORY, NULL);
-	tags->aulPropTag = talloc_zero_array(tags, enum MAPITAGS, msg->properties.size + 1);
+	tags->aulPropTag = talloc_zero_array(tags, enum MAPITAGS, msg->properties.size + 2);
 	OPENCHANGE_RETVAL_IF(!tags->aulPropTag, MAPI_E_NOT_ENOUGH_MEMORY, tags);
 	for (i = 0; i < msg->properties.size; i++) {
 		tag = openchangedb_property_get_tag(msg->properties.names[i]);
 		if (tag) tags->aulPropTag[tags->cValues++] = (enum MAPITAGS) tag;
 	}
-	if (msg->normalized_subject) tags->aulPropTag[tags->cValues++] = PidTagNormalizedSubject;
+	if (msg->normalized_subject) {
+		tags->aulPropTag[tags->cValues++] = PidTagNormalizedSubject;
+		tags->aulPropTag[tags->cValues++] = PidTagSubject;
+	}
 	*tagsp = tags;
 	return MAPI_E_SUCCESS;
 }
@@ -3872,6 +3875,20 @@ static enum MAPISTATUS message_get_property(TALLOC_CTX *parent_ctx,
 	} else if (proptag == PidTagNormalizedSubject) {
 		retval = MAPI_E_SUCCESS;
 		*data = talloc_strdup(parent_ctx, msg->normalized_subject);
+		OPENCHANGE_RETVAL_IF(!*data, MAPI_E_NOT_ENOUGH_MEMORY, mem_ctx);
+		goto end;
+	} else if (proptag == PidTagSubject && msg->normalized_subject) {
+		/* never stored: Outlook saves the prefix and the normalized subject, and a cached-mode client that
+		   downloads the message (a Note) takes its title from the subject */
+		const char *prefix = "";
+
+		for (i = 0; i < msg->properties.size; i++) {
+			if (strcmp(msg->properties.names[i], "PidTagSubjectPrefix") == 0 && msg->properties.values[i]) {
+				prefix = msg->properties.values[i];
+			}
+		}
+		retval = MAPI_E_SUCCESS;
+		*data = talloc_asprintf(parent_ctx, "%s%s", prefix, msg->normalized_subject);
 		OPENCHANGE_RETVAL_IF(!*data, MAPI_E_NOT_ENOUGH_MEMORY, mem_ctx);
 		goto end;
 	}

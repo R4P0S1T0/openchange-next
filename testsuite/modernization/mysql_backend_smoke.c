@@ -31,6 +31,8 @@ void *__wrap__talloc_zero(const void *ctx, size_t size, const char *name)
 
 void mapistore_set_errno(int status) { }
 
+const char *nil_string = "<nil>";
+
 const char *openchangedb_property_get_attribute(uint32_t tag)
 { assert(tag == PR_DISPLAY_NAME_UNICODE); return "PidTagDisplayName"; }
 
@@ -78,13 +80,17 @@ int main(void)
     }
     {
         /* the tags ICS sends of an openchangedb message: known names, Unknown%.8x, the subject column */
-        const char *names[] = {"PidTagChangeNumber", "Unknown7ff10102", "name"}, *values[] = {"1", "AA==", "x"};
+        const char *names[] = {"PidTagChangeNumber", "Unknown7ff10102", "PidTagSubjectPrefix"}, *values[] = {"1", "AA==", "RE: "};
         struct SPropTagArray *tags = NULL;
+        void *subject = NULL;
         message.properties.names = names; message.properties.values = values; message.properties.size = 3;
         message.normalized_subject = "s";
-        CHECK(message_get_proptags(ctx, &backend, &message, &tags) == MAPI_E_SUCCESS && tags->cValues == 3);
+        CHECK(message_get_proptags(ctx, &backend, &message, &tags) == MAPI_E_SUCCESS && tags->cValues == 4);
         CHECK(tags->aulPropTag[0] == PidTagChangeNumber && tags->aulPropTag[1] == 0x7FF10102 &&
-              tags->aulPropTag[2] == PidTagNormalizedSubject);
+              tags->aulPropTag[2] == PidTagNormalizedSubject && tags->aulPropTag[3] == PidTagSubject);
+        /* the subject is never stored: prefix plus normalized subject (a Note's title, lab 2026-12-10) */
+        CHECK(message_get_property(ctx, &backend, &message, PidTagSubject, &subject) == MAPI_E_SUCCESS &&
+              strcmp(subject, "RE: s") == 0);
         message.normalized_subject = NULL;
     }
     fail_escape = false;
