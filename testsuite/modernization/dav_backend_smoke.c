@@ -4182,7 +4182,10 @@ static int test_cal_attendees_recipients(void)
     if (row_of(f, "Revisao trimestral", &mid, &cn, NULL)) return 1;
     CHECK(mid && B.folder.open_message(f, root, mid, false, &m) == MAPISTORE_SUCCESS);
     CHECK(B.message.get_message_data(m, root, &msg) == MAPISTORE_SUCCESS);
-    CHECK(msg->recipients_count == 12 && msg->columns->cValues == 6 && msg->columns->aulPropTag[0] == PidTagDisplayName);
+    CHECK(msg->recipients_count == 12 && msg->columns->cValues == 7 && msg->columns->aulPropTag[0] == PidTagDisplayName);
+    /* each attendee's answer, for Outlook's tracking: the fixture's NEEDS-ACTION is none */
+    CHECK(msg->columns->aulPropTag[6] == PidTagRecipientTrackStatus && *(uint32_t *)msg->recipients[0].data[6] == 0);
+    CHECK(*(uint32_t *)msg->recipients[1].data[6] == 3);	/* ACCEPTED */
     CHECK(!strcmp(msg->recipients[0].data[0], "Pessoa Numero 00") && !strcmp(msg->recipients[0].data[3], "pessoa00@example.invalid"));
     CHECK(!strcmp(msg->recipients[0].data[2], "SMTP") && msg->recipients[0].data[5] && msg->recipients[0].type == MAPI_TO);
     CHECK(!strcmp(msg->recipients[11].data[3], "pessoa11@example.invalid"));
@@ -4366,6 +4369,40 @@ static char *unfold(char *body)
     }
     if (o) *o = '\0';
     return body;
+}
+
+/* Outlook's attendees of the user's own meeting become ATTENDEE lines, the user the ORGANIZER; an answer SOGo
+   recorded stays; someone else's meeting is not Outlook's to change. */
+static int test_cal_set_attendees(void)
+{
+    struct dav_ical *ic = cal_ical("BEGIN:VEVENT\r\nUID:o1\r\nSUMMARY:Minha\r\nDTSTART:20261215T140000Z\r\nEND:VEVENT\r\n");
+    struct dav_ical *other = cal_ical("BEGIN:VEVENT\r\nUID:o2\r\nORGANIZER:mailto:bruno@example.test\r\nATTENDEE:mailto:renan@example.test\r\nEND:VEVENT\r\n");
+    struct dav_cal_attendee a[3] = {
+        { "Renan", "renan.alias@example.test", MAPI_TO, 0 },	/* Outlook lists the organizer too */
+        { "Ana, RH", "ana@example.invalid", MAPI_TO, 0 },
+        { "Bruno", "bruno@example.test", MAPI_CC, 0 },
+    }, *got;
+    struct dav_icomp *m;
+    char *body;
+    size_t n;
+    CHECK(ic && other && !dav_cal_set_attendees(root, other, a, 3, "renan@example.test", NULL, me));
+    CHECK(dav_cal_set_attendees(root, ic, a, 3, "renan@example.test", "Renan", me));
+    body = unfold(dav_ical_render(root, ic));
+    CHECK(strstr(body, "ORGANIZER;CN=Renan:mailto:renan@example.test\r\n") && !strstr(body, "renan.alias"));
+    CHECK(strstr(body, "ATTENDEE;CN=\"Ana, RH\";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:ana@example.invalid\r\n"));
+    CHECK(strstr(body, "ATTENDEE;CN=Bruno;ROLE=OPT-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bruno@example.test\r\n"));
+    CHECK(lv(cprop(ic, cal_tags.response_status)) == 1);	/* organized */
+    /* SOGo recorded Ana's answer; Outlook drops Bruno and sends again: Ana keeps it, Bruno goes */
+    m = dav_ical_master(ic);
+    dav_icomp_set(m, "ATTENDEE", 0, "mailto:ana@example.invalid", (const char *[]) { "CN=Ana", "PARTSTAT=ACCEPTED", NULL });
+    CHECK(dav_cal_set_attendees(root, ic, a, 2, "renan@example.test", NULL, me));
+    CHECK((got = dav_cal_attendees(root, ic, &n)) && n == 1 && !strcmp(got[0].email, "ana@example.invalid") && got[0].track == 3);
+    CHECK(!strcmp(got[0].name, "Ana, RH") && got[0].type == MAPI_TO);
+    /* no one left: an appointment again */
+    CHECK(dav_cal_set_attendees(root, ic, a, 1, "renan@example.test", NULL, me));
+    body = unfold(dav_ical_render(root, ic));
+    CHECK(!strstr(body, "ATTENDEE") && !strstr(body, "ORGANIZER") && lv(cprop(ic, cal_tags.response_status)) == 0);
+    return 0;
 }
 
 /* The stored event, unfolded. */
@@ -5832,7 +5869,7 @@ int main(int argc, char **argv)
         || test_recur_lisbon_dst_series() || test_recur_unsupported() || test_recur_orphan_override()
         || test_recur_daily_since_2010_fast() || test_recur_far_orphan_override() || test_recur_stale_exdate_kept()
         || test_cal_props_single() || test_cal_props_all_day_three_days() || test_cal_props_series()
-        || test_cal_subject_from_normalized() || test_cal_props_unsupported_series() || test_cal_props_unexpandable_series() || test_cal_props_invite() || test_cal_response() || test_cal_goid_roundtrip() || test_cal_is_user()
+        || test_cal_subject_from_normalized() || test_cal_props_unsupported_series() || test_cal_props_unexpandable_series() || test_cal_props_invite() || test_cal_response() || test_cal_set_attendees() || test_cal_goid_roundtrip() || test_cal_is_user()
         || test_cal_busy_table() || test_cal_alarm_only_display_mapped() || test_cal_fields_roundtrip()
         || test_cal_fields_strip_body_line() || test_cal_fields_set_when_and_rule() || test_cal_fix_round1() || test_cal_fix_round2()
         || test_poll_reports_contents_and_books() || test_sync_throttled_until_poll()

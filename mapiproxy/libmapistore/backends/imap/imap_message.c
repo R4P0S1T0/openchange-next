@@ -2024,7 +2024,13 @@ static enum mapistore_error submit(void *message, enum SubmitFlags flags)
 		talloc_free(tmp);
 		return imap_conn_alive(conn) ? MAPISTORE_ERR_NOT_FOUND : MAPISTORE_ERR_CONN_REFUSED;
 	}
-	r = imap_smtp_send(settings, f->ctx->username, f->ctx->username, rcpts, n, wire, wlen, &code);
+	/* SOGo mailed this invitation when Outlook saved the meeting: a second one would be a duplicate */
+	if (settings->calendar_schedules && imap_meeting_by_calendar(d)) {
+		OC_DEBUG(3, "IMAP backend: meeting mid 0x%"PRIx64" left to SOGo's invitation, not submitted\n", m->row.mid);
+		r = 0;
+	} else {
+		r = imap_smtp_send(settings, f->ctx->username, f->ctx->username, rcpts, n, wire, wlen, &code);
+	}
 	if (r != 0) {
 		talloc_free(tmp);
 		/* A refusal (5xx: sender, recipient, size) is final; transport and 4xx may pass later. */

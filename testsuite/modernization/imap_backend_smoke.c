@@ -1745,6 +1745,33 @@ static int test_meeting_reply(void)
     return 0;
 }
 
+/* The organizer's own request or cancellation is SOGo's to mail when the calendar is on SOGo; a forward and
+   every other class go out. */
+static int test_meeting_by_calendar(void)
+{
+    struct imap_draft *d = talloc_zero(root, struct imap_draft);
+    struct SPropValue *p;
+    CHECK(d != NULL);
+    d->props = talloc_zero(d, struct SRow);
+    d->props->lpProps = p = talloc_zero_array(d->props, struct SPropValue, 1);
+    d->props->cValues = 1;
+    p[0].ulPropTag = PidTagMessageClass; p[0].value.lpszW = "IPM.Schedule.Meeting.Request";
+    CHECK(imap_meeting_by_calendar(d));
+    d->subject_prefix = "ENC: ";	/* forwarded */
+    CHECK(!imap_meeting_by_calendar(d));
+    p[0].value.lpszW = "IPM.Schedule.Meeting.Canceled";
+    CHECK(imap_meeting_by_calendar(d));
+    d->subject_prefix = NULL;
+    p[0].value.lpszW = "IPM.Schedule.Meeting.Resp.Pos";
+    CHECK(!imap_meeting_by_calendar(d));
+    p[0].value.lpszW = "IPM.Note";
+    CHECK(!imap_meeting_by_calendar(d));
+    d->props->cValues = 0;
+    CHECK(!imap_meeting_by_calendar(d) && !imap_meeting_by_calendar(NULL));
+    talloc_free(d);
+    return 0;
+}
+
 /* M4 Task 6: drafts and Outbox. */
 
 static int set_string(void *object, uint32_t tag, const char *value)
@@ -3065,7 +3092,7 @@ int main(int argc, char **argv)
         test_uid_move_copy() || test_expunge_only_given_uid() || test_append_and_flags() || test_mailbox_lifecycle() ||
         test_backend_move_binds_target_mid() || test_backend_hard_delete() || test_read_and_follow_up_flags() ||
         test_refused_move_keeps_index() || test_create_folder_named_utf8() || test_rename_keeps_mids() ||
-        test_delete_folder_rules() || test_compose_round_trip() || test_meeting_reply() || test_draft_save_and_edit() ||
+        test_delete_folder_rules() || test_compose_round_trip() || test_meeting_reply() || test_meeting_by_calendar() || test_draft_save_and_edit() ||
         test_fai_create_denied() || test_outbox_provisioned() || test_submit_sends_and_files() ||
         test_submit_refusal_keeps_outbox() || test_submit_delete_after() || test_submit_size_refused() ||
         test_reopened_draft_attachments() || test_long_attachment_name() || test_submit_unresolved_recipient() ||

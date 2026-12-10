@@ -171,6 +171,30 @@ int main(void)
         CHECK(k && k->cb == 3); /* bob uploaded it */
         CHECK(mapistore_change_value(NULL, "bob", NULL, &g, other, 0, PidTagSubject) == NULL);
     }
+    {
+        /* a server change right after Outlook's own (an attendee answers): the server's XID replaces its own
+           older one and Outlook's stays among the predecessors, so Outlook takes the new version without a conflict */
+        struct GUID g = { .time_low = 0x11223344 };
+        uint8_t xb[46], *pl;
+        struct Binary_r xpcl = { sizeof(xb), xb }, *p;
+        uint64_t own, srv;
+
+        memset(xb, 0xAA, 23);
+        xb[0] = 22;			/* Outlook's XID */
+        p = mapistore_change_value(NULL, "dave", NULL, &g, 7 << 16, 0, PidTagPredecessorChangeList);
+        memcpy(xb + 23, p->lpb, 23);
+        CHECK(mapistore_change_record_client("dave", "dav://z/1", fake_source, &counter, &ck, &xpcl) == MAPISTORE_SUCCESS);
+        CHECK(mapistore_change_number("dave", "dav://z/1", "d1", fake_source, &counter, NULL, &own, &when) == MAPISTORE_SUCCESS);
+        CHECK(mapistore_change_number("dave", "dav://z/1", "d2", fake_source, &counter, NULL, &srv, &when) == MAPISTORE_SUCCESS);
+        CHECK(srv != own);
+        p = mapistore_change_value(NULL, "dave", "dav://z/1", &g, srv, 0, PidTagPredecessorChangeList);
+        pl = ((struct Binary_r *) mapistore_change_value(NULL, "dave", "dav://z/1", &g, srv, 0, PidTagChangeKey))->lpb;
+        CHECK(p && p->cb == 46 && !memcmp(p->lpb, xb, 23) && p->lpb[23] == 22 && !memcmp(p->lpb + 24, pl, 22));
+        /* and in the server change after that one */
+        CHECK(mapistore_change_number("dave", "dav://z/1", "d3", fake_source, &counter, NULL, &srv, &when) == MAPISTORE_SUCCESS);
+        p = mapistore_change_value(NULL, "dave", "dav://z/1", &g, srv, 0, PidTagPredecessorChangeList);
+        CHECK(p && p->cb == 46 && !memcmp(p->lpb, xb, 23));
+    }
     CHECK(kept_across_restart() == 0);
     puts("mapistore changes smoke: ok");
     return 0;

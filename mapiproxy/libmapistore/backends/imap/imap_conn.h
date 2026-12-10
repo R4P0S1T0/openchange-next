@@ -37,6 +37,7 @@ struct imap_settings {
 	uint16_t	smtp_port;	 /* smtp_port, default 587 */
 	const char	*smtp_tunnel;	 /* tests: SMTP without TLS on stdio, $USER = sender */
 	const char	*expunged_mailbox; /* imap_expunged_mailbox: Dovecot's lazy_expunge mailbox, or NULL */
+	bool		calendar_schedules; /* dav_calendar_url set: SOGo mails the organizer's invitations */
 	const char	*sieve_host;	 /* sieve_host, default 127.0.0.1 (loopback only) */
 	uint16_t	sieve_port;	 /* sieve_port, default 4190 */
 	const char	*sieve_tunnel;	 /* tests: PREAUTH ManageSieve on stdio, $USER = mailbox */

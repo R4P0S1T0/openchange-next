@@ -544,7 +544,7 @@ enum mapistore_error dav_attachment_properties(struct dav_message *m, uint32_t n
 /* Recipient columns: SMTP addresses only, so emsmdb never searches the directory by name. */
 static const enum MAPITAGS recipient_columns[] = {
 	PidTagDisplayName, PidTagEmailAddress, PidTagAddressType, PidTagSmtpAddress, PidTagRecipientDisplayName,
-	PidTagEntryId,
+	PidTagEntryId, PidTagRecipientTrackStatus,
 };
 
 /* Attendees as recipients (the organizer is the sender); none: no recipients. */
@@ -564,6 +564,7 @@ static enum mapistore_error attendee_recipients(struct mapistore_message *msg, c
 		d[1] = d[3] = talloc_strdup(d, a[i].email ? a[i].email : "");
 		d[2] = talloc_strdup(d, "SMTP");
 		d[5] = dav_one_off(d, a[i].name, a[i].email);
+		if (!(d[6] = talloc_memdup(d, &a[i].track, sizeof a[i].track))) return MAPISTORE_ERR_NO_MEMORY;
 		msg->recipients[i].type = a[i].type;
 		msg->recipients[i].data = d;
 	}
@@ -606,9 +607,8 @@ static enum mapistore_error get_message_data(void *object, TALLOC_CTX *mem_ctx, 
 	return MAPISTORE_SUCCESS;
 }
 
-/* Kept for the message not saved yet only: Outlook's online answer copies the meeting to a new item and reads
-   them back (ReloadCachedInformation). shortcut: a save writes no ATTENDEE from them (the answer merges into the
-   stored meeting); add that for meetings organized online. */
+/* Outlook's attendee list: read back before the first save (Outlook's online answer copies the meeting to a new
+   item, ReloadCachedInformation), written as ATTENDEEs of the user's own meeting when it is sent (attendees_put). */
 static enum mapistore_error modify_recipients(void *object, struct SPropTagArray *columns, uint16_t count,
 					      struct mapistore_message_recipient *recipients)
 {
@@ -1435,6 +1435,18 @@ static unsigned locked_fields(struct dav_context *ctx, const struct dav_ical *ic
 	return locked;
 }
 
+/* The user's own meeting sent (PidLidFInvited) or already sent before: Outlook's attendee list, which SOGo invites.
+   A meeting only saved, not sent, invites no one yet. */
+static void attendees_put(TALLOC_CTX *mem_ctx, struct dav_message *m, struct dav_ical *ic, struct SRow *row)
+{
+	struct dav_context	*ctx = m->folder->ctx;
+	const struct SPropValue	*inv = dav_prop_find(row, ctx->cal_tags.f_invited);
+	struct dav_icomp	*master = dav_ical_master(ic);
+
+	if (!m->rcpt || !master || !((inv && inv->value.b) || dav_icomp_find(master, "ATTENDEE", 0))) return;
+	dav_cal_set_attendees(mem_ctx, ic, m->rcpt, m->nrcpt, ctx->username, NULL, dav_context_user_addrs(ctx));
+}
+
 /* Outlook's Accept, Tentative or Decline: the user's PARTSTAT, which SOGo passes on to the organizer. */
 static void response_put(TALLOC_CTX *mem_ctx, struct dav_context *ctx, struct dav_ical *ic, struct SRow *row)
 {
@@ -1488,6 +1500,7 @@ static enum mapistore_error event_merge_put(struct dav_message *m, struct dav_ht
 			    event_time(ctx, h, m->path, ic, m->href, current), st->fp_key, st->fp_key_len, w->today, locked_fields(ctx, ic));
 	if (ret != MAPISTORE_SUCCESS) return ret;
 	response_put(mem_ctx, ctx, ic, row);
+	attendees_put(mem_ctx, m, ic, row);
 	if (w->ack) dav_cal_acknowledge(ic, w->now);
 	*icp = ic;
 	if (!(out = dav_ical_render(mem_ctx, ic))) return MAPISTORE_ERR_NO_MEMORY;
@@ -1559,6 +1572,7 @@ static enum mapistore_error event_create(struct dav_message *m, struct dav_http 
 			    st->fp_key, st->fp_key_len, w->today, base ? locked_fields(ctx, ic) : 0);
 	if (ret != MAPISTORE_SUCCESS) return ret;
 	response_put(mem_ctx, ctx, ic, row);
+	attendees_put(mem_ctx, m, ic, row);
 	*icp = ic;
 	*pathp = talloc_asprintf(mem_ctx, "%s%s.ics", ctx->book_href, name);
 	body = dav_ical_render(mem_ctx, ic);

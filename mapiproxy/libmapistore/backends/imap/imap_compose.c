@@ -474,6 +474,18 @@ static char *goid_uid(TALLOC_CTX *mem_ctx, const struct SPropValue *p, bool *ins
 	return out;
 }
 
+_PUBLIC_ bool imap_meeting_by_calendar(const struct imap_draft *d)
+{
+	const struct SPropValue	*cls = d ? draft_prop(d, PidTagMessageClass) : NULL;
+	const char		*klass = NULL;
+
+	if (!cls && d) cls = draft_prop(d, (PidTagMessageClass & 0xFFFF0000) | PT_STRING8);
+	if (cls) klass = (cls->ulPropTag & 0xFFFF) == PT_UNICODE ? cls->value.lpszW : cls->value.lpszA;
+	if (!klass) return false;
+	if (!strcasecmp(klass, "IPM.Schedule.Meeting.Canceled")) return true;
+	return !strcasecmp(klass, "IPM.Schedule.Meeting.Request") && !(d->subject_prefix && *d->subject_prefix);
+}
+
 _PUBLIC_ char *imap_meeting_reply(TALLOC_CTX *mem_ctx, const struct imap_draft *d, const uint32_t tags[IMAP_MT_COUNT],
 				  const char *attendee, time_t now)
 {
