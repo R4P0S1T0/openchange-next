@@ -652,12 +652,13 @@ Open:
 
 - an online delete (ImportDeletes, no PredecessorChangeList) still names the version Outlook
   was last given; per client, a PC that was given version 2 and deletes it deletes version 2;
-- a server change that only this server knows of (a contact given a new ID) reaches other
-  sessions of the same user open at the time only after they end;
-- a contact created while SOGo is down is uploaded on the folder's next sync, not when SOGo
-  returns;
-- the member FN Outlook writes is `Name (address)`; the indexing still allocates a second fid for
-  some folders (also seen for IMAP folders before M6).
+- the indexing still allocates a second fid for some folders (also seen for IMAP folders before
+  M6).
+
+Closed since: a contact given a new ID reaches the other open sessions through a per-book local
+change count folded into the poll state (2026-11-23); a contact saved while SOGo is down goes
+up as soon as SOGo is back, since the poll reports the books it could not list before; a list
+member gets its name without the ` (address)` Outlook adds (both 2026-12-10).
 
 
 ## M6 slice 2: Outlook appointments in SOGo over CalDAV (2026-11-24)
@@ -1605,39 +1606,43 @@ the 2026-10-30 validation; broader protocol semantics remain separate review wor
 
 ## Remaining blockers
 
-The default `make all`, offline client checks and focused server boundary
-checks pass. The full C/server suite and an installation against a disposable
-AD controller remain to be validated. The RPC modules need real bind/unbind,
-authentication, relay and notification tests against disposable servers.
-Remaining ROP implementation, directory/schema, cache identity/integrity and
-storage-backend paths still require review; these focused changes do not certify
-the server as secure.
+Updated 2026-12-10. M1 to M6 are accepted against a real Outlook (classic, MAPI/HTTP, online
+and cached mode) on the lab server: Autodiscover and Basic authentication through Dovecot,
+the PostfixAdmin directory and GAL, IMAP mail (read, send, move, delete, flags, rules as
+Sieve), cached-mode ICS with notifications, and contacts and calendar in SOGo over
+CardDAV/CalDAV, including recurring series, free/busy and meetings in both directions.
+See the M6 acceptance below.
 
-The [server lab plan](TEST_LAB_PLAN.md) permits inventory and staged source-build
-checks on the target host now, while service deployment remains gated. This
-checkout has no production mailbox content backend: its named-property/indexing
-adapters are metadata services, and the external backend must be selected and
-qualified before functional mailbox tests.
+What blocks a release now:
 
-Other unfinished work:
+- **M7 packaging**: no Debian package, single configuration file, example nginx block or
+  community installation guide yet; the lab is installed from source with a local script.
+- **Scale and time**: one lab server and a handful of accounts; no load, long-running or
+  multi-PC test, no upgrade/rollback path, backup and restore of the indexing data untested.
+- **Clients**: only one Outlook build on one terminal server; other Outlook versions, a
+  phone through SOGo ActiveSync and the SOGo account with TOTP (M6 open question) untested.
+- **Known limits** recorded in the milestone sections (for example: overrides of a recurring
+  meeting keep their own attendees; an online delete names the version Outlook was last
+  given; the indexing may allocate a second fid for some folders).
 
-- Python C extension bindings in `pyopenchange/` still use Python 2 APIs;
-  `--enable-pyopenchange` is not supported by this recovery milestone.
-- Web services and several standalone maintenance scripts still need Python 3
-  migration. Importing provision.py does not validate a full AD provisioning.
-- The complete C/server suite, directory schema installation on an AD DC,
-  authentication and Outlook/client interoperability remain untested.
-- PIDL warns about deprecated subcontexts and skips unused high-level wrappers
-  for legacy scalar output arguments. The low-level `_r` client APIs used by
-  libmapi are generated, but protocol cleanup needs separate wire-level tests.
-- Compiler warnings and historical security/operational assumptions remain.
+Still true from the recovery work: `pyopenchange/` C bindings use Python 2 APIs
+(`--enable-pyopenchange` unsupported), some maintenance scripts and web services are not
+ported to Python 3, PIDL warnings and historical compiler warnings remain, and these checks
+do not certify the server as secure.
 
-For this investigation, tools and development packages were extracted under
-`/tmp/openchange-build-tools`; no system packages were installed. A disposable
-MariaDB was started there with `--skip-networking`, solely for SQL tests. This
-instance was shut down after validation. Download caches were moved under
-`.build/tool-cache` to recover space in `/tmp`. The temporary dependency prefix
-is an investigation aid, not a distributable server environment.
+## M6 acceptance (2026-12-10)
+
+Recorded against Outlook classic in cached mode on the lab, with a second lab user in SOGo:
+
+- contacts: create, change and delete in both directions, lists, extra address books,
+  offline changes and conflicts kept instead of lost (slice 1);
+- calendar: appointments, all-day, recurring series with exceptions and deleted
+  occurrences, reminders, in both directions (slice 2);
+- meetings received from SOGo: accept, tentative, decline, with the iTIP reply sent;
+- free/busy: the Scheduling Assistant and Room Finder show a colleague's busy times;
+- meetings organized in Outlook: the attendee gets the invitation in her SOGo calendar and
+  one e-mail; her accept and decline show in Outlook's tracking without a conflict, even
+  when she answers seconds after the invitation was sent.
 
 ## Named-property transaction recovery (2026-10-29)
 

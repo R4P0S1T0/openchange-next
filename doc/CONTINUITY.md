@@ -197,14 +197,13 @@ commits or a deployed server.
 
 ## Remaining blockers
 
-[Server readiness](TEST_SERVER_READINESS.md) and the [lab phases](TEST_LAB_PLAN.md)
-remain binding. Inventory and an isolated build on a disposable VM are useful
-now. No mailbox content backend exists yet (IMAP for M3/M4 and DAV for M6 are
-planned), and the Rust MAPI/HTTP transport, Dovecot authentication and Autodiscover
-are implemented only on the milestone branch; only the Task 0 lab spike has
-talked to a real Outlook. No Dovecot, SMTP, SOGo, MariaDB/PostfixAdmin
-directory or Outlook exchange has been validated.
-Do not infer a working mail server from harness or installed-module checks.
+Updated 2026-12-10. M1 to M6 are accepted against a real Outlook on the lab server
+(Dovecot, Postfix submission, SOGo, MariaDB/PostfixAdmin directory); see
+[M6 acceptance](MODERNIZATION.md#m6-acceptance-2026-12-10) and
+[remaining blockers](MODERNIZATION.md#remaining-blockers). Next is M7: packaging, one
+configuration file and a community installation guide. [Server readiness](TEST_SERVER_READINESS.md)
+and the [lab phases](TEST_LAB_PLAN.md) stay binding; nothing here qualifies a production
+deployment.
 
 Retained technical limits: SQL version metadata does not prove physical
 constraints; failed session termination/reconnect restoration can require manual
