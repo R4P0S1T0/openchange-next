@@ -26,6 +26,7 @@ struct change {
 	uint64_t	cn;
 	time_t		when;
 	struct Binary_r	*ck, *pcl;	/* Outlook's change key and PCL for its own change */
+	struct Binary_r	*base;		/* Outlook's PCL, kept as predecessors of the server's changes after it */
 };
 static struct change *changes;
 
@@ -189,8 +190,14 @@ _PUBLIC_ enum mapistore_error mapistore_change_number(const char *username, cons
 	c->state = talloc_strdup(c, state);
 	c->cn = *cn;
 	c->when = time(NULL);
-	TALLOC_FREE(c->ck);	/* changed on the server: the server's own key from now on */
-	TALLOC_FREE(c->pcl);
+	/* changed on the server: the server's own key from now on, Outlook's last one among its predecessors
+	   (without it Outlook opens a conflict for a change that follows its own, as an attendee's answer) */
+	if (c->pcl) {
+		talloc_free(c->base);
+		c->base = c->pcl;
+		c->pcl = NULL;
+	}
+	TALLOC_FREE(c->ck);
 	*when = c->when;
 	if (c->state) {
 		kept_store(ictx, username, uri, state, c->cn, c->when);
@@ -224,6 +231,7 @@ _PUBLIC_ enum mapistore_error mapistore_change_record_client(const char *usernam
 	TALLOC_FREE(c->state);
 	TALLOC_FREE(c->ck);
 	TALLOC_FREE(c->pcl);
+	TALLOC_FREE(c->base);
 	c->cn = cn;
 	c->when = time(NULL);
 	c->ck = mapistore_binary_dup(c, ck);
@@ -231,29 +239,52 @@ _PUBLIC_ enum mapistore_error mapistore_change_record_client(const char *usernam
 	return c->ck && c->pcl ? MAPISTORE_SUCCESS : MAPISTORE_ERR_NO_MEMORY;
 }
 
+/* The change cn of the user's object at uri (NULL: any of the user's objects), with Outlook's keys when own. */
+static const struct change *change_at(const char *username, const char *uri, uint64_t cn, bool own)
+{
+	const struct change	*c;
+	char			*key = username ? talloc_asprintf(NULL, "%s\n%s", username, uri ? uri : "") : NULL;
+	size_t			len;
+
+	if (!key) {
+		return NULL;
+	}
+	len = strlen(key);
+	for (c = changes; c && !(c->cn == cn && (c->ck || !own) &&
+				 (uri ? strcmp(c->key, key) == 0 : strncmp(c->key, key, len) == 0)); c = c->next);
+	talloc_free(key);
+	return c;
+}
+
+/* pcl with xid (a SizedXid) as its entry for xid's replica. */
+_PUBLIC_ struct Binary_r *mapistore_pcl_with(TALLOC_CTX *mem_ctx, const struct Binary_r *pcl, const struct Binary_r *xid)
+{
+	struct Binary_r	*b = talloc_zero(mem_ctx, struct Binary_r);
+	uint32_t	i = 0, n;
+
+	if (!b || !pcl || !xid || xid->cb != 23 || !(b->lpb = talloc_array(b, uint8_t, pcl->cb + xid->cb))) {
+		talloc_free(b);
+		return NULL;
+	}
+	while (i < pcl->cb && (n = pcl->lpb[i]) >= 17 && i + 1 + n <= pcl->cb) {
+		if (memcmp(pcl->lpb + i + 1, xid->lpb + 1, 16) != 0) {
+			memcpy(b->lpb + b->cb, pcl->lpb + i, 1 + n);
+			b->cb += 1 + n;
+		}
+		i += 1 + n;
+	}
+	memcpy(b->lpb + b->cb, xid->lpb, xid->cb);
+	b->cb += xid->cb;
+	return b;
+}
+
 /* The keys Outlook uploaded for change number cn; with a NULL uri any object of the user that
    holds cn (change numbers come from per-user counters: another user's cn is not this one). */
 _PUBLIC_ enum mapistore_error mapistore_change_client_keys(const char *username, const char *uri, uint64_t cn,
 							   const struct Binary_r **ck, const struct Binary_r **pcl)
 {
-	const struct change	*c;
-	char			*key = talloc_asprintf(NULL, "%s\n%s", username, uri ? uri : "");
-	size_t			len;
+	const struct change	*c = change_at(username, uri, cn, true);
 
-	if (!username || !key) {
-		talloc_free(key);
-		return username ? MAPISTORE_ERR_NO_MEMORY : MAPISTORE_ERR_INVALID_PARAMETER;
-	}
-	if (uri) {
-		c = change_find(key);
-		if (c && !(c->cn == cn && c->ck)) {
-			c = NULL;
-		}
-	} else {
-		len = strlen(key);
-		for (c = changes; c && !(c->cn == cn && c->ck && strncmp(c->key, key, len) == 0); c = c->next);
-	}
-	talloc_free(key);
 	if (!c) {
 		return MAPISTORE_ERR_NOT_FOUND;
 	}
@@ -308,6 +339,8 @@ _PUBLIC_ void *mapistore_change_value(TALLOC_CTX *mem_ctx, const char *username,
 				      const struct GUID *replica_guid, uint64_t cn, time_t when, enum MAPITAGS tag)
 {
 	const struct Binary_r	*ock = NULL, *opcl = NULL;
+	const struct change	*c;
+	struct Binary_r		*x;
 	uint64_t		*p;
 	bool own = (tag == PidTagChangeKey || tag == PidTagPredecessorChangeList) &&
 		   mapistore_change_client_keys(username, uri, cn, &ock, &opcl) == MAPISTORE_SUCCESS;
@@ -318,7 +351,15 @@ _PUBLIC_ void *mapistore_change_value(TALLOC_CTX *mem_ctx, const char *username,
 		if (p) *p = cn;
 		return p;
 	case PidTagChangeKey:			return own ? mapistore_binary_dup(mem_ctx, ock) : change_key(mem_ctx, replica_guid, cn, false);
-	case PidTagPredecessorChangeList:	return own ? mapistore_binary_dup(mem_ctx, opcl) : change_key(mem_ctx, replica_guid, cn, true);
+	case PidTagPredecessorChangeList:
+		if (own) return mapistore_binary_dup(mem_ctx, opcl);
+		x = change_key(mem_ctx, replica_guid, cn, true);
+		if (x && (c = change_at(username, uri, cn, false)) && c->base) {
+			struct Binary_r *b = mapistore_pcl_with(mem_ctx, c->base, x);
+			talloc_free(x);
+			x = b;
+		}
+		return x;
 	case PidTagLastModificationTime:
 	case PidTagLocalCommitTimeMax:		return change_time(mem_ctx, when);
 	default:				return NULL;

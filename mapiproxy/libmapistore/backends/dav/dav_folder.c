@@ -889,27 +889,6 @@ static enum mapistore_error cn_given(void *p, uint64_t *cn)
 	return MAPISTORE_SUCCESS;
 }
 
-/* pcl with xid (a SizedXid) as its entry for xid's replica. */
-static struct Binary_r *pcl_with(TALLOC_CTX *mem_ctx, const struct Binary_r *pcl, const struct Binary_r *xid)
-{
-	struct Binary_r	*b = talloc_zero(mem_ctx, struct Binary_r);
-	uint32_t	i = 0, n;
-
-	if (!b || !xid || xid->cb != 23 || !(b->lpb = talloc_array(b, uint8_t, pcl->cb + xid->cb))) {
-		return NULL;
-	}
-	while (i < pcl->cb && (n = pcl->lpb[i]) >= 17 && i + 1 + n <= pcl->cb) {
-		if (memcmp(pcl->lpb + i + 1, xid->lpb + 1, 16) != 0) {
-			memcpy(b->lpb + b->cb, pcl->lpb + i, 1 + n);
-			b->cb += 1 + n;
-		}
-		i += 1 + n;
-	}
-	memcpy(b->lpb + b->cb, xid->lpb, xid->cb);
-	b->cb += xid->cb;
-	return b;
-}
-
 void dav_change_record(struct dav_context *ctx, const char *uri, const char *etag, const struct Binary_r *ck,
 		       const struct Binary_r *pcl, bool merged, uint64_t *held)
 {
@@ -943,7 +922,7 @@ void dav_change_record(struct dav_context *ctx, const char *uri, const char *eta
 		/* a server change that follows Outlook's: Outlook takes it without a conflict */
 		ret = mapistore_change_record_client(ctx->username, uri, cn_given, &cn,
 			mapistore_change_value(tmp, ctx->username, uri, &ctx->replica_guid, cn, 0, PidTagChangeKey),
-			pcl_with(tmp, pcl, mapistore_change_value(tmp, ctx->username, uri, &ctx->replica_guid, cn, 0,
+			mapistore_pcl_with(tmp, pcl, mapistore_change_value(tmp, ctx->username, uri, &ctx->replica_guid, cn, 0,
 								  PidTagPredecessorChangeList)));
 	}
 	/* the version just stored is that change */
