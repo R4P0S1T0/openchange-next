@@ -818,6 +818,13 @@ _PUBLIC_ bool dav_props_members(TALLOC_CTX *mem, struct SRow *props, const struc
 			const char *em = w ? oo->EmailAddress.lpszW : oo->EmailAddress.lpszA;
 			out[k].name = nm && *nm ? talloc_strdup(out, nm) : NULL;
 			out[k].email = em && *em ? lower(out, em) : NULL;
+			/* a contact member comes named by its e-mail display name, "Name (address)": the name alone */
+			if (out[k].name && out[k].email) {
+				size_t ln = strlen(out[k].name), le = strlen(out[k].email);
+				char *x = out[k].name;
+				if (ln > le + 3 && !strcmp(x + ln - 1, ")") && !strncasecmp(x + ln - le - 1, out[k].email, le) &&
+				    !strncmp(x + ln - le - 3, " (", 2)) x[ln - le - 3] = '\0';
+			}
 		}
 		if (!key && out[k].email) key = talloc_asprintf(out, "mailto:%s", out[k].email);
 		if (!key) {

@@ -1947,6 +1947,7 @@ struct dav_poll {
 	struct dav_poll_book			*books;
 	size_t					nbooks;
 	bool					primed;
+	unsigned				down;	/* kinds (bits) the last poll could not list */
 };
 
 static struct dav_poll *polls;
@@ -2012,6 +2013,7 @@ static enum mapistore_error dav_poll_changes(struct mapistore_connection_info *c
 	enum mapistore_error	ret = MAPISTORE_SUCCESS, failed = MAPISTORE_SUCCESS, r;
 	size_t			nkinds, k, nb, nnow = 0, i, j;
 	bool			ok = true, listed = false;
+	unsigned		down = 0;
 
 	*listp = NULL;
 	*np = 0;
@@ -2033,6 +2035,7 @@ static enum mapistore_error dav_poll_changes(struct mapistore_connection_info *c
 		r = h ? dav_list_books(h, tmp, kinds[k], &books, &nb) : MAPISTORE_ERR_CONN_REFUSED;
 		if (r != MAPISTORE_SUCCESS) {
 			failed = r;
+			down |= 1u << kinds[k];
 			for (j = 0; ret == MAPISTORE_SUCCESS && j < p->nbooks; j++) {
 				old = &p->books[j];
 				if (old->kind != kinds[k]) continue;
@@ -2079,7 +2082,8 @@ static enum mapistore_error dav_poll_changes(struct mapistore_connection_info *c
 			if (strcmp(old->name, b->name) != 0) {
 				ok = ok && change_add(mem_ctx, listp, np, personal, MAPISTORE_CHANGE_FOLDER_RENAMED);
 			}
-			if (b->state && old->state && strcmp(old->state, b->state) != 0) {
+			/* back after being down: what Outlook kept meanwhile goes up on the sync this starts */
+			if ((b->state && old->state && strcmp(old->state, b->state) != 0) || (p->down & (1u << kinds[k]))) {
 				ok = ok && change_add(mem_ctx, listp, np, b->uri, MAPISTORE_CHANGE_CONTENTS);
 			}
 		}
@@ -2093,6 +2097,7 @@ static enum mapistore_error dav_poll_changes(struct mapistore_connection_info *c
 	talloc_free(tmp);
 	if (ret != MAPISTORE_SUCCESS) {
 		/* the state stays as it was: the next poll reports these changes */
+		p->down |= down;
 		talloc_free(now);
 		talloc_free(*listp);
 		*listp = NULL;
@@ -2103,6 +2108,7 @@ static enum mapistore_error dav_poll_changes(struct mapistore_connection_info *c
 	p->books = now;
 	p->nbooks = nnow;
 	p->primed = true;
+	p->down = down;
 	/* reads stop reusing what they listed before */
 	if (*np) generation++;
 	return MAPISTORE_SUCCESS;
