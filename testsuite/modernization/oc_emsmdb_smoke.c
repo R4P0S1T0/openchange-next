@@ -1051,6 +1051,35 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
         CHECK(EcDoRpc_RopDeleteMessages(session, session->ctx, &req, &repl, h4, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
         gone = emsmdbp_native_messages_gone(session, session->ctx, ipm);
         CHECK(gone && gone->cValues == 1 && gone->lpui8[0] == nmid);
+        /* Deleting it in cached mode moves it to Deleted Items, another store: refused, Outlook copies it there
+           itself, and it leaves openchangedb (it stayed in Notes, lab 2026-12-10) */
+        {
+            struct emsmdbp_object *msync = emsmdbp_object_synccontext_init(ih, session->ctx, ipm_folder);
+            struct mapi_handles *msh;
+            struct Binary_r *fkey = NULL, *mkey = NULL, *dkey = NULL;
+            void *created = NULL, *v = NULL;
+            uint64_t mmid, dmid;
+            CHECK(msync && mapi_handles_add(session->ctx->handles_ctx, 0, &msh) == MAPI_E_SUCCESS);
+            CHECK(mapi_handles_set_private_data(msh, msync) == MAPI_E_SUCCESS);
+            CHECK(mapistore_indexing_get_new_folderID(session->ctx->mstore_ctx, &mmid) == MAPISTORE_SUCCESS);
+            CHECK(mapistore_indexing_get_new_folderID(session->ctx->mstore_ctx, &dmid) == MAPISTORE_SUCCESS);
+            CHECK(openchangedb_message_create(session, session->ctx->oc_ctx, "alice@example.invalid", mmid, ipm, false, &created) == MAPI_E_SUCCESS);
+            CHECK(openchangedb_message_save(session->ctx->oc_ctx, created, 0) == MAPI_E_SUCCESS);
+            CHECK(emsmdbp_source_key_from_fmid(session, session->ctx, "alice@example.invalid", ipm, &fkey) == MAPISTORE_SUCCESS);
+            CHECK(emsmdbp_source_key_from_fmid(session, session->ctx, "alice@example.invalid", mmid, &mkey) == MAPISTORE_SUCCESS);
+            CHECK(emsmdbp_source_key_from_fmid(session, session->ctx, "alice@example.invalid", dmid, &dkey) == MAPISTORE_SUCCESS);
+            memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+            h4[0] = msh->handle;
+            req.opnum = op_MAPI_SyncImportMessageMove; req.handle_idx = 0;
+            req.u.mapi_SyncImportMessageMove.SourceFolderIdSize = fkey->cb; req.u.mapi_SyncImportMessageMove.SourceFolderId = fkey->lpb;
+            req.u.mapi_SyncImportMessageMove.SourceMessageIdSize = mkey->cb; req.u.mapi_SyncImportMessageMove.SourceMessageId = mkey->lpb;
+            req.u.mapi_SyncImportMessageMove.DestinationMessageIdSize = dkey->cb; req.u.mapi_SyncImportMessageMove.DestinationMessageId = dkey->lpb;
+            CHECK(EcDoRpc_RopSyncImportMessageMove(session, session->ctx, &req, &repl, h4, &size) == MAPI_E_SUCCESS);
+            CHECK(repl.error_code == MAPI_E_NO_SUPPORT);
+            CHECK(openchangedb_message_open(session, session->ctx->oc_ctx, "alice@example.invalid", mmid, ipm, &v, NULL) != MAPI_E_SUCCESS);
+            gone = emsmdbp_native_messages_gone(session, session->ctx, ipm);
+            CHECK(gone && gone->cValues == 2 && gone->lpui8[1] == mmid);
+        }
     }
     /* SortTable on the native FAI table: openchangedb never applied it. Outlook walks its configuration messages
        in class order from FindRow(class > "IPM.Configuration.") and made a new one per start without (lab). */
@@ -1115,6 +1144,62 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
         CHECK(openchangedb_table_get_property(session, session->ctx->oc_ctx, ((struct emsmdbp_object *) to)->backend_object,
                                               PR_MESSAGE_CLASS_UNICODE, emsmdbp_table_row_position(t, t->numerator), false, &v) == MAPI_E_SUCCESS);
         CHECK(strcmp(v, "IPM.Configuration.Alpha") == 0);
+    }
+
+    /* A backend subfolder's FAI messages (a view of an IMAP subfolder): a hidden openchangedb folder of its
+       own, created on the first one, never the subfolder's fid (that would make it an openchangedb folder). */
+    {
+        struct emsmdbp_object *sub;
+        struct mapi_handles *sh;
+        uint64_t subfid, smid, holder;
+        uint32_t h5[3];
+        void *v = NULL;
+        CHECK(mapistore_indexing_get_new_folderID(session->ctx->mstore_ctx, &subfid) == MAPISTORE_SUCCESS);
+        CHECK(mapi_handles_add(session->ctx->handles_ctx, 0, &sh) == MAPI_E_SUCCESS);
+        CHECK((sub = emsmdbp_object_folder_init(sh, session->ctx, subfid, sent)) != NULL);
+        sub->backend_object = &fai_root_marker;
+        CHECK(mapi_handles_set_private_data(sh, sub) == MAPI_E_SUCCESS);
+        CHECK(emsmdbp_is_mapistore(sub) && emsmdbp_fai_is_native(sub) && emsmdbp_fai_folder_id(session->ctx, sub, false) == 0);
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        h5[0] = sh->handle; h5[1] = h5[2] = 0xFFFFFFFF;
+        req.opnum = op_MAPI_CreateMessage; req.handle_idx = 0;
+        req.u.mapi_CreateMessage.handle_idx = 1; req.u.mapi_CreateMessage.CodePageId = 0x4e4;
+        req.u.mapi_CreateMessage.FolderId = subfid; req.u.mapi_CreateMessage.AssociatedFlag = 1;
+        CHECK(EcDoRpc_RopCreateMessage(session, session->ctx, &req, &repl, h5, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        smid = repl.u.mapi_CreateMessage.MessageId.MessageId;
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        req.opnum = op_MAPI_SaveChangesMessage; req.handle_idx = 1;
+        req.u.mapi_SaveChangesMessage.handle_idx = 1; req.u.mapi_SaveChangesMessage.SaveFlags = KeepOpenReadWrite;
+        CHECK(EcDoRpc_RopSaveChangesMessage(session, session->ctx, &req, &repl, h5, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        holder = emsmdbp_fai_folder_id(session->ctx, sub, false);
+        CHECK(holder && holder != subfid && holder != fid);
+        CHECK(openchangedb_message_open(session, session->ctx->oc_ctx, "alice@example.invalid", smid, holder, &v, NULL) == MAPI_E_SUCCESS);
+        CHECK(openchangedb_get_folder_property(session, session->ctx->oc_ctx, "alice@example.invalid", PR_ATTR_HIDDEN, holder, &v) == MAPI_E_SUCCESS &&
+              *(uint8_t *) v);
+        /* the subfolder's FAI table lists it, and it opens by ID */
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        h5[0] = sh->handle; h5[1] = 0xFFFFFFFF;
+        req.opnum = op_MAPI_GetContentsTable; req.handle_idx = 0;
+        req.u.mapi_GetContentsTable.handle_idx = 1; req.u.mapi_GetContentsTable.TableFlags = TableFlags_Associated;
+        CHECK(EcDoRpc_RopGetContentsTable(session, session->ctx, &req, &repl, h5, &size) == MAPI_E_SUCCESS);
+        CHECK(repl.error_code == MAPI_E_SUCCESS && repl.u.mapi_GetContentsTable.RowCount == 1);
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        h5[0] = sh->handle; h5[1] = 0xFFFFFFFF;
+        req.opnum = op_MAPI_OpenMessage; req.handle_idx = 0;
+        req.u.mapi_OpenMessage.handle_idx = 1; req.u.mapi_OpenMessage.CodePageId = 0x4e4;
+        req.u.mapi_OpenMessage.FolderId = subfid; req.u.mapi_OpenMessage.MessageId = smid;
+        req.u.mapi_OpenMessage.OpenModeFlags = ReadOnly;
+        CHECK(EcDoRpc_RopOpenMessage(session, session->ctx, &req, &repl, h5, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        /* deleted, and recorded on its holder for ICS */
+        memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+        h5[0] = sh->handle;
+        req.opnum = op_MAPI_DeleteMessages; req.handle_idx = 0;
+        req.u.mapi_DeleteMessages.cn_ids = 1; req.u.mapi_DeleteMessages.message_ids = &smid;
+        CHECK(EcDoRpc_RopDeleteMessages(session, session->ctx, &req, &repl, h5, &size) == MAPI_E_SUCCESS && repl.error_code == MAPI_E_SUCCESS);
+        {
+            struct UI8Array_r *gone = emsmdbp_native_messages_gone(session, session->ctx, holder);
+            CHECK(gone && gone->cValues == 1 && gone->lpui8[0] == smid);
+        }
     }
 
     oc_emsmdb_disconnect(session);

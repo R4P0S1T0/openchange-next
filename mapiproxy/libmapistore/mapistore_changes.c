@@ -256,25 +256,36 @@ static const struct change *change_at(const char *username, const char *uri, uin
 	return c;
 }
 
-/* pcl with xid (a SizedXid) as its entry for xid's replica. */
+/* pcl with xid (a SizedXid) as its entry for xid's replica. The entries stay in the order of their GUID
+   bytes, as Exchange keeps them: Outlook silently drops a downloaded new message whose list is out of order. */
 _PUBLIC_ struct Binary_r *mapistore_pcl_with(TALLOC_CTX *mem_ctx, const struct Binary_r *pcl, const struct Binary_r *xid)
 {
 	struct Binary_r	*b = talloc_zero(mem_ctx, struct Binary_r);
 	uint32_t	i = 0, n;
+	bool		placed = false;
+	int		cmp;
 
 	if (!b || !pcl || !xid || xid->cb != 23 || !(b->lpb = talloc_array(b, uint8_t, pcl->cb + xid->cb))) {
 		talloc_free(b);
 		return NULL;
 	}
 	while (i < pcl->cb && (n = pcl->lpb[i]) >= 17 && i + 1 + n <= pcl->cb) {
-		if (memcmp(pcl->lpb + i + 1, xid->lpb + 1, 16) != 0) {
+		cmp = memcmp(pcl->lpb + i + 1, xid->lpb + 1, 16);
+		if (cmp >= 0 && !placed) {
+			memcpy(b->lpb + b->cb, xid->lpb, xid->cb);
+			b->cb += xid->cb;
+			placed = true;
+		}
+		if (cmp != 0) {
 			memcpy(b->lpb + b->cb, pcl->lpb + i, 1 + n);
 			b->cb += 1 + n;
 		}
 		i += 1 + n;
 	}
-	memcpy(b->lpb + b->cb, xid->lpb, xid->cb);
-	b->cb += xid->cb;
+	if (!placed) {
+		memcpy(b->lpb + b->cb, xid->lpb, xid->cb);
+		b->cb += xid->cb;
+	}
 	return b;
 }
 
