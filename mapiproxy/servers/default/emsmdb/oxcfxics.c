@@ -2831,6 +2831,11 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSyncImportDeletes(TALLOC_CTX *mem_ctx,
 			ret = oxcfxics_fmid_from_source_key(emsmdbp_ctx, owner, object_array->bin + i, &objectID);
 			if (ret == MAPISTORE_SUCCESS) {
 				ret = emsmdbp_folder_delete_message(emsmdbp_ctx, synccontext_object->parent_object, objectID, delete_type);
+				/* A native message already gone is deleted: a refused move takes it out, then Outlook deletes it */
+				if (ret == MAPISTORE_ERR_NOT_FOUND && !emsmdbp_is_mapistore(synccontext_object)) {
+					object_ids[i] = objectID;
+					continue;
+				}
 				if (ret != MAPISTORE_SUCCESS) {
 					/* The message stays in the backend, so its index record must stay too, or it can no longer be opened. */
 					OC_DEBUG(5, "message deletion failed for fmid: 0x%.16"PRIx64"\n", objectID);
