@@ -2831,8 +2831,9 @@ _PUBLIC_ enum MAPISTATUS EcDoRpc_RopSyncImportDeletes(TALLOC_CTX *mem_ctx,
 			ret = oxcfxics_fmid_from_source_key(emsmdbp_ctx, owner, object_array->bin + i, &objectID);
 			if (ret == MAPISTORE_SUCCESS) {
 				ret = emsmdbp_folder_delete_message(emsmdbp_ctx, synccontext_object->parent_object, objectID, delete_type);
-				/* A native message already gone is deleted: a refused move takes it out, then Outlook deletes it */
-				if (ret == MAPISTORE_ERR_NOT_FOUND && !emsmdbp_is_mapistore(synccontext_object)) {
+				/* A message already gone is deleted, and nothing is touched: a refused move takes a native one out,
+				   and the server drops a sent one from the Outbox, before Outlook imports the delete */
+				if (ret == MAPISTORE_ERR_NOT_FOUND) {
 					object_ids[i] = objectID;
 					continue;
 				}
