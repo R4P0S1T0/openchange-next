@@ -1719,7 +1719,7 @@ static void oxcfxics_push_tombstones(struct emsmdbp_context *emsmdbp_ctx, const 
 	TALLOC_CTX	*tmp;
 	uint64_t	topmost_fid, root_fid = 0, ipm_fid = 0, *fmids = NULL, globcnt;
 	char		**uris = NULL, **present_uris, *uri;
-	uint32_t	count = 0, i, j, n = 0;
+	uint32_t	count = 0, i, j, n = 0, ngone = 0;
 	struct GUID	guid;
 	bool		alive;
 
@@ -1758,7 +1758,9 @@ static void oxcfxics_push_tombstones(struct emsmdbp_context *emsmdbp_ctx, const 
 			continue;
 		}
 		RAWIDSET_push_guid_glob(deleted, &guid, globcnt);
+		fmids[ngone++] = fmids[i];
 	}
+	emsmdbp_native_links_gone(emsmdbp_ctx, fmids, ngone);
 	talloc_free(tmp);
 }
 
@@ -3205,6 +3207,7 @@ end:
 static bool convertIdToFMID(const struct GUID *replica_guid, uint8_t *data, uint32_t size, uint64_t *fmidP)
 {
 	struct GUID	guid;
+	DATA_BLOB	blob;
 	uint64_t	base, fmid;
 	uint32_t	i;
 
@@ -3212,8 +3215,9 @@ static bool convertIdToFMID(const struct GUID *replica_guid, uint8_t *data, uint
 		return false;
 	}
 
-	GUID_from_string((char *) data, &guid);
-	if (!GUID_equal(replica_guid, &guid)) {
+	/* The GUID is 16 raw bytes, not a string: read as one, a GUID with a 0 byte never matched */
+	blob = data_blob_const(data, 16);
+	if (!NT_STATUS_IS_OK(GUID_from_data_blob(&blob, &guid)) || !GUID_equal(replica_guid, &guid)) {
 		return false;
 	}
 

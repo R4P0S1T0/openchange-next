@@ -303,6 +303,65 @@ enum mapistore_error emsmdbp_folder_delete_message(struct emsmdbp_context *emsmd
 	return ret;
 }
 
+/* Whether a folder EntryID (PidTagWlinkEntryId) names one of fids: its 6-byte GLOBCNT at offset 38 is a
+   FID's upper 48 bits, in the same byte order. */
+static bool emsmdbp_entryid_names(const struct Binary_r *eid, const uint64_t *fids, uint32_t n)
+{
+	uint32_t i, k;
+
+	if (!eid || eid->cb != 46) return false;
+	for (i = 0; i < n; i++) {
+		for (k = 0; k < 6 && eid->lpb[38 + k] == ((fids[i] >> (16 + 8 * k)) & 0xff); k++);
+		if (k == 6) return true;
+	}
+	return false;
+}
+
+/**
+   \details Delete the navigation pane links (IPM.Microsoft.WunderBar.Link in Common Views) to folders gone
+   from the store, as Exchange does when a folder is deleted elsewhere: Outlook keeps a link to a folder it
+   no longer has and fails the synchronization of Common Views on it on every send/receive.
+ */
+void emsmdbp_native_links_gone(struct emsmdbp_context *emsmdbp_ctx, const uint64_t *fids, uint32_t n)
+{
+	TALLOC_CTX	*tmp;
+	void		*table = NULL, *v;
+	uint64_t	cv_fid = 0, *mids = NULL;
+	uint32_t	pos, nmids = 0;
+
+	if (!n || openchangedb_get_SystemFolderID(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, EMSMDBP_COMMON_VIEWS, &cv_fid)
+	    != MAPI_E_SUCCESS || !(tmp = talloc_new(NULL))) {
+		return;
+	}
+	if (openchangedb_table_init(tmp, emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, MAPISTORE_FAI_TABLE, cv_fid, &table)
+	    != MAPI_E_SUCCESS) {
+		talloc_free(tmp);
+		return;
+	}
+	/* collected first: deleting shifts the rows */
+	for (pos = 0; openchangedb_table_get_property(tmp, emsmdbp_ctx->oc_ctx, table, PidTagMid, pos, false, &v) == MAPI_E_SUCCESS; pos++) {
+		uint64_t	mid = *(uint64_t *) v;
+		const char	*cls = NULL;
+
+		if (openchangedb_table_get_property(tmp, emsmdbp_ctx->oc_ctx, table, PidTagMessageClass, pos, false, &v) == MAPI_E_SUCCESS) cls = v;
+		if (!cls || strcmp(cls, "IPM.Microsoft.WunderBar.Link") != 0 ||
+		    openchangedb_table_get_property(tmp, emsmdbp_ctx->oc_ctx, table, PidTagWlinkEntryId, pos, false, &v) != MAPI_E_SUCCESS ||
+		    !emsmdbp_entryid_names(v, fids, n)) {
+			continue;
+		}
+		if (!(v = talloc_realloc(tmp, mids, uint64_t, nmids + 1))) break;
+		mids = v;
+		mids[nmids++] = mid;
+	}
+	for (pos = 0; pos < nmids; pos++) {
+		if (openchangedb_message_delete(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, cv_fid, mids[pos]) == MAPI_E_SUCCESS) {
+			emsmdbp_native_message_gone(emsmdbp_ctx, cv_fid, mids[pos]);
+			OC_DEBUG(3, "link 0x%.16"PRIx64" to a deleted folder removed from Common Views\n", mids[pos]);
+		}
+	}
+	talloc_free(tmp);
+}
+
 static struct emsmdbp_object *emsmdbp_get_mailbox(struct emsmdbp_object *object)
 {
 	if (object->type == EMSMDBP_OBJECT_MAILBOX) {

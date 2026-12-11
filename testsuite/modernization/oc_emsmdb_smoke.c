@@ -1225,6 +1225,66 @@ static int test_native_message_without_freebusy_subject_opens(void)
     return 0;
 }
 
+/* A navigation pane link (Common Views) to a folder gone from the store is deleted, and recorded for ICS;
+   a link to another folder and a FAI message of another class stay. */
+static int native_link(oc_emsmdb_session *session, uint64_t cv, const char *cls, uint64_t target, uint64_t *midp)
+{
+    void *m = NULL;
+    uint8_t eid[46] = { 0 };
+    struct SPropValue p[2];
+    struct SRow row = { .cValues = 2, .lpProps = p };
+    int k;
+    for (k = 0; k < 6; k++) eid[38 + k] = (target >> (16 + 8 * k)) & 0xff;
+    p[0].ulPropTag = PidTagMessageClass; p[0].value.lpszW = cls;
+    p[1].ulPropTag = PidTagWlinkEntryId; p[1].value.bin.cb = sizeof eid; p[1].value.bin.lpb = eid;
+    CHECK(mapistore_indexing_get_new_folderID(session->ctx->mstore_ctx, midp) == MAPISTORE_SUCCESS);
+    CHECK(openchangedb_message_create(session, session->ctx->oc_ctx, "alice@example.invalid", *midp, cv, true, &m) == MAPI_E_SUCCESS);
+    CHECK(openchangedb_message_set_properties(session, session->ctx->oc_ctx, m, &row) == MAPI_E_SUCCESS);
+    CHECK(openchangedb_message_save(session->ctx->oc_ctx, m, 0) == MAPI_E_SUCCESS);
+    return 0;
+}
+
+/* A source key is 16 raw GUID bytes then the GLOBCNT: it was read as a string, so a replica GUID with a 0 byte left
+   the GUID unread (CI failed 1 run in ~16 on the import move) */
+static int test_source_key_guid_with_zero_byte(void)
+{
+    struct GUID replica;
+    uint8_t key[22];
+    uint64_t fmid = 0;
+    CHECK(NT_STATUS_IS_OK(GUID_from_string("00112233-4455-6677-8899-aabbccddeeff", &replica)));
+    source_key(key, &replica, 0x4c53090000000001ULL);
+    CHECK(convertIdToFMID(&replica, key, sizeof key, &fmid) && fmid == 0x4c53090000000001ULL);
+    key[0] ^= 1;
+    CHECK(!convertIdToFMID(&replica, key, sizeof key, &fmid));
+    return 0;
+}
+
+static int test_links_to_gone_folder_deleted(void)
+{
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    uint64_t cv, gone_fid = 0x4c53090000000001ULL, live_fid = 0x4d53090000000001ULL, m_gone, m_live, m_other, count = 0;
+    uint32_t n = 0;
+    struct UI8Array_r *gone;
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_object_mailbox_init(session, session->ctx, ORG_OU "alice-0001", true));
+    CHECK(openchangedb_get_SystemFolderID(session->ctx->oc_ctx, "alice@example.invalid", EMSMDBP_COMMON_VIEWS, &cv) == MAPI_E_SUCCESS);
+    CHECK(openchangedb_get_message_count(session->ctx->oc_ctx, "alice@example.invalid", cv, &n, true) == MAPI_E_SUCCESS);
+    count = n;
+    CHECK(native_link(session, cv, "IPM.Microsoft.WunderBar.Link", gone_fid, &m_gone) == 0);
+    CHECK(native_link(session, cv, "IPM.Microsoft.WunderBar.Link", live_fid, &m_live) == 0);
+    CHECK(native_link(session, cv, "IPM.Microsoft.FolderDesign.NamedView", gone_fid, &m_other) == 0);
+    emsmdbp_native_links_gone(session->ctx, &gone_fid, 1);
+    CHECK(openchangedb_get_message_count(session->ctx->oc_ctx, "alice@example.invalid", cv, &n, true) == MAPI_E_SUCCESS);
+    CHECK(n == count + 2);
+    gone = emsmdbp_native_messages_gone(session, session->ctx, cv);
+    CHECK(gone && gone->lpui8[gone->cValues - 1] == m_gone);
+    CHECK(openchangedb_message_delete(session->ctx->oc_ctx, "alice@example.invalid", cv, m_live) == MAPI_E_SUCCESS);
+    CHECK(openchangedb_message_delete(session->ctx->oc_ctx, "alice@example.invalid", cv, m_other) == MAPI_E_SUCCESS);
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
 /* A backend that cannot reach its store (Dovecot down) must not fail logon or drop folders. */
 static bool store_down;
 static enum mapistore_error flaky_list_contexts(const char *user, struct indexing_context *ictx, TALLOC_CTX *mem,
@@ -2695,7 +2755,7 @@ int main(int argc, char **argv)
         test_logon_private_mailbox() || test_logon_other_users_dn() ||
         test_provision_backend_takes_over_inbox() || test_provision_fallback_after_native() || test_provision_store_down_keeps_folders() ||
         test_provision_backend_takes_over_drafts() || test_outbox_taken_over() ||
-        test_fai_in_backend_root_kept_in_openchangedb() || test_unread_count_from_backend() || test_native_message_without_freebusy_subject_opens() ||
+        test_fai_in_backend_root_kept_in_openchangedb() || test_unread_count_from_backend() || test_native_message_without_freebusy_subject_opens() || test_links_to_gone_folder_deleted() || test_source_key_guid_with_zero_byte() ||
         test_connect_fails_closed() || test_connect_passes_credentials() || test_execute() || test_fid_for_mailbox_utf7() || test_ffi_folder_changed() || test_ffi_poll_changes() || test_ffi_freebusy() || test_notify_new_top_level_mailbox() ||
         test_fasttransfer_exception_attachment() || test_move_across_stores_copies_then_deletes() ||
         test_ffi_watch_params(argv[1])) return 1;  /* last: it leaves mapistore:imap_* options set */

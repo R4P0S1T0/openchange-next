@@ -386,6 +386,7 @@ enum mapistore_error emsmdbp_folder_delete_message(struct emsmdbp_context *, str
 #define EMSMDBP_NATIVE_GONE_MAX	512
 enum MAPISTATUS emsmdbp_native_message_stamp(struct emsmdbp_context *, void *);
 struct UI8Array_r *emsmdbp_native_messages_gone(TALLOC_CTX *, struct emsmdbp_context *, uint64_t);
+void emsmdbp_native_links_gone(struct emsmdbp_context *, const uint64_t *, uint32_t);
 struct emsmdbp_object *emsmdbp_object_mailbox_init(TALLOC_CTX *, struct emsmdbp_context *, const char *, bool);
 struct emsmdbp_object *emsmdbp_object_folder_init(TALLOC_CTX *, struct emsmdbp_context *, uint64_t, struct emsmdbp_object *);
 enum MAPISTATUS      emsmdbp_folder_get_folder_count(struct emsmdbp_context *, struct emsmdbp_object *, uint32_t *);
