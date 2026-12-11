@@ -3207,6 +3207,7 @@ end:
 static bool convertIdToFMID(const struct GUID *replica_guid, uint8_t *data, uint32_t size, uint64_t *fmidP)
 {
 	struct GUID	guid;
+	DATA_BLOB	blob;
 	uint64_t	base, fmid;
 	uint32_t	i;
 
@@ -3214,8 +3215,9 @@ static bool convertIdToFMID(const struct GUID *replica_guid, uint8_t *data, uint
 		return false;
 	}
 
-	GUID_from_string((char *) data, &guid);
-	if (!GUID_equal(replica_guid, &guid)) {
+	/* The GUID is 16 raw bytes, not a string: read as one, a GUID with a 0 byte never matched */
+	blob = data_blob_const(data, 16);
+	if (!NT_STATUS_IS_OK(GUID_from_data_blob(&blob, &guid)) || !GUID_equal(replica_guid, &guid)) {
 		return false;
 	}
 

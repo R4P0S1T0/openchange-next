@@ -1244,6 +1244,21 @@ static int native_link(oc_emsmdb_session *session, uint64_t cv, const char *cls,
     return 0;
 }
 
+/* A source key is 16 raw GUID bytes then the GLOBCNT: it was read as a string, so a replica GUID with a 0 byte left
+   the GUID unread (CI failed 1 run in ~16 on the import move) */
+static int test_source_key_guid_with_zero_byte(void)
+{
+    struct GUID replica;
+    uint8_t key[22];
+    uint64_t fmid = 0;
+    CHECK(NT_STATUS_IS_OK(GUID_from_string("00112233-4455-6677-8899-aabbccddeeff", &replica)));
+    source_key(key, &replica, 0x4c53090000000001ULL);
+    CHECK(convertIdToFMID(&replica, key, sizeof key, &fmid) && fmid == 0x4c53090000000001ULL);
+    key[0] ^= 1;
+    CHECK(!convertIdToFMID(&replica, key, sizeof key, &fmid));
+    return 0;
+}
+
 static int test_links_to_gone_folder_deleted(void)
 {
     oc_emsmdb_session *session;
@@ -2740,7 +2755,7 @@ int main(int argc, char **argv)
         test_logon_private_mailbox() || test_logon_other_users_dn() ||
         test_provision_backend_takes_over_inbox() || test_provision_fallback_after_native() || test_provision_store_down_keeps_folders() ||
         test_provision_backend_takes_over_drafts() || test_outbox_taken_over() ||
-        test_fai_in_backend_root_kept_in_openchangedb() || test_unread_count_from_backend() || test_native_message_without_freebusy_subject_opens() || test_links_to_gone_folder_deleted() ||
+        test_fai_in_backend_root_kept_in_openchangedb() || test_unread_count_from_backend() || test_native_message_without_freebusy_subject_opens() || test_links_to_gone_folder_deleted() || test_source_key_guid_with_zero_byte() ||
         test_connect_fails_closed() || test_connect_passes_credentials() || test_execute() || test_fid_for_mailbox_utf7() || test_ffi_folder_changed() || test_ffi_poll_changes() || test_ffi_freebusy() || test_notify_new_top_level_mailbox() ||
         test_fasttransfer_exception_attachment() || test_move_across_stores_copies_then_deletes() ||
         test_ffi_watch_params(argv[1])) return 1;  /* last: it leaves mapistore:imap_* options set */
