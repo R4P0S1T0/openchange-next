@@ -1719,7 +1719,7 @@ static void oxcfxics_push_tombstones(struct emsmdbp_context *emsmdbp_ctx, const 
 	TALLOC_CTX	*tmp;
 	uint64_t	topmost_fid, root_fid = 0, ipm_fid = 0, *fmids = NULL, globcnt;
 	char		**uris = NULL, **present_uris, *uri;
-	uint32_t	count = 0, i, j, n = 0;
+	uint32_t	count = 0, i, j, n = 0, ngone = 0;
 	struct GUID	guid;
 	bool		alive;
 
@@ -1758,7 +1758,9 @@ static void oxcfxics_push_tombstones(struct emsmdbp_context *emsmdbp_ctx, const 
 			continue;
 		}
 		RAWIDSET_push_guid_glob(deleted, &guid, globcnt);
+		fmids[ngone++] = fmids[i];
 	}
+	emsmdbp_native_links_gone(emsmdbp_ctx, fmids, ngone);
 	talloc_free(tmp);
 }
 
