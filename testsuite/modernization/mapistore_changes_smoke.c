@@ -189,11 +189,16 @@ int main(void)
         CHECK(srv != own);
         p = mapistore_change_value(NULL, "dave", "dav://z/1", &g, srv, 0, PidTagPredecessorChangeList);
         pl = ((struct Binary_r *) mapistore_change_value(NULL, "dave", "dav://z/1", &g, srv, 0, PidTagChangeKey))->lpb;
-        CHECK(p && p->cb == 46 && !memcmp(p->lpb, xb, 23) && p->lpb[23] == 22 && !memcmp(p->lpb + 24, pl, 22));
+        /* GUID order (0x44.. before Outlook's 0xAA..): Outlook drops a new message whose list is out of order */
+        CHECK(p && p->cb == 46 && p->lpb[0] == 22 && !memcmp(p->lpb + 1, pl, 22) && !memcmp(p->lpb + 23, xb, 23));
         /* and in the server change after that one */
         CHECK(mapistore_change_number("dave", "dav://z/1", "d3", fake_source, &counter, NULL, &srv, &when) == MAPISTORE_SUCCESS);
         p = mapistore_change_value(NULL, "dave", "dav://z/1", &g, srv, 0, PidTagPredecessorChangeList);
-        CHECK(p && p->cb == 46 && !memcmp(p->lpb, xb, 23));
+        CHECK(p && p->cb == 46 && !memcmp(p->lpb + 23, xb, 23));
+        /* an Outlook GUID below the server's keeps its place in front */
+        memset(xb + 1, 0x01, 16);
+        p = mapistore_pcl_with(NULL, &(struct Binary_r){ 23, xb }, &(struct Binary_r){ 23, xb + 23 });
+        CHECK(p && p->cb == 46 && !memcmp(p->lpb, xb, 46));
     }
     CHECK(kept_across_restart() == 0);
     puts("mapistore changes smoke: ok");

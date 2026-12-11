@@ -2016,6 +2016,7 @@ static int test_save_concurrent_edit_merged(void)
     uint8_t ckb[22] = { 0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 0, 0, 0, 7 }, pclb[23];
     uint8_t pcl2b[46];
     struct Binary_r ck = { .cb = 22, .lpb = ckb }, pcl = { .cb = 23, .lpb = pclb }, pcl2 = { .cb = 46, .lpb = pcl2b }, *got;
+    size_t at;
     enum MAPITAGS kt[] = { PidTagChangeKey, PidTagPredecessorChangeList };
     struct mapistore_property_data kd[2];
     pclb[0] = 22;
@@ -2046,12 +2047,14 @@ static int test_save_concurrent_edit_merged(void)
     got = kd[1].data;
     CHECK(((struct Binary_r *)kd[0].data)->cb == 22 && memcmp(((struct Binary_r *)kd[0].data)->lpb, ck.lpb, 16) != 0);
     /* Outlook's XID kept, the older server XID replaced by the new one */
-    CHECK(got->cb == 23 + 23 && !memcmp(got->lpb, pcl.lpb, 23) && !memcmp(got->lpb + 24, ((struct Binary_r *)kd[0].data)->lpb, 22));
+    /* in GUID byte order: the server's first when Outlook's GUID is above it */
+    at = memcmp(pcl.lpb + 1, ((struct Binary_r *)kd[0].data)->lpb, 16) > 0 ? 23 : 0;
+    CHECK(got->cb == 23 + 23 && !memcmp(got->lpb + at, pcl.lpb, 23) && !memcmp(got->lpb + 23 - at + 1, ((struct Binary_r *)kd[0].data)->lpb, 22));
     /* an upload nothing else touched: Outlook's own keys stand for it, no change bounces back */
     ck.lpb[21] = 8;
     pcl.lpb = talloc_memdup(root, got->lpb, got->cb);	/* what Outlook now holds, plus its new change */
     pcl.cb = got->cb;
-    pcl.lpb[22] = 8;
+    pcl.lpb[at + 22] = 8;
     if (upload(f, mid, props(7, PidTagDisplayName, "ce", PidTagSurname, "ce", EMAIL1, "new@x.test",
                              PidTagMobileTelephoneNumber, "999", PidTagMessageClass, "IPM.Contact",
                              PidTagChangeKey, &ck, PidTagPredecessorChangeList, &pcl), MAPISTORE_SUCCESS)) return 1;
