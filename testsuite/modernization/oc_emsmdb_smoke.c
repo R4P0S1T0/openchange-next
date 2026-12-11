@@ -1079,6 +1079,19 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
             CHECK(openchangedb_message_open(session, session->ctx->oc_ctx, "alice@example.invalid", mmid, ipm, &v, NULL) != MAPI_E_SUCCESS);
             gone = emsmdbp_native_messages_gone(session, session->ctx, ipm);
             CHECK(gone && gone->cValues == 2 && gone->lpui8[1] == mmid);
+            /* Outlook then deletes it from the source folder: already gone, that is a success (it was NOT_FOUND, lab) */
+            {
+                struct SBinary_short skey = { .cb = mkey->cb, .lpb = mkey->lpb };
+                struct mapi_SPropValue dprop = { .ulPropTag = (PidTagSourceKey & 0xFFFF0000) | PT_MV_BINARY };
+                dprop.value.MVbin.cValues = 1; dprop.value.MVbin.bin = &skey;
+                memset(&req, 0, sizeof req); memset(&repl, 0, sizeof repl);
+                h4[0] = msh->handle;
+                req.opnum = op_MAPI_SyncImportDeletes; req.handle_idx = 0;
+                req.u.mapi_SyncImportDeletes.PropertyValues.cValues = 1;
+                req.u.mapi_SyncImportDeletes.PropertyValues.lpProps = &dprop;
+                CHECK(EcDoRpc_RopSyncImportDeletes(session, session->ctx, &req, &repl, h4, &size) == MAPI_E_SUCCESS);
+                CHECK(repl.error_code == MAPI_E_SUCCESS);
+            }
         }
     }
     /* SortTable on the native FAI table: openchangedb never applied it. Outlook walks its configuration messages
