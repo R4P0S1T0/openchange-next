@@ -1149,6 +1149,9 @@ static void *get_property_data(TALLOC_CTX *mem_ctx, uint32_t proptag, const char
 		}
 		data = (void *)bin;
 		break;
+	case PT_CLSID:
+		data = openchangedb_decode_clsid(mem_ctx, value);
+		break;
 	case PT_MV_BINARY:
 		bin_array = decode_mv_binary(mem_ctx, value);
 		data = (void *)bin_array;

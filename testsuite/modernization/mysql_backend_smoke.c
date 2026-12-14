@@ -33,6 +33,8 @@ void mapistore_set_errno(int status) { }
 
 const char *nil_string = "<nil>";
 
+struct FlatUID_r *openchangedb_decode_clsid(TALLOC_CTX *mem_ctx, const char *value) { return NULL; }
+
 const char *openchangedb_property_get_attribute(uint32_t tag)
 { assert(tag == PR_DISPLAY_NAME_UNICODE); return "PidTagDisplayName"; }
 

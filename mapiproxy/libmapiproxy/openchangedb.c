@@ -542,6 +542,9 @@ _PUBLIC_ char *openchangedb_set_folder_property_data(TALLOC_CTX *mem_ctx,
 		else
 			data = talloc_strdup(mem_ctx, nil_string);
 		break;
+	case PT_CLSID:
+		data = ldb_base64_encode(mem_ctx, (char *) value->value.lpguid->ab, sizeof(value->value.lpguid->ab));
+		break;
 	case PT_MV_BINARY:
 		bin_array = &value->value.MVbin;
 		data = talloc_asprintf(mem_ctx, "0x%.8x", bin_array->cValues);
@@ -566,6 +569,32 @@ _PUBLIC_ char *openchangedb_set_folder_property_data(TALLOC_CTX *mem_ctx,
 	}
 
 	return data;
+}
+
+/**
+   \details Decode a PT_CLSID value stored by openchangedb_set_folder_property_data
+
+   \return the 16 bytes, NULL when the value is not one
+ */
+_PUBLIC_ struct FlatUID_r *openchangedb_decode_clsid(TALLOC_CTX *mem_ctx, const char *value)
+{
+	struct FlatUID_r	*guid;
+	char			*buf;
+	int			len;
+
+	if (!value) return NULL;
+	buf = talloc_strdup(mem_ctx, value);
+	if (!buf) return NULL;
+	len = ldb_base64_decode(buf);
+	if (len != sizeof(guid->ab)) {
+		OC_DEBUG(0, "PT_CLSID value of %d bytes ignored", len);
+		talloc_free(buf);
+		return NULL;
+	}
+	guid = talloc_zero(mem_ctx, struct FlatUID_r);
+	if (guid) memcpy(guid->ab, buf, sizeof(guid->ab));
+	talloc_free(buf);
+	return guid;
 }
 
 /**
