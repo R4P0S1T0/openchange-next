@@ -1530,7 +1530,7 @@ static uint8_t deleted_flags;
 static enum mapistore_error record_delete(void *folder, uint64_t mid, uint8_t flags)
 {
     deleted_mid = mid; deleted_flags = flags;
-    return MAPISTORE_SUCCESS;
+    return mid == 0x1236000000000001ULL ? MAPISTORE_ERR_NOT_FOUND : MAPISTORE_SUCCESS;
 }
 
 /* RopDeleteMessages soft-deletes; RopHardDeleteMessages (Outlook online replacing an answered meeting) deletes for good. */
@@ -1585,6 +1585,28 @@ static int test_unread_count_from_backend(void)
     CHECK(deleted_flags == MAPISTORE_SOFT_DELETE);
     if (delete_messages(session, fh, op_MAPI_HardDeleteMessages, 0x1235000000000001ULL)) return 1;
     CHECK(deleted_flags == MAPISTORE_PERMANENT_DELETE);
+    /* Outlook imports the delete of a sent message the server already dropped from the Outbox: a success (lab) */
+    {
+        struct emsmdbp_object *sync = emsmdbp_object_synccontext_init(trash, session->ctx, trash);
+        struct mapi_handles *sh;
+        struct Binary_r *key = NULL;
+        struct SBinary_short skey;
+        struct mapi_SPropValue dprop = { .ulPropTag = (PidTagSourceKey & 0xFFFF0000) | PT_MV_BINARY };
+        struct EcDoRpc_MAPI_REQ req = { .opnum = op_MAPI_SyncImportDeletes };
+        struct EcDoRpc_MAPI_REPL repl = {0};
+        uint32_t handles[1];
+        uint16_t size = 0;
+        CHECK(sync && mapi_handles_add(session->ctx->handles_ctx, 0, &sh) == MAPI_E_SUCCESS);
+        CHECK(mapi_handles_set_private_data(sh, sync) == MAPI_E_SUCCESS);
+        CHECK(emsmdbp_source_key_from_fmid(session, session->ctx, "alice@example.invalid", 0x1236000000000001ULL, &key) == MAPISTORE_SUCCESS);
+        skey.cb = key->cb; skey.lpb = key->lpb;
+        dprop.value.MVbin.cValues = 1; dprop.value.MVbin.bin = &skey;
+        req.u.mapi_SyncImportDeletes.PropertyValues.cValues = 1;
+        req.u.mapi_SyncImportDeletes.PropertyValues.lpProps = &dprop;
+        handles[0] = sh->handle;
+        CHECK(EcDoRpc_RopSyncImportDeletes(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+        CHECK(deleted_mid == 0x1236000000000001ULL && repl.error_code == MAPI_E_SUCCESS);
+    }
     oc_emsmdb_disconnect(session);
     return 0;
 }
