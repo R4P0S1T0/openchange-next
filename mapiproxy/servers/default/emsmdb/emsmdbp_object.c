@@ -151,23 +151,75 @@ static uint64_t emsmdbp_hidden_folder(struct emsmdbp_context *emsmdbp_ctx, uint6
    fid (that would make it an openchangedb folder) nor an IMAP mailbox (webmail would show it).
    Created when create is set; 0 when there is none.
  */
-uint64_t emsmdbp_fai_folder_id(struct emsmdbp_context *emsmdbp_ctx, struct emsmdbp_object *folder, bool create)
+static uint64_t emsmdbp_fai_holder(struct emsmdbp_context *emsmdbp_ctx, uint64_t fid, bool create)
 {
 	uint64_t	root, holder;
 	char		name[17];
 
+	if (openchangedb_get_SystemFolderID(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, EMSMDBP_MAILBOX_ROOT, &root) != MAPI_E_SUCCESS ||
+	    !(holder = emsmdbp_hidden_folder(emsmdbp_ctx, root, EMSMDBP_FAI_FOLDERS, create))) {
+		return 0;
+	}
+	snprintf(name, sizeof name, "%.16"PRIx64, fid);
+	return emsmdbp_hidden_folder(emsmdbp_ctx, holder, name, create);
+}
+
+uint64_t emsmdbp_fai_folder_id(struct emsmdbp_context *emsmdbp_ctx, struct emsmdbp_object *folder, bool create)
+{
 	if (!folder || folder->type != EMSMDBP_OBJECT_FOLDER) {
 		return 0;
 	}
 	if (folder->object.folder->mapistore_root || !emsmdbp_is_mapistore(folder)) {
 		return folder->object.folder->folderID;
 	}
-	if (openchangedb_get_SystemFolderID(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, EMSMDBP_MAILBOX_ROOT, &root) != MAPI_E_SUCCESS ||
-	    !(holder = emsmdbp_hidden_folder(emsmdbp_ctx, root, EMSMDBP_FAI_FOLDERS, create))) {
-		return 0;
+	return emsmdbp_fai_holder(emsmdbp_ctx, folder->object.folder->folderID, create);
+}
+
+/* The folder properties of a backend subfolder that the backend cannot store (the view it shows, which
+   the FAI messages on the same holder describe): kept on its FAI holder. */
+static bool emsmdbp_folder_prop_on_holder(enum MAPITAGS tag)
+{
+	return tag == PR_FOLDER_XVIEWINFO_E || tag == PidTagExtendedFolderFlags;
+}
+
+/* Fill the properties of backend subfolder fid that the backend did not find from its holder. */
+static void emsmdbp_folder_props_from_holder(struct emsmdbp_context *emsmdbp_ctx, uint64_t fid, uint32_t count,
+					     const enum MAPITAGS *tags, void **data, enum MAPISTATUS *retvals)
+{
+	uint64_t	holder = 0;
+	uint32_t	i;
+
+	for (i = 0; i < count; i++) {
+		if (retvals[i] == MAPI_E_SUCCESS || !emsmdbp_folder_prop_on_holder(tags[i])) {
+			continue;
+		}
+		if (!holder && !(holder = emsmdbp_fai_holder(emsmdbp_ctx, fid, false))) {
+			return;
+		}
+		if (openchangedb_get_folder_property(data, emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, tags[i], holder, data + i) == MAPI_E_SUCCESS) {
+			retvals[i] = MAPI_E_SUCCESS;
+		}
 	}
-	snprintf(name, sizeof name, "%.16"PRIx64, folder->object.folder->folderID);
-	return emsmdbp_hidden_folder(emsmdbp_ctx, holder, name, create);
+}
+
+/* Keep the properties of backend subfolder fid that live on its holder there. */
+static void emsmdbp_folder_props_to_holder(struct emsmdbp_context *emsmdbp_ctx, uint64_t fid, struct SRow *rowp)
+{
+	struct SRow	row = { .cValues = 0 };
+	uint64_t	holder;
+	uint32_t	i;
+
+	row.lpProps = talloc_array(NULL, struct SPropValue, rowp->cValues);
+	if (!row.lpProps) return;
+	for (i = 0; i < rowp->cValues; i++) {
+		if (emsmdbp_folder_prop_on_holder(rowp->lpProps[i].ulPropTag)) {
+			row.lpProps[row.cValues++] = rowp->lpProps[i];
+		}
+	}
+	if (row.cValues && (holder = emsmdbp_fai_holder(emsmdbp_ctx, fid, true))) {
+		openchangedb_set_folder_properties(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, holder, &row);
+	}
+	talloc_free(row.lpProps);
 }
 
 /**
@@ -2521,6 +2573,9 @@ _PUBLIC_ void **emsmdbp_object_table_get_row_props(TALLOC_CTX *mem_ctx, struct e
 				}
 			}
 			table->row_mid = id ? *id : 0;
+			if (id && table->ulType == MAPISTORE_FOLDER_TABLE) {
+				emsmdbp_folder_props_from_holder(emsmdbp_ctx, *id, num_props, table->properties, data_pointers, retvals);
+			}
 			emsmdbp_table_instance_props(data_pointers, data_pointers, retvals, table, row_id, id);
 		}
 		else {
@@ -3754,6 +3809,10 @@ _PUBLIC_ void **emsmdbp_object_get_properties(TALLOC_CTX *mem_ctx, struct emsmdb
 		case true:
 			/* folder or messages handled by mapistore */
 			retval = emsmdbp_object_get_properties_mapistore(mem_ctx, emsmdbp_ctx, object, properties, data_pointers, retvals);
+			if (retval == MAPISTORE_SUCCESS && object && object->type == EMSMDBP_OBJECT_FOLDER) {
+				emsmdbp_folder_props_from_holder(emsmdbp_ctx, object->object.folder->folderID, properties->cValues,
+								 properties->aulPropTag, data_pointers, retvals);
+			}
 			break;
 		}
 	}
@@ -4001,6 +4060,9 @@ _PUBLIC_ int emsmdbp_object_set_properties(struct emsmdbp_context *emsmdbp_ctx, 
 			}
 			break;
 		case true:
+			if (object->type == EMSMDBP_OBJECT_FOLDER) {
+				emsmdbp_folder_props_to_holder(emsmdbp_ctx, object->object.folder->folderID, rowp);
+			}
 			mapistore_properties_set_properties(emsmdbp_ctx->mstore_ctx, contextID, object->backend_object, rowp);
 			break;
 		}
