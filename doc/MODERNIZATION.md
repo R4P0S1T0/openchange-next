@@ -494,6 +494,10 @@ reached the user's other PCs. Now:
 - openchangedb now keeps PT_CLSID properties (base64 of the 16 bytes, as
   PT_BINARY). A view's CLSID (`0x68330048`) was dropped on save, so a new
   OST downloaded the view without it and Outlook crashed opening the folder.
+- The folder properties that name the view a backend subfolder shows
+  (`PR_FOLDER_XVIEWINFO_E`, `PidTagExtendedFolderFlags`) live on the same
+  holder: the IMAP backend dropped them, so a new OST got the subfolder's
+  view but did not select it. GetProps and the hierarchy rows read them back.
 - Moving an openchangedb message to another store in cached mode (deleting a
   Note to Deleted Items) is refused as for a backend message: Outlook copies
   it, and it leaves openchangedb, recorded for the other clients.

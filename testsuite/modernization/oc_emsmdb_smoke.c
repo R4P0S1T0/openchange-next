@@ -670,6 +670,14 @@ static enum mapistore_error fai_delete_message(void *folder, uint64_t mid, uint8
 { return MAPISTORE_ERR_NOT_FOUND; }
 static enum mapistore_error fai_create_message(void *folder, TALLOC_CTX *mem, uint64_t mid, uint8_t fai, void **msg)
 { fai_backend_creates++; return MAPISTORE_ERR_DENIED; }
+static enum mapistore_error fai_set_props(void *object, struct SRow *row) { return MAPISTORE_SUCCESS; }
+static enum mapistore_error fai_get_props(void *object, TALLOC_CTX *mem, uint16_t count, enum MAPITAGS *tags,
+                                          struct mapistore_property_data *data)
+{
+    uint16_t i;
+    for (i = 0; i < count; i++) data[i].error = MAPISTORE_ERR_NOT_FOUND;
+    return MAPISTORE_SUCCESS;
+}
 
 /* RopFindRow on the folder's FAI table with Outlook's lookup for its junk e-mail rule (MS-OXORULE 2.2.4):
    AND(class == IPM.ExtendedRule.Message, EXIST(rule name), rule name == name). Returns the ROP error code. */
@@ -760,6 +768,7 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
     fake.backend.create_context = fai_create_context; fake.context.get_root_folder = fai_root_folder;
     fake.folder.create_message = fai_create_message; fake.folder.open_message = fai_open_message;
     fake.folder.delete_message = fai_delete_message;
+    fake.properties.set_properties = fai_set_props; fake.properties.get_properties = fai_get_props;
     CHECK(mapistore_backend_register(&fake) == MAPISTORE_SUCCESS);
     CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
     CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
@@ -1212,6 +1221,24 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
         {
             struct UI8Array_r *gone = emsmdbp_native_messages_gone(session, session->ctx, holder);
             CHECK(gone && gone->cValues == 1 && gone->lpui8[0] == smid);
+        }
+        /* The view the subfolder shows (PR_FOLDER_XVIEWINFO_E) is a folder property the backend cannot
+           store: kept on the holder, read back by GetProps; other properties still go to the backend. */
+        {
+            static uint8_t xview[24] = { 1, 2, 3 };
+            struct SPropValue fp[2];
+            struct SRow frow = { .cValues = 2, .lpProps = fp };
+            enum MAPITAGS tags[2] = { PR_FOLDER_XVIEWINFO_E, PR_COMMENT_UNICODE };
+            struct SPropTagArray want = { .cValues = 2, .aulPropTag = tags };
+            enum MAPISTATUS *rv = NULL;
+            void **dp;
+            fp[0].ulPropTag = PR_FOLDER_XVIEWINFO_E; fp[0].value.bin.cb = sizeof xview; fp[0].value.bin.lpb = xview;
+            fp[1].ulPropTag = PR_COMMENT_UNICODE; fp[1].value.lpszW = "backend's";
+            CHECK(emsmdbp_object_set_properties(session->ctx, sub, &frow) == MAPI_E_SUCCESS);
+            dp = emsmdbp_object_get_properties(session, session->ctx, sub, &want, &rv);
+            CHECK(dp && rv[0] == MAPI_E_SUCCESS && ((struct Binary_r *) dp[0])->cb == sizeof xview &&
+                  memcmp(((struct Binary_r *) dp[0])->lpb, xview, sizeof xview) == 0);
+            CHECK(rv[1] == MAPI_E_NOT_FOUND);
         }
     }
 
