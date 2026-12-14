@@ -760,6 +760,8 @@ static int test_fai_in_backend_root_kept_in_openchangedb(void)
     CHECK(openchangedb_property_get_tag("Unknown7ff10102") == 0x7FF10102);
     CHECK(openchangedb_property_get_tag("PidTagChangeNumber") == PidTagChangeNumber);
     CHECK(openchangedb_property_get_tag("PidTagSubject") == PR_SUBJECT_UNICODE && !openchangedb_property_get_tag("Nonsense"));
+    /* a string keeps a string name when its id is shared with a non-string property (the link's group name) */
+    CHECK(openchangedb_property_get_tag(openchangedb_property_get_attribute(PidTagWlinkGroupName)) == PidTagWlinkGroupName);
 
     memset(&fake, 0, sizeof fake);
     CHECK(mapistore_backend_init_defaults(&fake) == MAPISTORE_SUCCESS);

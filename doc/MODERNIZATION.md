@@ -494,6 +494,13 @@ reached the user's other PCs. Now:
 - openchangedb now keeps PT_CLSID properties (base64 of the 16 bytes, as
   PT_BINARY). A view's CLSID (`0x68330048`) was dropped on save, so a new
   OST downloaded the view without it and Outlook crashed opening the folder.
+- A string property is stored under a string name only. Its id alone picked
+  the first name in the table, so a navigation link's group name
+  (`PidTagWlinkGroupName`, `0x6851001F`) was saved as the multi-valued long
+  `PidTagScheduleInfoMonthsTentative` and read back as one: every new OST
+  found no link in its group and added the Common Views links again. Rows
+  saved before: `UPDATE messages_properties SET name='PidTagWlinkGroupName'
+  WHERE name='PidTagScheduleInfoMonthsTentative'` (MySQL backend).
 - The folder properties that name the view a backend subfolder shows
   (`PR_FOLDER_XVIEWINFO_E`, `PidTagExtendedFolderFlags`) live on the same
   holder: the IMAP backend dropped them, so a new OST got the subfolder's

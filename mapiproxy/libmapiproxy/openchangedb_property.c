@@ -584,9 +584,13 @@ static const char *_openchangedb_property_get_string_attribute(uint32_t proptag)
 {
 	uint32_t i;
 	uint32_t tag_id = (proptag >> 16);
+	uint32_t type;
 
+	/* Either string type, but not a property of another type that shares the id
+	   (PidTagWlinkGroupName read back as PidTagScheduleInfoMonthsTentative). */
 	for (i = 0; pidtags[i].pidtag; i++) {
-		if (tag_id == (pidtags[i].proptag >> 16)) {
+		type = pidtags[i].proptag & 0x0FFF;
+		if (tag_id == (pidtags[i].proptag >> 16) && (type == PT_UNICODE || type == PT_STRING8)) {
 			return pidtags[i].pidtag;
 		}
 	}
