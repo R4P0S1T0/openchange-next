@@ -818,6 +818,11 @@ static void *get_property_data_message(TALLOC_CTX *mem_ctx, struct ldb_message *
 		}
 		data = (void *)bin;
 		break;
+	case PT_CLSID:
+		str = ldb_msg_find_attr_as_string(msg, PidTagAttr, NULL);
+		if (!str) return NULL;
+		data = openchangedb_decode_clsid(mem_ctx, str);
+		break;
 	case PT_MV_BINARY:
 		str = ldb_msg_find_attr_as_string(msg, PidTagAttr, NULL);
 		bin_array = decode_mv_binary(mem_ctx, str);

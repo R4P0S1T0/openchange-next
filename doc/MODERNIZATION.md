@@ -491,6 +491,9 @@ reached the user's other PCs. Now:
   `OpenChange FAI` of the mailbox root, created with the first one. The
   subfolder's own fid never gets an openchangedb record, and webmail never
   sees them. A deleted subfolder leaves its holder behind.
+- openchangedb now keeps PT_CLSID properties (base64 of the 16 bytes, as
+  PT_BINARY). A view's CLSID (`0x68330048`) was dropped on save, so a new
+  OST downloaded the view without it and Outlook crashed opening the folder.
 - Moving an openchangedb message to another store in cached mode (deleting a
   Note to Deleted Items) is refused as for a backend message: Outlook copies
   it, and it leaves openchangedb, recorded for the other clients.

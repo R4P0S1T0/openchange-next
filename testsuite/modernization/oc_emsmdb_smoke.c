@@ -1238,6 +1238,34 @@ static int test_native_message_without_freebusy_subject_opens(void)
     return 0;
 }
 
+/* A view (IPM.Microsoft.FolderDesign.NamedView) carries its CLSID in a PT_CLSID property: it was dropped on save,
+   and Outlook crashed opening the folder once a new OST downloaded the view without it */
+static int test_view_clsid_kept(void)
+{
+    oc_emsmdb_session *session;
+    const char *name, *prefix;
+    struct FlatUID_r clsid;
+    struct SPropValue p[2];
+    struct SRow row = { .cValues = 2, .lpProps = p };
+    void *m = NULL, *reopened = NULL, *data = NULL;
+    uint64_t mid;
+    int i;
+    for (i = 0; i < 16; i++) clsid.ab[i] = i ? 0xf0 - i : 0;	/* a 0 byte first: no string handling */
+    CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
+    CHECK(emsmdbp_object_mailbox_init(session, session->ctx, ORG_OU "alice-0001", true));
+    CHECK(mapistore_indexing_get_new_folderID(session->ctx->mstore_ctx, &mid) == MAPISTORE_SUCCESS);
+    p[0].ulPropTag = PidTagMessageClass; p[0].value.lpszW = "IPM.Microsoft.FolderDesign.NamedView";
+    p[1].ulPropTag = PROP_TAG(PT_CLSID, 0x6833); p[1].value.lpguid = &clsid;
+    CHECK(openchangedb_message_create(session, session->ctx->oc_ctx, "alice@example.invalid", mid, first_fids[1], true, &m) == MAPI_E_SUCCESS);
+    CHECK(openchangedb_message_set_properties(session, session->ctx->oc_ctx, m, &row) == MAPI_E_SUCCESS);
+    CHECK(openchangedb_message_save(session->ctx->oc_ctx, m, 0) == MAPI_E_SUCCESS);
+    CHECK(openchangedb_message_open(session, session->ctx->oc_ctx, "alice@example.invalid", mid, first_fids[1], &reopened, NULL) == MAPI_E_SUCCESS);
+    CHECK(openchangedb_message_get_property(session, session->ctx->oc_ctx, reopened, PROP_TAG(PT_CLSID, 0x6833), &data) == MAPI_E_SUCCESS && data);
+    CHECK(memcmp(((struct FlatUID_r *) data)->ab, clsid.ab, 16) == 0);
+    oc_emsmdb_disconnect(session);
+    return 0;
+}
+
 /* A navigation pane link (Common Views) to a folder gone from the store is deleted, and recorded for ICS;
    a link to another folder and a FAI message of another class stay. */
 static int native_link(oc_emsmdb_session *session, uint64_t cv, const char *cls, uint64_t target, uint64_t *midp)
@@ -2790,7 +2818,7 @@ int main(int argc, char **argv)
         test_logon_private_mailbox() || test_logon_other_users_dn() ||
         test_provision_backend_takes_over_inbox() || test_provision_fallback_after_native() || test_provision_store_down_keeps_folders() ||
         test_provision_backend_takes_over_drafts() || test_outbox_taken_over() ||
-        test_fai_in_backend_root_kept_in_openchangedb() || test_unread_count_from_backend() || test_native_message_without_freebusy_subject_opens() || test_links_to_gone_folder_deleted() || test_source_key_guid_with_zero_byte() ||
+        test_fai_in_backend_root_kept_in_openchangedb() || test_unread_count_from_backend() || test_native_message_without_freebusy_subject_opens() || test_view_clsid_kept() || test_links_to_gone_folder_deleted() || test_source_key_guid_with_zero_byte() ||
         test_connect_fails_closed() || test_connect_passes_credentials() || test_execute() || test_fid_for_mailbox_utf7() || test_ffi_folder_changed() || test_ffi_poll_changes() || test_ffi_freebusy() || test_notify_new_top_level_mailbox() ||
         test_fasttransfer_exception_attachment() || test_move_across_stores_copies_then_deletes() ||
         test_ffi_watch_params(argv[1])) return 1;  /* last: it leaves mapistore:imap_* options set */
