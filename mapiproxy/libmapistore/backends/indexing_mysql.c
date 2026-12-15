@@ -921,7 +921,7 @@ static enum mapistore_error mysql_record_allocate_fmids(struct indexing_context 
 	MAPISTORE_RETVAL_IF(!escaped_username, MAPISTORE_ERR_NO_MEMORY, mem_ctx);
 	sql = talloc_asprintf(mem_ctx,
 		"SELECT next_fmid FROM %s "
-		"WHERE username = '%s'",
+		"WHERE username = '%s' FOR UPDATE",
 		INDEXING_ALLOC_TABLE, escaped_username);
 	MAPISTORE_RETVAL_IF(!sql, MAPISTORE_ERR_NO_MEMORY, mem_ctx);
 
