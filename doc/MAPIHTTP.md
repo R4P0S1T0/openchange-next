@@ -180,6 +180,65 @@ Put the Autodiscover and MAPI/HTTP host in the Windows/client proxy and PAC
 exceptions. The Task 0 spike found that an authenticating client proxy can
 prevent Outlook from reaching the service.
 
+## Several workers
+
+The native provider keeps process-wide state, so one service process makes
+every EMSMDB call on one thread: users wait for each other. Run several
+processes instead and let nginx send all of a user's requests to the same one,
+where that user's sessions live. Outlook sends Basic authentication with every
+request, and nginx reads the user name from it (`$remote_user`) without
+`auth_basic`.
+
+A template unit, one instance per port (same `[Service]` lines as above, with
+`--port %i`):
+
+```ini
+[Unit]
+Description=OpenChange MAPI/HTTP worker on port %i
+After=network.target dovecot.service
+Requires=dovecot.service
+
+[Service]
+User=openchange
+Group=openchange
+ExecStart=/usr/local/sbin/openchange-mapihttpd --port %i --dovecot-socket /run/dovecot/auth-client --external-host mail.example.invalid --smb-conf /etc/openchange/smb.conf
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Saved as `/etc/systemd/system/openchange-mapihttpd@.service`, start
+`openchange-mapihttpd@8081` to `@8084` and point the `proxy_pass` lines of the
+nginx example at an upstream (in the `http` context):
+
+```nginx
+upstream openchange_mapi {
+    # every request of a user reaches the same worker: its sessions live there
+    hash $remote_user consistent;
+    server 127.0.0.1:8081;
+    server 127.0.0.1:8082;
+    server 127.0.0.1:8083;
+    server 127.0.0.1:8084;
+}
+```
+
+```nginx
+        proxy_pass http://openchange_mapi;
+```
+
+About one worker per CPU core. Restarting one worker drops only its users'
+sessions; Outlook reconnects. The workers share MySQL and memcached; the
+mailbox state they share is allocated atomically (change numbers, folder and
+message IDs, named properties).
+
+Measured on a 2-vCPU lab VM, 20 users logging on at once (warm, same host
+load): Logon 8.1–10.9 s with one process, 3.8–4.6 s with four; opening the
+Inbox 0.7–1.3 s against 0.3–0.45 s.
+
 ## Refresh vendored dependencies
 
 Use Debian 13's packaged versions by default. The maintainer authorized

@@ -1667,10 +1667,11 @@ What blocks a release now:
 
 - **M7 packaging**: no Debian package, single configuration file, example nginx block or
   community installation guide yet; the lab is installed from source with a local script.
-- **Scale and time**: one lab server and a handful of accounts; no load, long-running or
+- **Scale and time**: one lab server; a 20-account load test (below) but no long-running or
   multi-PC test, no upgrade/rollback path, backup and restore of the indexing data untested.
-- **Clients**: only one Outlook build on one terminal server; other Outlook versions, a
-  phone through SOGo ActiveSync and the SOGo account with TOTP (M6 open question) untested.
+- **Clients**: only one Outlook build (Office 2019, classic) on one terminal server; other
+  Outlook versions, a real phone (a scripted ActiveSync client stood in) and the SOGo account
+  with TOTP (M6 open question) untested.
 - **Known limits** recorded in the milestone sections (for example: overrides of a recurring
   meeting keep their own attendees; an online delete names the version Outlook was last
   given; the indexing may allocate a second fid for some folders).
@@ -1693,6 +1694,20 @@ Recorded against Outlook classic in cached mode on the lab, with a second lab us
 - meetings organized in Outlook: the attendee gets the invitation in her SOGo calendar and
   one e-mail; her accept and decline show in Outlook's tracking without a conflict, even
   when she answers seconds after the invitation was sent.
+
+## Load test and phone (2026-12-15)
+
+- 20 accounts at once through MAPI/HTTP (Autodiscover, Connect, Logon, then the Inbox
+  contents table 30 times each): no error or crash. One service process serializes every
+  EMSMDB call; four workers behind nginx (doc/MAPIHTTP.md, "Several workers") cut the
+  average Logon from 8.1–10.9 s to 3.8–4.6 s on a 2-vCPU VM. The organization's change
+  number counter is reserved atomically so that workers never hand out a number twice.
+- A scripted ActiveSync 14.1 client on the same account as Outlook (SOGo in between): mail
+  read flags, events, contacts and tasks created and deleted on the phone reach Outlook in
+  1–2 s, and Outlook's read flags reach the phone; 16 checks, run with one and with four
+  workers. It found and fixed: a new account without a Calendar folder, RopSetReadFlags
+  missing, mail the phone deleted (\Deleted, not expunged) still listed, and DAV folder
+  lookups that mixed up mailboxes (the same `dav://calendar/personal/` in every one).
 
 ## Named-property transaction recovery (2026-10-29)
 
