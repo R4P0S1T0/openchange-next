@@ -557,7 +557,12 @@ enum MAPISTATUS EcDoRpc_process_transaction(TALLOC_CTX *mem_ctx,
 								   mapi_response->handles, &size);
 			break;
 		/* op_MAPI_ReadPerUserInformation: 0x63 */
-		/* op_MAPI_SetReadFlags: 0x66 */
+		case op_MAPI_SetReadFlags: /* 0x66 */
+			retval = EcDoRpc_RopSetReadFlags(mem_ctx, emsmdbp_ctx,
+							 &(mapi_request->mapi_req[i]),
+							 &(mapi_response->mapi_repl[idx]),
+							 mapi_response->handles, &size);
+			break;
 		/* op_MAPI_CopyProperties: 0x67 */
 		case op_MAPI_GetReceiveFolderTable: /* 0x68 */
 			retval = EcDoRpc_RopGetReceiveFolderTable(mem_ctx, emsmdbp_ctx,

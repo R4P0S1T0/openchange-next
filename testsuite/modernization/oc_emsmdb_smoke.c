@@ -1608,6 +1608,40 @@ static int delete_messages(oc_emsmdb_session *session, struct mapi_handles *fh, 
     return 0;
 }
 
+static uint64_t read_mids[4];
+static uint8_t read_flags[4];
+static int read_n;
+static enum mapistore_error readfake_open(void *folder, TALLOC_CTX *mem, uint64_t mid, bool rw, void **msg)
+{
+    uint64_t *m;
+    if (mid == 0x2223000000000001ULL) return MAPISTORE_ERR_NOT_FOUND;
+    if (!(m = talloc(mem, uint64_t))) return MAPISTORE_ERR_NO_MEMORY;
+    *m = mid; *msg = m;
+    return MAPISTORE_SUCCESS;
+}
+static enum mapistore_error readfake_set_read(void *msg, uint8_t flags)
+{
+    if (read_n < 4) { read_mids[read_n] = *(uint64_t *)msg; read_flags[read_n++] = flags; }
+    return MAPISTORE_SUCCESS;
+}
+
+/* RopSetReadFlags: Outlook online marks several messages read/unread at once; one gone message is a partial completion. */
+static int set_read_flags(oc_emsmdb_session *session, struct mapi_handles *fh, uint8_t flags, uint64_t *mids, uint16_t n,
+                          bool partial)
+{
+    struct EcDoRpc_MAPI_REQ req = { .opnum = op_MAPI_SetReadFlags };
+    struct EcDoRpc_MAPI_REPL repl = {0};
+    uint32_t handles[1] = { fh->handle };
+    uint16_t size = 0;
+    req.u.mapi_SetReadFlags.ReadFlags = flags;
+    req.u.mapi_SetReadFlags.MessageIdCount = n; req.u.mapi_SetReadFlags.MessageIds = mids;
+    read_n = 0;
+    CHECK(EcDoRpc_RopSetReadFlags(session, session->ctx, &req, &repl, handles, &size) == MAPI_E_SUCCESS);
+    CHECK(repl.error_code == MAPI_E_SUCCESS && repl.opnum == op_MAPI_SetReadFlags);
+    CHECK(repl.u.mapi_SetReadFlags.PartialCompletion == partial && size == 7);
+    return 0;
+}
+
 static int test_unread_count_from_backend(void)
 {
     struct mapistore_backend fake;
@@ -1627,6 +1661,7 @@ static int test_unread_count_from_backend(void)
     fake.backend.create_context = fai_create_context; fake.context.get_root_folder = fai_root_folder;
     fake.properties.get_properties = unread_props;
     fake.folder.delete_message = record_delete;
+    fake.folder.open_message = readfake_open; fake.message.set_read_flag = readfake_set_read;
     CHECK(mapistore_backend_register(&fake) == MAPISTORE_SUCCESS);
     CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
     CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
@@ -1642,6 +1677,14 @@ static int test_unread_count_from_backend(void)
     CHECK(deleted_flags == MAPISTORE_SOFT_DELETE);
     if (delete_messages(session, fh, op_MAPI_HardDeleteMessages, 0x1235000000000001ULL)) return 1;
     CHECK(deleted_flags == MAPISTORE_PERMANENT_DELETE);
+    {
+        uint64_t mids[3] = { 0x2221000000000001ULL, 0x2222000000000001ULL, 0x2223000000000001ULL };
+        if (set_read_flags(session, fh, CLEAR_READ_FLAG, mids, 2, false)) return 1;
+        CHECK(read_n == 2 && read_mids[0] == mids[0] && read_mids[1] == mids[1]
+              && read_flags[0] == CLEAR_READ_FLAG && read_flags[1] == CLEAR_READ_FLAG);
+        if (set_read_flags(session, fh, 0, mids, 3, true)) return 1;
+        CHECK(read_n == 2 && read_flags[0] == 0);
+    }
     /* Outlook imports the delete of a sent message the server already dropped from the Outbox: a success (lab) */
     {
         struct emsmdbp_object *sync = emsmdbp_object_synccontext_init(trash, session->ctx, trash);

@@ -183,6 +183,19 @@ _PUBLIC_ uint16_t libmapiserver_RopReloadCachedInformation_size(struct EcDoRpc_M
 
 
 /**
+   \details Calculate SetReadFlags (0x66) Rop size: PartialCompletion after the default response
+ */
+_PUBLIC_ uint16_t libmapiserver_RopSetReadFlags_size(struct EcDoRpc_MAPI_REPL *response)
+{
+	uint16_t	size = SIZE_DFLT_MAPI_RESPONSE;
+
+	if (!response || response->error_code) {
+		return size;
+	}
+	return size + SIZE_DFLT_ROPSETREADFLAGS;
+}
+
+/**
    \details Calculate SetMessageReadFlag (0x11) Rop size
 
    \param response pointer to the SetMessageReadFlag EcDoRpc_MAPI_REPL

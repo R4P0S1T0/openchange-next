@@ -1174,6 +1174,83 @@ end:
 	return MAPI_E_SUCCESS;
 }
 
+/**
+   \details EcDoRpc SetReadFlags (0x66) Rop. Outlook online marks the selected messages of a folder read or unread,
+   or every message of it (no MessageIds: Mark All as Read). A message gone or refused does not stop the others:
+   the reply reports a partial completion.
+ */
+_PUBLIC_ enum MAPISTATUS EcDoRpc_RopSetReadFlags(TALLOC_CTX *mem_ctx, struct emsmdbp_context *emsmdbp_ctx,
+						struct EcDoRpc_MAPI_REQ *mapi_req, struct EcDoRpc_MAPI_REPL *mapi_repl,
+						uint32_t *handles, uint16_t *size)
+{
+	struct SetReadFlags_req	*request;
+	struct mapi_handles	*rec;
+	struct emsmdbp_object	*folder, *message;
+	void			*data;
+	uint64_t		*mids, *all = NULL;
+	uint32_t		count, i, contextID;
+	TALLOC_CTX		*local_mem_ctx;
+
+	OC_DEBUG(4, "exchange_emsmdb: [OXCMSG] SetReadFlags (0x66)\n");
+
+	OPENCHANGE_RETVAL_IF(!emsmdbp_ctx, MAPI_E_NOT_INITIALIZED, NULL);
+	OPENCHANGE_RETVAL_IF(!mapi_req, MAPI_E_INVALID_PARAMETER, NULL);
+	OPENCHANGE_RETVAL_IF(!mapi_repl, MAPI_E_INVALID_PARAMETER, NULL);
+	OPENCHANGE_RETVAL_IF(!handles, MAPI_E_INVALID_PARAMETER, NULL);
+	OPENCHANGE_RETVAL_IF(!size, MAPI_E_INVALID_PARAMETER, NULL);
+
+	request = &mapi_req->u.mapi_SetReadFlags;
+	mapi_repl->opnum = mapi_req->opnum;
+	mapi_repl->error_code = MAPI_E_SUCCESS;
+	mapi_repl->handle_idx = mapi_req->handle_idx;
+	mapi_repl->u.mapi_SetReadFlags.PartialCompletion = false;
+
+	if (mapi_handles_search(emsmdbp_ctx->handles_ctx, handles[mapi_req->handle_idx], &rec) != MAPI_E_SUCCESS ||
+	    mapi_handles_get_private_data(rec, &data) != MAPI_E_SUCCESS ||
+	    !(folder = (struct emsmdbp_object *) data) || folder->type != EMSMDBP_OBJECT_FOLDER) {
+		mapi_repl->error_code = MAPI_E_INVALID_OBJECT;
+		goto end;
+	}
+	/* like SetMessageReadFlag: only backend folders keep a read state */
+	if (!emsmdbp_is_mapistore(folder)) {
+		mapi_repl->error_code = MAPI_E_NO_SUPPORT;
+		goto end;
+	}
+
+	local_mem_ctx = talloc_new(NULL);
+	if (!local_mem_ctx) {
+		mapi_repl->error_code = MAPI_E_NOT_ENOUGH_MEMORY;
+		goto end;
+	}
+	contextID = emsmdbp_get_contextID(folder);
+	mids = request->MessageIds;
+	count = request->MessageIdCount;
+	if (!count) {
+		if (mapistore_folder_get_child_fmids(emsmdbp_ctx->mstore_ctx, contextID, folder->backend_object,
+						     MAPISTORE_MESSAGE_TABLE, local_mem_ctx, &all, &count) != MAPISTORE_SUCCESS) {
+			mapi_repl->error_code = MAPI_E_CALL_FAILED;
+			talloc_free(local_mem_ctx);
+			goto end;
+		}
+		mids = all;
+	}
+	for (i = 0; i < count; i++) {
+		if (emsmdbp_object_message_open(local_mem_ctx, emsmdbp_ctx, folder, folder->object.folder->folderID, mids[i],
+						true, &message, NULL) != MAPISTORE_SUCCESS ||
+		    mapistore_message_set_read_flag(emsmdbp_ctx->mstore_ctx, contextID, message->backend_object,
+						    request->ReadFlags) != MAPISTORE_SUCCESS) {
+			OC_DEBUG(3, "[oxcmsg]: read flag of message 0x%"PRIx64" not set\n", mids[i]);
+			mapi_repl->u.mapi_SetReadFlags.PartialCompletion = true;
+		}
+	}
+	talloc_free(local_mem_ctx);
+
+end:
+	*size += libmapiserver_RopSetReadFlags_size(mapi_repl);
+
+	return MAPI_E_SUCCESS;
+}
+
 
 /**
    \details EcDoRpc GetMessageStatus (0x1c) Rop. This operation

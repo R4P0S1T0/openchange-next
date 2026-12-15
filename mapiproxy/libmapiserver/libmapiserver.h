@@ -139,6 +139,7 @@
    -# ReadStatusChanged: uint8_t
  */
 #define	SIZE_DFLT_ROPSETMESSAGEREADFLAG		1
+#define	SIZE_DFLT_ROPSETREADFLAGS		1
 
 /**
    \details: GetMessageStatus has fixed response size for:
@@ -502,6 +503,7 @@ uint16_t libmapiserver_RopRemoveAllRecipients_size(struct EcDoRpc_MAPI_REPL *);
 uint16_t libmapiserver_RopModifyRecipients_size(struct EcDoRpc_MAPI_REPL *);
 uint16_t libmapiserver_RopReloadCachedInformation_size(struct EcDoRpc_MAPI_REPL *);
 uint16_t libmapiserver_RopSetMessageReadFlag_size(struct EcDoRpc_MAPI_REPL *);
+uint16_t libmapiserver_RopSetReadFlags_size(struct EcDoRpc_MAPI_REPL *);
 uint16_t libmapiserver_RopGetMessageStatus_size(struct EcDoRpc_MAPI_REPL *);
 uint16_t libmapiserver_RopGetAttachmentTable_size(struct EcDoRpc_MAPI_REPL *);
 uint16_t libmapiserver_RopOpenAttach_size(struct EcDoRpc_MAPI_REPL *);
