@@ -387,7 +387,7 @@ FolderId: 0x67ca828f02000001      Display Name: "                        ";  Con
 			}
 			if (!exists) {
 				OC_DEBUG(5, "  removing entry '%s'\n", mapistore_url);
-				openchangedb_get_fid(emsmdbp_ctx->oc_ctx, mapistore_url, &found_fid);
+				openchangedb_get_fid(emsmdbp_ctx->oc_ctx, username, mapistore_url, &found_fid);
 				openchangedb_delete_folder(emsmdbp_ctx->oc_ctx, username, found_fid);
 			}
 		}
@@ -786,7 +786,7 @@ FolderId: 0x67ca828f02000001      Display Name: "                        ";  Con
 		current_entry = secondary_entries[i];
 		while (current_entry) {
 			mapistore_url = current_entry->url;
-			if (openchangedb_get_fid(emsmdbp_ctx->oc_ctx, mapistore_url, &found_fid) != MAPI_E_SUCCESS) {
+			if (openchangedb_get_fid(emsmdbp_ctx->oc_ctx, username, mapistore_url, &found_fid) != MAPI_E_SUCCESS) {
 				/* OC_DEBUG(5, ("creating secondary entry '%s'\n", current_entry->url)); */
 				if (mapistore_indexing_get_new_folderID_as_user(emsmdbp_ctx->mstore_ctx, username, &current_fid) != MAPISTORE_SUCCESS) goto error;
 				openchangedb_get_new_changeNumber(emsmdbp_ctx->oc_ctx, username, &current_cn);

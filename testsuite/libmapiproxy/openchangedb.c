@@ -250,7 +250,7 @@ START_TEST (test_get_fid) {
 	char *uri;
 
 	uri = talloc_strdup(g_mem_ctx, "sogo://paco@contacts/personal/");
-	retval = openchangedb_get_fid(g_oc_ctx, uri, &fid);
+	retval = openchangedb_get_fid(g_oc_ctx, USER1, uri, &fid);
 	CHECK_SUCCESS;
 	ck_assert_int_eq(fid, 289356276058554369ul);
 } END_TEST

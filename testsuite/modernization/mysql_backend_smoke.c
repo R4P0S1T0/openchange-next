@@ -102,6 +102,14 @@ int main(void)
         CHECK(a && b && strcmp(a, b) != 0);
     }
     fail_escape = false;
+    {
+        /* DAV URIs repeat in every mailbox: the folder ID must be the asking user's */
+        uint64_t fid = 0;
+        queries = 0;
+        CHECK(get_fid(&backend, "user'", "dav://calendar/personal/", &fid) != MAPI_E_SUCCESS);
+        CHECK(queries == 1 && strstr(last_query, "m.name = 'user\\''"));
+        queries = 0;
+    }
     CHECK(set_mapistoreURI(&backend, "user'", 1, "uri\\'") == MAPI_E_CALL_FAILED);
     CHECK(queries == 1 && strstr(last_query, "user\\'") && strstr(last_query, "uri\\\\\\'"));
     limited = talloc_new(ctx);

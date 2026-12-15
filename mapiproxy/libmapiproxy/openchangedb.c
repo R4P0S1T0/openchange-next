@@ -336,20 +336,23 @@ _PUBLIC_ enum MAPISTATUS openchangedb_get_parent_fid(struct openchangedb_context
    \details Retrieve the fid associated with a mapistore URI.
 
    \param oc_ctx pointer to the openchange DB context
+   \param username the mailbox to look in: a URI (dav://calendar/personal/) can repeat in every mailbox
    \param mapistoreURL mapistore URI to look for
    \param fidp pointer to fid the function returns
 
    \return MAPI_E_SUCCESS on success, otherwise MAPI_E_NOT_FOUND
  */
 _PUBLIC_ enum MAPISTATUS openchangedb_get_fid(struct openchangedb_context *oc_ctx,
+					      const char *username,
 					      const char *mapistoreURL,
 					      uint64_t *fidp)
 {
 	OPENCHANGE_RETVAL_IF(!oc_ctx, MAPI_E_NOT_INITIALIZED, NULL);
+	OPENCHANGE_RETVAL_IF(!username, MAPI_E_INVALID_PARAMETER, NULL);
 	OPENCHANGE_RETVAL_IF(!mapistoreURL, MAPI_E_INVALID_PARAMETER, NULL);
 	OPENCHANGE_RETVAL_IF(!fidp, MAPI_E_INVALID_PARAMETER, NULL);
 
-	return oc_ctx->get_fid(oc_ctx, mapistoreURL, fidp);
+	return oc_ctx->get_fid(oc_ctx, username, mapistoreURL, fidp);
 }
 
 /**

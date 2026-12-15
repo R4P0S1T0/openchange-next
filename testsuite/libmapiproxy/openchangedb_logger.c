@@ -157,7 +157,7 @@ START_TEST(test_call_get_parent_fid) {
 START_TEST(test_call_get_fid) {
 	uint64_t fid;
 
-	CHECK_SUCCESS(openchangedb_get_fid(oc_ctx, "mapistoreURL", &fid));
+	CHECK_SUCCESS(openchangedb_get_fid(oc_ctx, "username", "mapistoreURL", &fid));
 
 	ck_assert_int_eq(functions_called.get_fid, 1);
 	ck_assert_int_eq(fid, FOLDER_ID_EXPECTED);
@@ -286,7 +286,7 @@ static enum MAPISTATUS get_parent_fid(struct openchangedb_context *self,
 	return MAPI_E_SUCCESS;
 }
 
-static enum MAPISTATUS get_fid(struct openchangedb_context *self,
+static enum MAPISTATUS get_fid(struct openchangedb_context *self, const char *username,
 			       const char *mapistoreURL, uint64_t *fidp)
 {
 	functions_called.get_fid++;

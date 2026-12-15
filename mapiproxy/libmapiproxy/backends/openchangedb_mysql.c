@@ -347,10 +347,10 @@ static enum MAPISTATUS get_mapistoreURI(TALLOC_CTX *parent_ctx,
 	return retval;
 }
 
-static enum MAPISTATUS get_fid(struct openchangedb_context *self,
+static enum MAPISTATUS get_fid(struct openchangedb_context *self, const char *username,
 			       const char *mapistore_uri, uint64_t *fidp)
 {
-	const char *escaped_mapistore_uri, *escaped_mapistore_uri_2;
+	const char *escaped_username, *escaped_mapistore_uri, *escaped_mapistore_uri_2;
 	TALLOC_CTX	*mem_ctx;
 	MYSQL		*conn;
 	enum MAPISTATUS	retval;
@@ -370,13 +370,15 @@ static enum MAPISTATUS get_fid(struct openchangedb_context *self,
 		OPENCHANGE_RETVAL_IF(!mapistore_uri_2, MAPI_E_NOT_ENOUGH_MEMORY, mem_ctx);
 	}
 
+	escaped_username = _sql(mem_ctx, username);
 	escaped_mapistore_uri = _sql(mem_ctx, mapistore_uri);
 	escaped_mapistore_uri_2 = _sql(mem_ctx, mapistore_uri_2);
-	OPENCHANGE_RETVAL_IF(!escaped_mapistore_uri || !escaped_mapistore_uri_2, MAPI_E_NOT_ENOUGH_MEMORY, mem_ctx);
+	OPENCHANGE_RETVAL_IF(!escaped_username || !escaped_mapistore_uri || !escaped_mapistore_uri_2, MAPI_E_NOT_ENOUGH_MEMORY, mem_ctx);
 	sql = talloc_asprintf(mem_ctx,
-		"SELECT folder_id FROM folders "
-		"WHERE MAPIStoreURI = '%s' OR MAPIStoreURI = '%s'",
-		escaped_mapistore_uri, escaped_mapistore_uri_2);
+		"SELECT f.folder_id FROM folders f "
+		"JOIN mailboxes m ON m.id = f.mailbox_id AND m.name = '%s' "
+		"WHERE f.MAPIStoreURI = '%s' OR f.MAPIStoreURI = '%s'",
+		escaped_username, escaped_mapistore_uri, escaped_mapistore_uri_2);
 	OPENCHANGE_RETVAL_IF(!sql, MAPI_E_NOT_ENOUGH_MEMORY, mem_ctx);
 
 	retval = status(select_first_uint(conn, sql, fidp));
@@ -416,7 +418,7 @@ static enum MAPISTATUS set_mapistoreURI(struct openchangedb_context *self,
 	if (retval == MAPI_E_SUCCESS && mysql_affected_rows(conn) == 0) {
 		/* Check if that fid exists in the database or not */
 		uint64_t _fid;
-		retval = get_fid(self, mapistoreURL, &_fid);
+		retval = get_fid(self, username, mapistoreURL, &_fid);
 		if (retval == MAPI_E_SUCCESS && _fid != fid) {
 			retval = MAPI_E_NOT_FOUND;
 		}

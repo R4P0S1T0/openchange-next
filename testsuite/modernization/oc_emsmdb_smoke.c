@@ -2407,7 +2407,7 @@ static int test_notify_new_top_level_mailbox(void)
     CHECK(emsmdbp_notify_mailbox_changed(session->ctx, "Nova", '/', EMSMDBP_FOLDER_ADDED) == 0);
     nova_created = true;
     CHECK(emsmdbp_notify_mailbox_changed(session->ctx, "Nova", '/', EMSMDBP_FOLDER_ADDED) == 1);
-    CHECK(openchangedb_get_fid(session->ctx->oc_ctx, "imap://alice%40example.invalid/Nova/", &fid) == MAPI_E_SUCCESS && fid);
+    CHECK(openchangedb_get_fid(session->ctx->oc_ctx, session->ctx->username, "imap://alice%40example.invalid/Nova/", &fid) == MAPI_E_SUCCESS && fid);
     /* The row, then its parent's (the IPM subtree): a newer PidTagHierRev is what makes Outlook sync. */
     CHECK(openchangedb_get_SystemFolderID(session->ctx->oc_ctx, session->ctx->username, EMSMDBP_TOP_INFORMATION_STORE, &ipm) == MAPI_E_SUCCESS);
     CHECK(execute_notifies(session, 4096, &note) == 2);
@@ -2427,7 +2427,7 @@ static int test_notify_new_top_level_mailbox(void)
     CHECK(note.u.mapi_Notify.NotificationData.HierarchyTableChange.TableEvent == TABLE_ROW_DELETED);
     CHECK((rev = emsmdbp_notify_hierrev(session->ctx, ipm)) != NULL);
     CHECK((((NTTIME) rev->dwHighDateTime << 32) | rev->dwLowDateTime) > added_rev);
-    CHECK(openchangedb_get_fid(session->ctx->oc_ctx, "imap://alice%40example.invalid/Nova/", &fid) != MAPI_E_SUCCESS);
+    CHECK(openchangedb_get_fid(session->ctx->oc_ctx, session->ctx->username, "imap://alice%40example.invalid/Nova/", &fid) != MAPI_E_SUCCESS);
     oc_emsmdb_disconnect(session);
     return 0;
 }
@@ -2850,8 +2850,8 @@ static int test_move_across_stores_copies_then_deletes(void)
     CHECK(mapistore_backend_register(&fake) == MAPISTORE_SUCCESS);
     CHECK(connect_as("alice@example.invalid", ORG_OU "alice-0001", &session, &name, &prefix) == MAPI_E_SUCCESS);
     CHECK(emsmdbp_mailbox_provision(session->ctx, "alice@example.invalid") == MAPI_E_SUCCESS);
-    CHECK(openchangedb_get_fid(session->ctx->oc_ctx, "xsfake://src/", &sfid) == MAPI_E_SUCCESS && sfid);
-    CHECK(openchangedb_get_fid(session->ctx->oc_ctx, "xsfake://dst/", &dfid) == MAPI_E_SUCCESS && dfid);
+    CHECK(openchangedb_get_fid(session->ctx->oc_ctx, session->ctx->username, "xsfake://src/", &sfid) == MAPI_E_SUCCESS && sfid);
+    CHECK(openchangedb_get_fid(session->ctx->oc_ctx, session->ctx->username, "xsfake://dst/", &dfid) == MAPI_E_SUCCESS && dfid);
     mailbox = emsmdbp_object_mailbox_init(session, session->ctx, ORG_OU "alice-0001", true);
     CHECK(mailbox && mapi_handles_add(session->ctx->handles_ctx, 0, &sh) == MAPI_E_SUCCESS);
     CHECK(mapi_handles_add(session->ctx->handles_ctx, 0, &dh) == MAPI_E_SUCCESS);
