@@ -227,7 +227,10 @@ static enum mapistore_error dav_list_contexts(const char *username, struct index
 		if (!kept && i == n) continue;
 		e = talloc_zero(mem_ctx, struct mapistore_contexts_list);
 		if (!e || !(e->url = talloc_strdup(e, personal_uri(kinds[k]))) ||
-		    (!kept && !(e->name = talloc_strdup(e, books[i].displayname ? books[i].displayname : books[i].segment)))) {
+		    /* Tasks gets no name: it shares personal's, and provisioning reuses a special folder by name, so
+		       it would take the Calendar folder; the default Tasks name is used instead */
+		    (!kept && kinds[k] != DAV_KIND_TASKS &&
+		     !(e->name = talloc_strdup(e, books[i].displayname ? books[i].displayname : books[i].segment)))) {
 			talloc_free(e);
 			ret = MAPISTORE_ERR_NO_MEMORY;
 			break;
