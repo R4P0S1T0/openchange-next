@@ -110,6 +110,16 @@ int main(void)
         CHECK(queries == 1 && strstr(last_query, "m.name = 'user\\''"));
         queries = 0;
     }
+    {
+        /* the change number counter is shared by the organization's mailboxes, which several worker
+           processes serve: one atomic UPDATE reserves the numbers, never a read then a write */
+        struct UI8Array_r *cns = NULL;
+        queries = 0;
+        CHECK(get_new_changeNumbers(&backend, ctx, "user'", 3, &cns) != MAPI_E_SUCCESS);
+        CHECK(queries == 1 && strstr(last_query, "SET s.change_number = LAST_INSERT_ID(s.change_number + 3)") &&
+              strstr(last_query, "m.name = 'user\\''"));
+        queries = 0;
+    }
     CHECK(set_mapistoreURI(&backend, "user'", 1, "uri\\'") == MAPI_E_CALL_FAILED);
     CHECK(queries == 1 && strstr(last_query, "user\\'") && strstr(last_query, "uri\\\\\\'"));
     limited = talloc_new(ctx);

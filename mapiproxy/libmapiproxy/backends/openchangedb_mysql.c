@@ -866,38 +866,39 @@ static enum MAPISTATUS get_server_change_number(MYSQL *conn,
 }
 
 /**
-   \details Set the current change number field
+   \details Reserve count change numbers: one atomic UPDATE, as worker processes share the organization's
+   counter (a read then a write lets it go back and hand out numbers twice)
+
+   \return MAPI_E_SUCCESS with the first reserved number in *first, MAPI_E_NOT_FOUND for an unknown user
  */
-static enum MAPISTATUS set_server_change_number(MYSQL *conn,
-						const char *username,
-						uint64_t change_number)
+static enum MAPISTATUS reserve_change_numbers(MYSQL *conn, const char *username, uint64_t count, uint64_t *first)
 {
-	const char *escaped_username;
+	const char	*escaped_username;
 	TALLOC_CTX	*mem_ctx;
 	enum MAPISTATUS	retval;
 	char		*sql;
+	uint64_t	last = 0;
 
-	/* Sanity checks */
-	OPENCHANGE_RETVAL_IF(!conn, MAPI_E_INVALID_PARAMETER, NULL);
-	OPENCHANGE_RETVAL_IF(!username, MAPI_E_INVALID_PARAMETER, NULL);
-	OPENCHANGE_RETVAL_IF(!change_number, MAPI_E_INVALID_PARAMETER, NULL);
-
-	mem_ctx = talloc_named(NULL, 0, "set_server_change_number");
+	OPENCHANGE_RETVAL_IF(!conn || !username || !count || !first, MAPI_E_INVALID_PARAMETER, NULL);
+	mem_ctx = talloc_named(NULL, 0, "reserve_change_numbers");
 	OPENCHANGE_RETVAL_IF(!mem_ctx, MAPI_E_NOT_ENOUGH_MEMORY, NULL);
-
 	escaped_username = _sql(mem_ctx, username);
 	OPENCHANGE_RETVAL_IF(!escaped_username, MAPI_E_NOT_ENOUGH_MEMORY, mem_ctx);
 	sql = talloc_asprintf(mem_ctx,
 		"UPDATE servers s "
 		"JOIN mailboxes m ON m.ou_id = s.ou_id AND m.name = '%s' "
-		"SET s.change_number=%"PRIu64,
-		escaped_username, change_number);
+		"SET s.change_number = LAST_INSERT_ID(s.change_number + %"PRIu64")",
+		escaped_username, count);
 	OPENCHANGE_RETVAL_IF(!sql, MAPI_E_NOT_ENOUGH_MEMORY, mem_ctx);
-
 	retval = status(execute_query(conn, sql));
-
+	OPENCHANGE_RETVAL_IF(retval != MAPI_E_SUCCESS, retval, mem_ctx);
+	/* no row: LAST_INSERT_ID() would still be an earlier statement's value */
+	OPENCHANGE_RETVAL_IF(mysql_affected_rows(conn) != 1, MAPI_E_NOT_FOUND, mem_ctx);
+	retval = status(select_first_uint(conn, "SELECT LAST_INSERT_ID()", &last));
+	OPENCHANGE_RETVAL_IF(retval != MAPI_E_SUCCESS, retval, mem_ctx);
+	*first = last - count;
 	talloc_free(mem_ctx);
-	return retval;
+	return MAPI_E_SUCCESS;
 }
 
 static enum MAPISTATUS get_new_changeNumber(struct openchangedb_context *self,
@@ -910,10 +911,7 @@ static enum MAPISTATUS get_new_changeNumber(struct openchangedb_context *self,
 	conn = self->data;
 	OPENCHANGE_RETVAL_IF(!conn, MAPI_E_BAD_VALUE, NULL);
 
-	retval = get_server_change_number(conn, username, cn);
-	OPENCHANGE_RETVAL_IF(retval != MAPI_E_SUCCESS, retval, NULL);
-
-	retval = set_server_change_number(conn, username, (*cn) + 1);
+	retval = reserve_change_numbers(conn, username, 1, cn);
 	OPENCHANGE_RETVAL_IF(retval != MAPI_E_SUCCESS, retval, NULL);
 
 	// Transform the number the way exchange protocol likes it
@@ -937,7 +935,8 @@ static enum MAPISTATUS get_new_changeNumbers(struct openchangedb_context *self,
 	conn = self->data;
 	OPENCHANGE_RETVAL_IF(!conn, MAPI_E_BAD_VALUE, NULL);
 
-	retval = get_server_change_number(conn, username, &cn);
+	OPENCHANGE_RETVAL_IF(!max, MAPI_E_INVALID_PARAMETER, NULL);
+	retval = reserve_change_numbers(conn, username, max, &cn);
 	OPENCHANGE_RETVAL_IF(retval != MAPI_E_SUCCESS, retval, NULL);
 
 	// Transform the numbers the way exchange protocol likes it
@@ -948,9 +947,6 @@ static enum MAPISTATUS get_new_changeNumbers(struct openchangedb_context *self,
 	for (count = 0; count < max; count++) {
 		cns->lpui8[count] = (exchange_globcnt(cn + count) << 16) | 0x0001;
 	}
-
-	retval = set_server_change_number(conn, username, cn + max);
-	OPENCHANGE_RETVAL_IF(retval != MAPI_E_SUCCESS, retval, NULL);
 
 	*cns_p = cns;
 
