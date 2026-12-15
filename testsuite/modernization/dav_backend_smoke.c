@@ -3969,7 +3969,7 @@ static int test_cal_list_contexts(void)
     CHECK(l && !strcmp(l->url, "dav://calendar/personal/") && l->role == MAPISTORE_CALENDAR_ROLE
           && l->main_folder && !strcmp(l->name, "Personal"));
     CHECK(l->next && !l->next->next && !strcmp(l->next->url, "dav://tasks/personal/") && l->next->role == MAPISTORE_TASKS_ROLE
-          && l->next->main_folder && !strcmp(l->next->name, "Personal"));
+          && l->next->main_folder && l->next->name == NULL);
     /* the other calendar: a subfolder of personal */
     CHECK((f = calendar("personal")) != NULL);
     CHECK(B.folder.open_table(f, root, MAPISTORE_FOLDER_TABLE, 1, &t, &n) == MAPISTORE_SUCCESS && n == 1);
