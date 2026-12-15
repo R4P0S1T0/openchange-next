@@ -833,6 +833,45 @@ static int test_expunged_mid_not_found(void)
     return 0;
 }
 
+/* SOGo's ActiveSync deletes by flagging \Deleted without expunging: gone from the table and reported deleted to ICS. */
+static int test_flagged_deleted_hidden(void)
+{
+    struct imap_conn *conn = imap_conn_open(root, &tunnel, "alice@example.invalid");
+    mailimap *imap = imap_conn_session(conn);
+    struct mailimap_flag_list *deleted;
+    struct mailimap_store_att_flags *store;
+    struct mailimap_set *set;
+    struct mapistore_backend b;
+    struct UI8Array_r *ids = NULL;
+    void *folder, *table;
+    uint64_t gone, kept, cn = 0;
+    uint32_t n = 0;
+    CHECK(conn != NULL);
+    CHECK(mailimap_create(imap, "Flagged") == MAILIMAP_NO_ERROR);
+    if (append(imap, "Flagged", plain_message) || append(imap, "Flagged", second_message)) return 1;
+    gone = row_mid("Flagged", 0, &folder);
+    kept = row_mid("Flagged", 1, &folder);
+    CHECK(gone != 0 && kept != 0);
+    CHECK(mailimap_select(imap, "Flagged") == MAILIMAP_NO_ERROR);
+    deleted = mailimap_flag_list_new_empty();
+    CHECK(deleted && mailimap_flag_list_add(deleted, mailimap_flag_new_deleted()) == MAILIMAP_NO_ERROR);
+    store = mailimap_store_att_flags_new_add_flags_silent(deleted);
+    set = mailimap_set_new_single(1);
+    CHECK(store && set && mailimap_store(imap, set, store) == MAILIMAP_NO_ERROR);
+    mailimap_set_free(set);
+    mailimap_store_att_flags_free(store);
+    CHECK(imap_folder_open_table(folder, root, MAPISTORE_MESSAGE_TABLE, 1, &table, &n) == MAPISTORE_SUCCESS && n == 1);
+    CHECK(row_mid("Flagged", 0, &folder) == kept);
+    memset(&b, 0, sizeof b);
+    CHECK(mapistore_backend_init_defaults(&b) == MAPISTORE_SUCCESS);
+    imap_backend_fill(&b);
+    CHECK(b.folder.get_deleted_fmids(folder, root, MAPISTORE_MESSAGE_TABLE, 0, &ids, &cn) == MAPISTORE_SUCCESS);
+    CHECK(ids && ids->cValues == 1 && ids->lpui8[0] == gone);
+    CHECK(mailimap_delete(imap, "Flagged") == MAILIMAP_NO_ERROR);
+    talloc_free(conn);
+    return 0;
+}
+
 static int test_oversize_message_notice(void)
 {
     struct imap_settings small = tunnel;
@@ -3171,7 +3210,7 @@ int main(int argc, char **argv)
         test_hierarchy_table_rows() || test_folder_properties() || test_create_root_folder_not_found() ||
         test_imap_down_is_an_error() || test_message_table_columns() || test_message_ids_stable() ||
         test_uidvalidity_change_new_mids() || test_open_plain_message_body() || test_charset_and_recipients() ||
-        test_open_html_message_and_attachment() || test_malformed_mime_opens() || test_expunged_mid_not_found() ||
+        test_open_html_message_and_attachment() || test_malformed_mime_opens() || test_expunged_mid_not_found() || test_flagged_deleted_hidden() ||
         test_oversize_message_notice() || test_broken_config_is_an_error() || test_large_body_complete() ||
         test_reconnect_after_drop() || test_sort_and_restrict() || test_mistyped_restriction_ignored() || test_silent_server_times_out() || test_change_numbers() || test_defaults_cover_every_operation() || test_available_properties() || test_root_folder_takes_core_fid() || test_backend_registers() ||
         test_uid_move_copy() || test_expunge_only_given_uid() || test_append_and_flags() || test_mailbox_lifecycle() ||
