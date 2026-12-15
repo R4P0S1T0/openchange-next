@@ -95,7 +95,21 @@ int main(void)
               strcmp(subject, "RE: s") == 0);
         message.normalized_subject = NULL;
     }
+    {
+        /* DAV URIs carry no user: the shared memcached must not hand one user's folder ID to another (lab 2026-12-15) */
+        char *a = _memcached_gen_key(ctx, "a@example.org", "dav://calendar/personal/");
+        char *b = _memcached_gen_key(ctx, "b@example.org", "dav://calendar/personal/");
+        CHECK(a && b && strcmp(a, b) != 0);
+    }
     fail_escape = false;
+    {
+        /* DAV URIs repeat in every mailbox: the folder ID must be the asking user's */
+        uint64_t fid = 0;
+        queries = 0;
+        CHECK(get_fid(&backend, "user'", "dav://calendar/personal/", &fid) != MAPI_E_SUCCESS);
+        CHECK(queries == 1 && strstr(last_query, "m.name = 'user\\''"));
+        queries = 0;
+    }
     CHECK(set_mapistoreURI(&backend, "user'", 1, "uri\\'") == MAPI_E_CALL_FAILED);
     CHECK(queries == 1 && strstr(last_query, "user\\'") && strstr(last_query, "uri\\\\\\'"));
     limited = talloc_new(ctx);

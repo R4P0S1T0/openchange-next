@@ -44,13 +44,14 @@
    \details Generate key for FMID cache
 
    \param mem_ctx pointer to the memory context
+   \param username the URI's owner: memcached is shared and DAV URIs carry no user
    \param uri pointer to the uri to use for hashing
 
    \return String allocated with TALLOC on success, otherwise NULL
  */
-static char *_memcached_gen_key(TALLOC_CTX *mem_ctx, const char *uri)
+static char *_memcached_gen_key(TALLOC_CTX *mem_ctx, const char *username, const char *uri)
 {
-	return talloc_asprintf(mem_ctx, "%"PRIx64, hash64((void *)uri, strlen(uri), 0));
+	return talloc_asprintf(mem_ctx, "%"PRIx64, hash64((void *)uri, strlen(uri), hash64((void *)username, strlen(username), 0)));
 }
 
 
@@ -149,7 +150,7 @@ static memcached_st *_memcached_setup(struct indexing_context *ictx,
 		if (row) {
 			char *hashstr = NULL;
 
-			hashstr = _memcached_gen_key(mem_ctx, row[1]);
+			hashstr = _memcached_gen_key(mem_ctx, username, row[1]);
 			if (hashstr) {
 				rc = memcached_add(memc, hashstr, strlen(hashstr),
 						   row[0], strlen(row[0]), 0, 0);
@@ -176,7 +177,7 @@ static memcached_st *_memcached_setup(struct indexing_context *ictx,
 
    \return MAPISTORE_SUCCESS on success, otherwise MAPISTORE_ERROR
  */
-static enum mapistore_error _memcached_get_record(struct indexing_context *ictx,
+static enum mapistore_error _memcached_get_record(struct indexing_context *ictx, const char *username,
 						  const char *uri, uint64_t *fmid)
 {
 	TALLOC_CTX		*mem_ctx;
@@ -198,7 +199,7 @@ static enum mapistore_error _memcached_get_record(struct indexing_context *ictx,
 	mem_ctx = talloc_new(NULL);
 	MAPISTORE_RETVAL_IF(!mem_ctx, MAPISTORE_ERR_NO_MEMORY, NULL);
 
-	key = _memcached_gen_key(mem_ctx, uri);
+	key = _memcached_gen_key(mem_ctx, username, uri);
 	MAPISTORE_RETVAL_IF(!key, MAPISTORE_ERR_NO_MEMORY, mem_ctx);
 
 	memc = ictx->cache;
@@ -223,7 +224,7 @@ static enum mapistore_error _memcached_get_record(struct indexing_context *ictx,
 
    \return MAPISTORE_SUCCESS on success, otherwise MAPISTORE_ERROR
  */
-static enum mapistore_error _memcached_add_record(struct indexing_context *ictx,
+static enum mapistore_error _memcached_add_record(struct indexing_context *ictx, const char *username,
 						  const char *uri, uint64_t fmid)
 {
 	TALLOC_CTX		*mem_ctx;
@@ -242,7 +243,7 @@ static enum mapistore_error _memcached_add_record(struct indexing_context *ictx,
 	mem_ctx = talloc_new(NULL);
 	MAPISTORE_RETVAL_IF(!mem_ctx, MAPISTORE_ERR_NO_MEMORY, NULL);
 
-	key = _memcached_gen_key(mem_ctx, uri);
+	key = _memcached_gen_key(mem_ctx, username, uri);
 	MAPISTORE_RETVAL_IF(!key, MAPISTORE_ERR_NO_MEMORY, mem_ctx);
 
 	value = _memcached_gen_value(mem_ctx, fmid);
@@ -266,7 +267,7 @@ static enum mapistore_error _memcached_add_record(struct indexing_context *ictx,
 
    \return MAPISTORE_SUCCESS on success, otherwise MAPISTORE_ERROR
  */
-static enum mapistore_error _memcached_update_record(struct indexing_context *ictx,
+static enum mapistore_error _memcached_update_record(struct indexing_context *ictx, const char *username,
 						     const char *uri, uint64_t fmid)
 {
 	TALLOC_CTX		*mem_ctx;
@@ -285,7 +286,7 @@ static enum mapistore_error _memcached_update_record(struct indexing_context *ic
 	mem_ctx = talloc_new(NULL);
 	MAPISTORE_RETVAL_IF(!mem_ctx, MAPISTORE_ERR_INVALID_PARAMETER, NULL);
 
-	key = _memcached_gen_key(mem_ctx, uri);
+	key = _memcached_gen_key(mem_ctx, username, uri);
 	MAPISTORE_RETVAL_IF(!key, MAPISTORE_ERR_NO_MEMORY, mem_ctx);
 
 	value = _memcached_gen_value(mem_ctx, fmid);
@@ -309,7 +310,7 @@ static enum mapistore_error _memcached_update_record(struct indexing_context *ic
 
    \return MAPISTORE_SUCCESS on success, otherwise MAPISTORE_ERROR
  */
-static enum mapistore_error _memcached_delete_record(struct indexing_context *ictx,
+static enum mapistore_error _memcached_delete_record(struct indexing_context *ictx, const char *username,
 						     const char *uri)
 {
 	TALLOC_CTX		*mem_ctx;
@@ -327,7 +328,7 @@ static enum mapistore_error _memcached_delete_record(struct indexing_context *ic
 	mem_ctx = talloc_new(NULL);
 	MAPISTORE_RETVAL_IF(!mem_ctx, MAPISTORE_ERR_INVALID_PARAMETER, NULL);
 
-	key = _memcached_gen_key(mem_ctx, uri);
+	key = _memcached_gen_key(mem_ctx, username, uri);
 	MAPISTORE_RETVAL_IF(!key, MAPISTORE_ERR_NO_MEMORY, mem_ctx);
 
 	memc = (memcached_st *)ictx->cache;
@@ -429,7 +430,7 @@ static enum mapistore_error mysql_record_add(struct indexing_context *ictx,
 	ret = execute_query(MYSQL(ictx), sql);
 	MAPISTORE_RETVAL_IF(ret != MYSQL_SUCCESS, MAPISTORE_ERR_DATABASE_OPS, mem_ctx);
 
-	retval = _memcached_add_record(ictx, mapistore_URI, fmid);
+	retval = _memcached_add_record(ictx, username, mapistore_URI, fmid);
 	if (retval != MAPISTORE_SUCCESS) {
 		OC_DEBUG(0, "[indexing] Failed to add record `%s: %"PRIu64"` on memcached (%s)",
 			 mapistore_URI, fmid, mapistore_errstr(retval));
@@ -482,7 +483,7 @@ static enum mapistore_error mysql_record_update(struct indexing_context *ictx,
 
 		if (mysql_record_get_uri(ictx, username, mem_ctx, fmid, &old_uri, &soft) == MAPISTORE_SUCCESS && old_uri &&
 		    strcmp(old_uri, mapistore_URI) != 0) {
-			_memcached_delete_record(ictx, old_uri);
+			_memcached_delete_record(ictx, username, old_uri);
 		}
 	}
 
@@ -506,7 +507,7 @@ static enum mapistore_error mysql_record_update(struct indexing_context *ictx,
 		MAPISTORE_RETVAL_IF(ret != MYSQL_SUCCESS, MAPISTORE_ERR_NOT_FOUND, mem_ctx);
 	}
 
-	retval = _memcached_update_record(ictx, mapistore_URI, fmid);
+	retval = _memcached_update_record(ictx, username, mapistore_URI, fmid);
 	if (retval != MAPISTORE_SUCCESS) {
 		OC_DEBUG(0, "[indexing] Failed to update record `%s` with `%"PRIu64"` on memcached (%s)",
 			 mapistore_URI, fmid, mapistore_errstr(retval));
@@ -646,7 +647,7 @@ static enum mapistore_error mysql_record_del(struct indexing_context *ictx,
 	ret = execute_query(MYSQL(ictx), sql);
 	MAPISTORE_RETVAL_IF(ret != MYSQL_SUCCESS, MAPISTORE_ERR_DATABASE_OPS, mem_ctx);
 
-	retval = _memcached_delete_record(ictx, uri);
+	retval = _memcached_delete_record(ictx, username, uri);
 	if (retval != MAPISTORE_SUCCESS) {
 		OC_DEBUG(0, "[indexing] Failed to delete record `%s` on memcached (%s)",
 			 uri, mapistore_errstr(retval));
@@ -695,7 +696,7 @@ static enum mapistore_error mysql_record_get_fmid(struct indexing_context *ictx,
 	MAPISTORE_RETVAL_IF(!fmidp, MAPISTORE_ERR_INVALID_PARAMETER, NULL);
 	MAPISTORE_RETVAL_IF(!soft_deletedp, MAPISTORE_ERR_INVALID_PARAMETER, NULL);
 
-	retval = _memcached_get_record(ictx, uri, &fmid);
+	retval = _memcached_get_record(ictx, username, uri, &fmid);
 	if (retval == MAPISTORE_SUCCESS) {
 		*fmidp = fmid;
 		*soft_deletedp = 0;
@@ -795,7 +796,7 @@ static enum mapistore_error mysql_record_update_uri_prefix(struct indexing_conte
 		ret = select_without_fetch(MYSQL(ictx), sql, &res);
 		MAPISTORE_RETVAL_IF(ret != MYSQL_SUCCESS && ret != MYSQL_NOT_FOUND, MAPISTORE_ERR_DATABASE_OPS, mem_ctx);
 		while (res && (row = mysql_fetch_row(res))) {
-			_memcached_delete_record(ictx, row[0]);
+			_memcached_delete_record(ictx, username, row[0]);
 		}
 		if (res) {
 			mysql_free_result(res);

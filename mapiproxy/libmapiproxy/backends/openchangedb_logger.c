@@ -203,15 +203,15 @@ static enum MAPISTATUS get_parent_fid(struct openchangedb_context *self,
 	return retval;
 }
 
-static enum MAPISTATUS get_fid(struct openchangedb_context *self,
+static enum MAPISTATUS get_fid(struct openchangedb_context *self, const char *username,
 			       const char *mapistoreURL, uint64_t *fidp)
 {
 	enum MAPISTATUS retval;
 	struct ocdb_logger_data *priv_data = _ocdb_logger_data_get(self);
 
-	OC_DEBUG(priv_data->log_level, "%s[in]: mapistoreURL=[%s]",
-					priv_data->log_prefix, mapistoreURL);
-	retval = priv_data->backend->get_fid(priv_data->backend, mapistoreURL, fidp);
+	OC_DEBUG(priv_data->log_level, "%s[in]: username=[%s], mapistoreURL=[%s]",
+					priv_data->log_prefix, username, mapistoreURL);
+	retval = priv_data->backend->get_fid(priv_data->backend, username, mapistoreURL, fidp);
 	OC_DEBUG(priv_data->log_level, "%s[out]: retval=[%s], fid=[0x%016"PRIx64"]",
 					priv_data->log_prefix, mapi_get_errstr(retval), *fidp);
 

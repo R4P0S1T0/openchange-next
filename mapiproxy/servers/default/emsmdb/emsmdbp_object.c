@@ -854,7 +854,7 @@ _PUBLIC_ int emsmdbp_get_fid_from_uri(struct emsmdbp_context *emsmdbp_ctx, const
 	int	ret;
 	bool	soft_deleted;
 
-	ret = openchangedb_get_fid(emsmdbp_ctx->oc_ctx, uri, fidp);
+	ret = openchangedb_get_fid(emsmdbp_ctx->oc_ctx, emsmdbp_ctx->username, uri, fidp);
 	if (ret != MAPI_E_SUCCESS) {
 		ret = (int) mapistore_indexing_record_get_fmid(emsmdbp_ctx->mstore_ctx, emsmdbp_ctx->username, uri, false, fidp, &soft_deleted);
 	}
