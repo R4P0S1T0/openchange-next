@@ -100,7 +100,7 @@ struct imap_message_row {
 	uint32_t	size;
 	time_t		internal;	/* INTERNALDATE: delivery */
 	time_t		date;		/* Date: header */
-	bool		seen, flagged, answered, draft, has_attachments;
+	bool		seen, flagged, answered, draft, deleted, has_attachments;
 	char		*subject;	/* UTF-8, decoded */
 	char		*from_name;
 	char		*from_address;

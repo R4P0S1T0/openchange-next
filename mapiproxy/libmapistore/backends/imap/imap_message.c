@@ -218,6 +218,7 @@ static void read_flags(struct imap_message_row *row, const struct mailimap_msg_a
 		case MAILIMAP_FLAG_FLAGGED:	row->flagged = true; break;
 		case MAILIMAP_FLAG_ANSWERED:	row->answered = true; break;
 		case MAILIMAP_FLAG_DRAFT:	row->draft = true; break;
+		case MAILIMAP_FLAG_DELETED:	row->deleted = true; break;
 		default: break;
 		}
 	}
@@ -482,6 +483,7 @@ _PUBLIC_ enum mapistore_error imap_message_table_load(struct imap_table *t)
 	struct mailimap_set	*set;
 	struct imap_status	st;
 	enum mapistore_error	ret;
+	uint32_t		i, n;
 
 	if (!conn || imap_examine(conn, f->mailbox, &st) != MAPISTORE_SUCCESS) {
 		return MAPISTORE_ERR_NOT_FOUND;
@@ -497,6 +499,16 @@ _PUBLIC_ enum mapistore_error imap_message_table_load(struct imap_table *t)
 	}
 	ret = fetch_rows(t, f, t->uidvalidity, set, false, &t->rows, &t->row_count);
 	mailimap_set_free(set);
+	/* \Deleted but not expunged (SOGo's ActiveSync deletes so) is gone, as webmail and phones show it.
+	   shortcut: PidTagContentCount still counts them (STATUS MESSAGES); SEARCH UNDELETED if Outlook needs it exact */
+	for (i = n = 0; ret == MAPISTORE_SUCCESS && i < t->row_count; i++) {
+		if (!t->rows[i].deleted) {
+			t->rows[n++] = t->rows[i];
+		}
+	}
+	if (ret == MAPISTORE_SUCCESS) {
+		t->row_count = n;
+	}
 	return ret;
 }
 
@@ -536,7 +548,9 @@ static enum mapistore_error get_deleted_fmids(void *folder, TALLOC_CTX *mem_ctx,
 		return MAPISTORE_ERR_NOT_FOUND;
 	}
 	present = talloc_zero_array(ids, uint8_t, st.uidnext ? st.uidnext : 1);
-	key = mailimap_search_key_new_all();
+	/* a message flagged \Deleted and not expunged is gone too (left out of the table) */
+	key = mailimap_search_key_new(MAILIMAP_SEARCH_KEY_UNDELETED, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+				      NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL);
 	if (!present || !key) {
 		if (key) mailimap_search_key_free(key);
 		return MAPISTORE_ERR_NO_MEMORY;
